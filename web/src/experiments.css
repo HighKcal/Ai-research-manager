@@ -610,3 +610,62 @@
 .gpu-values div:first-child strong {
   color: var(--green);
 }
+
+.gpu-panel {
+  margin: 14px 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.gpu-panel > summary,
+.gpu-panel summary {
+  cursor: pointer;
+  padding: 10px 0;
+}
+.gpu-panel > button {
+  margin: 12px 0;
+}
+.gpu-panel pre,
+.gpu-panel code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.gpu-panel details {
+  min-width: 0;
+}
+.gpu-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+.gpu-options label {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  min-height: 44px;
+  gap: 6px;
+}
+.gpu-applied,
+.gpu-candidate {
+  border-left: 3px solid var(--accent, #366953);
+  padding: 10px 12px;
+  margin: 8px 0;
+  background: rgba(99, 149, 122, 0.08);
+  min-width: 0;
+}
+.gpu-candidate > button {
+  display: block;
+  margin-top: 10px;
+  min-height: 44px;
+}
+.gpu-panel .gpu-values,
+.gpu-panel .fields {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
+}
+.gpu-panel .gpu-values div {
+  min-width: 0;
+}
+.gpu-panel textarea {
+  width: 100%;
+  font-size: 16px;
+  line-height: 1.5;
+}

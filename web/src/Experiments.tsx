@@ -11,6 +11,8 @@ import {
 import { BatchEditor } from "./BatchEditor";
 import { Training } from "./Training";
 import { GpuObservation } from "./GpuObservation";
+import { ProfileManager, ChoiceRecord, ControlDifferences } from "./GpuAdvisor";
+import { grade } from "./gpu";
 import {
   gpuStart,
   gpuWarning,
@@ -115,6 +117,7 @@ function RowDelta({
       </b>
       <small className={c.direction ?? ""}>
         {c.direction && label(c.direction)}
+        {c.comparability && " · " + grade(c.comparability)}
       </small>
     </>
   );
@@ -440,6 +443,7 @@ function Pair({ w }: { w: Workspace }) {
           {!Object.keys(comparison.changed).length && "기록된 차이 없음"}
         </div>
       )}
+      <ControlDifferences c={comparison} />
       <div className="hypothesis">
         <span>가설 · {target.hypothesis?.statement || "등록하지 않음"}</span>
         <Badge state={comparison.hypothesis} />
@@ -661,6 +665,7 @@ function RunView({ w }: { w: Workspace }) {
             </p>
           )}
       </section>
+      {r.gpu_choice && <ChoiceRecord choice={r.gpu_choice} />}
       {w.snap.comparison ? (
         <Pair w={w} />
       ) : (
@@ -967,6 +972,7 @@ export function Experiments({ w }: { w: Workspace }) {
           </button>
         )}
       </Title>
+      <ProfileManager w={w} />
       {!w.snap.batches.length && (
         <Empty title="등록된 실험이 없습니다">
           {!p.spec.entry ? (

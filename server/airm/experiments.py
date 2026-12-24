@@ -10,7 +10,7 @@ from fastapi import APIRouter, Query
 from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
 
-from . import gpu_profile
+from . import gpu_comparison, gpu_profile, gpu_profiles
 from .access import Api, Write
 from .catalog import project
 from .common import Problem, Record, boot_id, decode, now, require, uid
@@ -63,10 +63,12 @@ def run_view(db: DB, key: str, history: bool = False, project_id: str | None = N
 @router.post("/projects/{key}/batches")
 def batch(key: str, body: Batch, api: Api):
     env: Record = {}
+    choices: dict[int, Record] = {}
 
     def prepare(db: DB, actor: Record):
         p = project(db, key)
         expect(p, body.version)
+        contexts = gpu_profiles.choices_for(db, p, body)
 
         def collect():
             available(api.store.root)
@@ -78,10 +80,15 @@ def batch(key: str, body: Batch, api: Api):
                 # the supervisor independently rehash it before the run can start.
                 host = selected_runtime(host, p["spec"]["research_environment"])
             env.update(host)
+            cache: dict[str, Record] = {}
+            for pos, ctx in contexts.items():
+                choices[pos] = gpu_profiles.inspect_context(api.store, ctx, env, cache=cache)
 
         return collect
 
-    return api.write(body, lambda db, a: submit(db, key, a, body, env), status=201, prepare=prepare)
+    return api.write(
+        body, lambda db, a: submit(db, key, a, body, env, choices), status=201, prepare=prepare
+    )
 
 
 @router.get("/batches/{key}")
@@ -226,6 +233,7 @@ def detail_row(db: DB, root: Path, key: str, history: bool, project_id: str | No
     return {
         **r,
         "gpu_summary": summary,
+        "gpu_choice": gpu_profiles.choice_for(db, key),
         "resource_source": gpu_profile.origin(r) if gpu_profile.eligible(r) else None,
         "citations": for_run(db, root, key),
         "resource_window": 500,
@@ -383,6 +391,8 @@ def comparison(
         base = run_view(db, baseline_id, history, project_id)
         target = run_view(db, target_id, history, base["project_id"])
         require(metric == base["plan"]["evaluation"]["metric"], "wrong_metric")
+        for row in (base, target):
+            row["gpu_comparison"] = gpu_comparison.context(db, row)
         return compare(base, target)
 
     return api.read(view)

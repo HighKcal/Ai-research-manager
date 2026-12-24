@@ -229,6 +229,14 @@ def operation(
         result.update(
             one(db, f"SELECT version,state FROM {table} WHERE {column}=?", result[column])
         )
+    if kind == "gpu_profile":
+        result.update(
+            one(
+                db,
+                "SELECT version,CASE WHEN retired_at IS NULL THEN 'active' ELSE 'retired' END AS state FROM gpu_profiles WHERE profile_id=?",
+                result["profile_id"],
+            )
+        )
     if kind == "request":
         result.update(
             one(

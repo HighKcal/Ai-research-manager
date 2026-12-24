@@ -15,6 +15,7 @@ from .catalog import Input, capture, project
 from .common import Problem, Record, boot_id, digest, encode, fingerprint, now, require, uid
 from .db import DB, Store, all_rows, control, event, expect, one
 from .files import hash_tree
+from .gpu_planner import Policy
 from .isolate import PYTHON
 from .results import summary
 
@@ -66,10 +67,22 @@ class Condition(Input):
         return options.model_dump(exclude_unset=True) if options else None
 
 
+class Choice(Input):
+    position: int = Field(ge=1)
+    original_condition: Condition
+    profile_id: Id
+    preview_hash: str = Field(pattern="^[0-9a-f]{64}$")
+    selected_candidate_id: str = Field(pattern="^[0-9a-f]{64}$")
+    policy: Policy
+
+
 class Batch(Write):
     title: str = Field(min_length=1, max_length=100)
     scope_hash: str
     conditions: list[Condition] = Field(min_length=1)
+    gpu_choices: list[Choice] | None = Field(
+        default=None, min_length=1, exclude_if=lambda v: v is None
+    )
 
 
 def runtime(backend: str | None = None) -> Record:
@@ -276,7 +289,14 @@ def add_batch(db: DB, p: Record, actor: Record, title: str, entries: list[Record
     }
 
 
-def submit(db: DB, project_id: str, actor: Record, body: Batch, env: Record) -> Record:
+def submit(
+    db: DB,
+    project_id: str,
+    actor: Record,
+    body: Batch,
+    env: Record,
+    choices: dict[int, Record] | None = None,
+) -> Record:
     p = project(db, project_id)
     expect(p, body.version)
     require(body.scope_hash == p["scope_hash"], "scope_changed", 409)
@@ -310,6 +330,10 @@ def submit(db: DB, project_id: str, actor: Record, body: Batch, env: Record) -> 
             }
         )
     receipt = add_batch(db, p, actor, body.title, entries)
+    if body.gpu_choices:
+        from .gpu_profiles import save_choices
+
+        save_choices(db, p, body, entries, choices or {})
     if p["spec"].get("training") == "cuda":
         training.validate_pair(db, receipt["batch_id"])
     return receipt

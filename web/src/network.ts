@@ -1,6 +1,19 @@
 import type { Read, Route } from "./types";
 
 const labels: Record<string, string> = {
+  gpu_arguments:
+    "등록 양식에서 바인딩에 쓰는 옵션 이름과 중복 여부를 확인하세요.",
+  gpu_value: "프로필의 쌍과 학습·시험 값이 양식의 허용값에 없습니다.",
+  gpu_bindings: "배치, 누적, 시험 목적에 서로 다른 변수를 지정하세요.",
+  gpu_contract: "계측 수준의 보고서와 학습 단위, 목적 인자를 확인하세요.",
+  duplicate_profile: "같은 버전에 이미 등록한 프로필입니다.",
+  stale_preview: "원안과 등록 버전을 다시 확인하고 추천을 새로 계산하세요.",
+  profile_changed: "선택한 프로필을 더 이상 사용할 수 없습니다.",
+  candidate_changed:
+    "선택값이나 자원 여유가 바뀌었습니다. 추천을 다시 확인하세요.",
+  effective_batch:
+    "모든 후보의 배치와 누적 횟수의 곱이 유효 배치와 같아야 합니다.",
+  gpu_time: "시험 한 건의 시간은 전체 시험 한도 이하여야 합니다.",
   codex_disabled: "실제 Codex 꺼짐",
   codex_worker_required: "PC에서 전용 작업자와 격리 검사를 확인하세요.",
   codex_config: "PC의 계정·워크스페이스·모델 범위를 확인하세요.",

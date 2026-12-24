@@ -1,0 +1,197 @@
+"""Keep a numeric evaluation separate from an intervention and its total cost."""
+
+from . import gpu_profile, gpu_profiles
+from .common import Record
+from .db import DB, one
+
+QUALIFIED = {
+    "micro",
+    "accum",
+    "batch_norm",
+    "clip",
+    "scaler_skipped",
+    "successful_updates",
+    "scheduler_steps",
+    "order_hash",
+    "rng_hash",
+    "sample_hash",
+    "partial_batch",
+    "autocast",
+    "kernel",
+    "checkpoint",
+    "dtype",
+    "weights",
+    "grads",
+    "master",
+    "token_count",
+    "denominator",
+    "segments",
+    "resume",
+}
+REQUIRED = {
+    "successful_updates",
+    "scheduler_steps",
+    "scaler_skipped",
+    "batch_norm",
+    "partial_batch",
+    "clip",
+    "order_hash",
+    "effective_batch",
+    "denominator",
+    "sample_hash",
+    "rng_hash",
+    "shape_bucket",
+    "unit",
+    "token_count",
+}
+
+
+def context(db: DB, r: Record) -> Record | None:
+    choice = gpu_profiles.choice_for(db, r["run_id"])
+    if not choice:
+        return None
+    basis = choice["basis"]
+    spec = one(db, "SELECT spec_json FROM gpu_profiles WHERE profile_id=?", choice["profile_id"])[
+        "spec"
+    ]
+    b = spec["bindings"]
+    obs = gpu_profile.stored(db, r["run_id"])
+    return {
+        "purpose": "train",
+        "requested": choice["requested"],
+        "profile_hash": basis["profile_hash"],
+        "independent": basis["policy"]["independent"],
+        "binding": [b["micro"], b["accum"]],
+        "evidence_ids": [
+            choice["profile_id"],
+            *basis["selected"]["prediction"]["ids"],
+            *basis["selected"]["prediction"]["observation_ids"],
+        ],
+        "verified": False,
+        "controls": {
+            "effective_batch": spec["effective_batch"],
+            "shape": spec["shape"],
+            **{
+                key: spec["model"].get(key)
+                for key in (
+                    "optimizer",
+                    "total",
+                    "trainable",
+                    "weights",
+                    "grads",
+                    "master",
+                    "autocast",
+                    "identity",
+                )
+            },
+            "storage": spec["model"].get("storage", []),
+            "denominator": spec["loss_reduction"],
+        },
+        "resources": {
+            "run_peak_b": obs["run_peak_b"] if obs and obs["quality"] == "complete" else None
+        },
+    }
+
+
+def _pair(r: Record, meta: Record) -> Record:
+    return {
+        "run_id": r["run_id"],
+        "requested": (meta.get("requested") or {}).get("parameters"),
+        "applied": r["plan"]["parameters"],
+        "verified": meta.get("verified", False),
+        "controls": meta.get("controls", {}),
+        "purpose": meta.get("purpose", "train"),
+    }
+
+
+def _resources(a: Record, b: Record) -> Record:
+    keys = ("unit", "shape_bucket", "interval")
+    matched = all(a.get(k) and a[k] == b.get(k) for k in keys)
+    return {
+        k: b[k] - a[k] if matched and a.get(k) is not None and b.get(k) is not None else None
+        for k in ("throughput", "run_peak_b", "duration_ms")
+    } | {"unit": a["unit"] if matched else None}
+
+
+def evaluate(result: Record, base: Record, run: Record) -> Record:
+    left, right = [row.get("gpu_comparison") or {} for row in (base, run)]
+    if not left and not right:
+        return result
+    a, b = left.get("controls", {}), right.get("controls", {})
+    independently_set = set(left.get("independent", [])) & set(right.get("independent", []))
+    if not left or not right:
+        independently_set = set((left or right).get("independent", []))
+    bindings = set(left.get("binding", [])) | set(right.get("binding", []))
+    differences: Record = {
+        k: [a.get(k), b.get(k)] for k in a.keys() | b.keys() if a.get(k) != b.get(k)
+    }
+    qualified = not (
+        left.get("verified")
+        and right.get("verified")
+        and REQUIRED <= a.keys()
+        and REQUIRED <= b.keys()
+    )
+    new = False
+    if left and right:
+        if left.get("profile_hash") != right.get("profile_hash"):
+            differences["profile_hash"] = [left.get("profile_hash"), right.get("profile_hash")]
+            qualified = True
+        for key in differences:
+            if key in independently_set:
+                continue
+            if key in QUALIFIED or key == "profile_hash":
+                qualified = True
+            else:
+                new = True
+    for key, change in result["changed"].items():
+        if key.startswith("research.") and key != "research.arguments":
+            continue
+        name = key.removeprefix("parameters.")
+        if name in independently_set:
+            continue
+        differences[key] = change
+        if name in bindings or name in QUALIFIED or name in {"device", "seed"}:
+            qualified = True
+        else:
+            new = True
+    for key in ("content_hash", "environment", "gpu_uuid"):
+        if base["plan"].get(key) != run["plan"].get(key):
+            differences[key] = "different"
+            qualified = True
+    for row in (left, right):
+        if row.get("purpose") == "probe":
+            result["reason"] = "probe"
+        if row.get("config_mismatch"):
+            result["reason"] = "config_mismatch"
+    grade = (
+        "incompatible"
+        if result["reason"]
+        else "new_condition"
+        if new
+        else "qualified"
+        if qualified
+        else "controlled"
+    )
+    if grade == "incompatible":
+        result.update(delta=None, direction=None)
+    if grade != "controlled":
+        result["hypothesis"] = "unjudged"
+    return {
+        **result,
+        "comparability": grade,
+        "control_differences": differences,
+        "requested_vs_applied": [_pair(base, left), _pair(run, right)],
+        "evidence_ids": sorted(
+            {
+                base["run_id"],
+                run["run_id"],
+                *left.get("evidence_ids", []),
+                *right.get("evidence_ids", []),
+            }
+        ),
+        "resource_delta": _resources(left.get("resources", {}), right.get("resources", {}))
+        if grade != "incompatible"
+        else None,
+        "excluded_cost": [left.get("cost"), right.get("cost")],
+        "performance_warning": "external_load",
+    }

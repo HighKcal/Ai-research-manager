@@ -94,6 +94,7 @@ export interface Root {
 }
 export interface Project extends Root, State {
   project_id: string;
+  gpu_profiles?: import("./gpu").Profile[];
   arguments: Record<string, string[]>;
   codex?: {
     reason: string | null;
@@ -414,6 +415,7 @@ export interface GpuSummary {
 }
 export type RunDetail = Read &
   Run & {
+    gpu_choice?: import("./gpu").Choice | null;
     training: TrainingResult | null;
     plan: Condition & {
       research?: ResearchOptions & {
@@ -476,6 +478,17 @@ export type Comparison = Read & {
   direction: string | null;
   hypothesis: string;
   incompatible: string[];
+  comparability?: "controlled" | "qualified" | "new_condition" | "incompatible";
+  control_differences?: Record<string, unknown>;
+  requested_vs_applied?: unknown[];
+  evidence_ids?: string[];
+  resource_delta?: {
+    throughput: number | null;
+    run_peak_b: number | null;
+    duration_ms: number | null;
+    unit: string | null;
+  } | null;
+  excluded_cost?: unknown[];
 };
 export type Log = Read & {
   text: string;

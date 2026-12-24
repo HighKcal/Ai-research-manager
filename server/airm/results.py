@@ -181,6 +181,12 @@ def summary(row: Record) -> Record:
 
 
 def compare(base: Record, run: Record) -> Record:
+    from .gpu_comparison import evaluate
+
+    return evaluate(_metrics(base, run), base, run)
+
+
+def _metrics(base: Record, run: Record) -> Record:
     before, after = summary(base), summary(run)
     changes = {
         k: [before[k], after[k]] for k in ("seed", "device", "revision_id") if before[k] != after[k]

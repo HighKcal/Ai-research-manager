@@ -1,0 +1,616 @@
+import { useEffect, useRef, useState } from "react";
+import { memory } from "./GpuObservation";
+import { permittedPairs, grade } from "./gpu";
+import type { Candidate, Choice, Policy, Preview, Selection } from "./gpu";
+import type { Comparison, Condition, Workspace } from "./types";
+import { api, currentRead, Fault } from "./network";
+import { short, time } from "./ui";
+
+const messages: Record<string, string> = {
+  profile_required:
+    "프로필 없이 실행할 수 있습니다. 변경 후보는 PC에서 등록한 뒤 확인할 수 있습니다.",
+  edited_arguments: "명령 인자가 등록 양식과 달라 직접 확인이 필요합니다.",
+  variable_locked: "마이크로배치 또는 누적 횟수가 독립변수로 잠겨 있습니다.",
+  no_permission: "허용할 조합을 선택하세요.",
+  variable_groups: "동일한 유효 단위 묶음을 확인하지 못했습니다.",
+  original_pair: "원안의 배치와 누적 횟수를 등록한 조합에 맞추세요.",
+  training_only: "일반 학습용 인자를 선택하세요.",
+  internal_unverified:
+    "프로필은 선언값입니다. 실제 학습 단계와 손실 분모는 미확인입니다.",
+  gpu_coexistence: "다른 앱 사용 중 · 여유 범위에서 공존 가능",
+  gpu_pressure: "장치 부하가 높아 속도가 달라질 수 있습니다.",
+  gpu_telemetry: "온도 또는 사용률 미측정",
+  low_vram: "장치 여유가 적습니다.",
+  absent: "장치 없음 · 시작 대기",
+  probe_error: "장치 조회 실패 · 시작 대기",
+  insufficient_memory: "시작 하한 미달 · 여유 대기",
+  requires_start_window: "선택한 공유 조건을 시작 직전에 다시 확인합니다.",
+  local_only: "외부 전송 없이 로컬 근거만 사용합니다.",
+  capacity: "안전 여유 또는 상한 초과",
+  ram_capacity: "RAM 필요량이 현재 여유 또는 상한을 초과합니다.",
+  disk_capacity: "예상 출력이 저장 여유를 초과합니다.",
+  estimate_only: "선언값으로 계산한 하한만 확인",
+  history: "검증한 단계 이력",
+  observed_lower: "과거 관측 하한만 확인 · 상단 미확정",
+};
+const message = (k: string) => messages[k] ?? k;
+const example = {
+  schema: 1,
+  level: "L1",
+  workload: "transformer",
+  model: {
+    total: 100000000,
+    trainable: 100000000,
+    weights: "fp32",
+    grads: "fp32",
+    master: "none",
+    optimizer: "adamw_fp32",
+    autocast: "bf16",
+  },
+  shape: {
+    unit: "samples",
+    tokens_max: 512,
+    vocab: 32000,
+    valid_tokens: "loss_mask",
+  },
+  bindings: { micro: "mb", accum: "ga", purpose: "phase" },
+  pairs: [
+    [1, 16],
+    [2, 8],
+    [4, 4],
+    [8, 2],
+  ],
+  effective_batch: 16,
+  fixed: ["seed", "optimizer", "dataset", "split"],
+  loss_reduction: "sum_over_valid_tokens",
+  probe_value: "probe",
+  train_value: "train",
+};
+
+export function ProfileManager({ w }: { w: Workspace }) {
+  const p = w.snap.project!;
+  const revisions = w.snap.revisions ?? [];
+  const [rid, revision] = useState(revisions[0]?.revision_id ?? "");
+  const [draft, setDraft] = useState("");
+  const [error, setError] = useState("");
+  if (
+    !p.spec.research ||
+    !p.spec.gpu_uuid ||
+    p.state !== "active" ||
+    !revisions.length
+  )
+    return null;
+  const admin = w.me.role === "admin" && !w.me.private;
+  const profiles = p.gpu_profiles ?? [];
+  async function register() {
+    let spec: unknown;
+    try {
+      spec = JSON.parse(draft);
+    } catch {
+      setError("JSON 형식과 따옴표를 확인하세요.");
+      return;
+    }
+    setError("");
+    if (
+      await w.write("/projects/" + p.project_id + "/gpu-profiles", p.version, {
+        revision_id: rid,
+        scope_hash: p.scope_hash,
+        spec,
+      })
+    )
+      setDraft("");
+  }
+  return (
+    <details className="panel gpu-panel">
+      <summary>
+        GPU 학습 프로필
+        {profiles.length > 0 && (
+          <>
+            {" "}
+            ·{" "}
+            <b>
+              {profiles[0].spec.level} · {profiles[0].spec.workload}
+            </b>
+            {profiles.length > 1 && " 외 " + (profiles.length - 1) + "개"}
+          </>
+        )}
+      </summary>
+      <p>
+        코드 버전과 기존 명령 인자에 맞춘 배치 조합입니다. 등록해도 실행되지는
+        않습니다.
+      </p>
+      {profiles.map((r) => (
+        <section className="entry" key={r.profile_id}>
+          <b>
+            {r.spec.level} · {r.spec.workload} · {short(r.profile_id)}
+          </b>
+          <p>
+            코드 {short(r.revision_id)} · 유효 배치 {r.spec.effective_batch} ·{" "}
+            {r.spec.pairs.map((x) => x.join(" × ")).join(", ")}
+          </p>
+          <details>
+            <summary>잠금과 등록 내용</summary>
+            <code>{r.profile_hash}</code>
+            <pre>{JSON.stringify(r.spec, null, 2)}</pre>
+            {admin && (
+              <button
+                type="button"
+                disabled={w.busy}
+                onClick={() =>
+                  void w.write(
+                    "/gpu-profiles/" + r.profile_id + "/retire",
+                    r.version,
+                  )
+                }
+              >
+                향후 사용 중지
+              </button>
+            )}
+          </details>
+        </section>
+      ))}
+      {admin ? (
+        <div className="stack">
+          <label>
+            대상 코드 버전
+            <select value={rid} onChange={(e) => revision(e.target.value)}>
+              {revisions.map((r) => (
+                <option key={r.revision_id} value={r.revision_id}>
+                  {short(r.revision_id)} · {time(r.created_at)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <p>등록된 인자</p>
+          <pre>{JSON.stringify(p.spec.research.arguments)}</pre>
+          <label>
+            프로필 JSON
+            <textarea
+              className="mono"
+              rows={8}
+              spellCheck={false}
+              placeholder="등록한 양식의 매개변수 이름과 자료형을 사용하세요."
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+            />
+          </label>
+          {error && <p role="alert">{error}</p>}
+          <div className="actions">
+            <button
+              type="button"
+              disabled={!!draft}
+              onClick={() => setDraft(JSON.stringify(example, null, 2))}
+            >
+              예시 불러오기
+            </button>
+            <button
+              type="button"
+              disabled={
+                !draft ||
+                w.busy ||
+                !revisions.some((r) => r.revision_id === rid)
+              }
+              onClick={() => void register()}
+            >
+              프로필 등록
+            </button>
+          </div>
+        </div>
+      ) : (
+        <small>등록과 사용 중지는 PC 관리 화면에서 할 수 있습니다.</small>
+      )}
+    </details>
+  );
+}
+
+function Differences({ values }: { values: Candidate["differences"] }) {
+  return (
+    <div>
+      {Object.entries(values).map(([k, [a, b]]) => (
+        <div className="mono" key={k}>
+          {k} · {JSON.stringify(a)} → {JSON.stringify(b)}
+        </div>
+      ))}
+      {!Object.keys(values).length && "원안 유지"}
+    </div>
+  );
+}
+export function Applied({
+  selected,
+  row,
+}: {
+  selected: Selection;
+  row: Condition;
+}) {
+  const prior = selected.original_condition.parameters;
+  const values: Candidate["differences"] = {};
+  for (const [k, b] of Object.entries(row.parameters))
+    if (prior[k] !== b) values[k] = [prior[k], b];
+  return (
+    <div className="gpu-applied">
+      <b>추천 적용됨</b>
+      <Differences values={values} />
+      <small>
+        프로필 {short(selected.profile_id)} · 조건 편집 시 추천 연결 해제
+      </small>
+    </div>
+  );
+}
+export function ChoiceRecord({ choice: c }: { choice: Choice }) {
+  const { selected: s } = c.basis;
+  return (
+    <section className="panel gpu-panel">
+      <h3>추천 선택 근거</h3>
+      <p>
+        {s.pair.join(" × ")} · {message(s.reason)} · {time(c.basis.observed_at)}
+      </p>
+      <Differences values={s.differences} />
+      <p>
+        상태 하한 {memory(s.memory.state_b)} · 예측 상단{" "}
+        {memory(s.prediction.upper_b)}
+      </p>
+      <p>과거 관측 하한 {memory(s.prediction.observed_lower_b)}</p>
+      <details>
+        <summary>원안과 잠금 내역</summary>
+        <p>관측 실행 {s.prediction.observation_ids.join(", ") || "없음"}</p>
+        <p>잠금 {c.basis.locked.join(", ")}</p>
+        <pre>{JSON.stringify(c.requested, null, 2)}</pre>
+        <code>{c.preview_hash}</code>
+      </details>
+    </section>
+  );
+}
+export function ControlDifferences({ c }: { c: Comparison }) {
+  if (!c.comparability) return null;
+  const delta = c.resource_delta;
+  return (
+    <section className="entry gpu-panel">
+      <h3>{grade(c.comparability)}</h3>
+      {c.comparability !== "controlled" && (
+        <p>
+          통제되지 않은 차이가 있거나 근거가 부족해 가설 판정을 보류했습니다.
+        </p>
+      )}
+      <p>
+        처리량 차이{" "}
+        {delta?.throughput == null
+          ? "비교 불가"
+          : delta.throughput + " " + delta.unit + "/s"}{" "}
+        · 외부 부하에 따라 달라질 수 있습니다.
+      </p>
+      <details>
+        <summary>통제 차이와 적용 근거</summary>
+        <pre>
+          {JSON.stringify(
+            {
+              통제차이: c.control_differences,
+              원안과적용: c.requested_vs_applied,
+              제외비용: c.excluded_cost,
+              자원차이: c.resource_delta,
+              근거: c.evidence_ids,
+            },
+            null,
+            2,
+          )}
+        </pre>
+      </details>
+    </section>
+  );
+}
+
+export function GpuAdvisor({
+  w,
+  row,
+  selected,
+  apply,
+}: {
+  w: Workspace;
+  row: Condition;
+  selected?: Selection;
+  apply: (row: Condition, decision?: Selection) => void;
+}) {
+  const p = w.snap.project!;
+  const profiles = (p.gpu_profiles ?? []).filter(
+    (r) => r.revision_id === row.revision_id,
+  );
+  const [id, choose] = useState<string>();
+  const profile = profiles.find((r) => r.profile_id === id) ?? profiles[0];
+  const [space, headroom] = useState("768");
+  const [locked, independent] = useState<string[]>([]);
+  const [subset, permit] = useState<string[]>();
+  const pairs = profile?.spec.pairs ?? [];
+  const allowed = subset ?? pairs.map((x) => x.join("×"));
+  const [pending, setPending] = useState(false);
+  const [error, issue] = useState("");
+  const [result, show] = useState<{ data: Preview; stamp: string }>();
+  const running = useRef<AbortController | undefined>(undefined);
+  const policy: Policy = {
+    mode: "recommend",
+    allow: ["micro_accum_pair"],
+    pairs: permittedPairs(pairs, allowed),
+    independent: locked,
+    headroom_mib: Number(space),
+  };
+  const body = {
+    project_version: p.version,
+    scope_hash: p.scope_hash,
+    condition: row,
+    profile_id: profile?.profile_id,
+    policy,
+  };
+  const stamp = JSON.stringify([w.me.session_id, w.snap.generation, body]);
+  useEffect(
+    () => () => {
+      running.current?.abort();
+      running.current = undefined;
+    },
+    [stamp],
+  );
+  useEffect(() => {
+    setPending(false);
+    show(undefined);
+    issue("");
+  }, [stamp]);
+  const preview =
+    result?.stamp === stamp &&
+    currentRead(result.data, w.snap, w.snap.as_of_seq)
+      ? result.data
+      : undefined;
+  async function calculate() {
+    if (w.busy || document.hidden || !navigator.onLine || running.current)
+      return;
+    const controller = new AbortController();
+    running.current = controller;
+    setPending(true);
+    show(undefined);
+    issue("");
+    try {
+      const data = await api<Preview>(
+        "/projects/" + p.project_id + "/gpu-preview",
+        { body, csrf: w.me.csrf, signal: controller.signal },
+      );
+      if (controller.signal.aborted || document.hidden || !navigator.onLine)
+        return;
+      if (
+        !currentRead(data, w.snap, w.snap.as_of_seq) ||
+        data.project_version !== p.version ||
+        data.profile_hash !== (profile?.profile_hash ?? null)
+      )
+        throw new Fault(409, "stale");
+      show({ data, stamp });
+    } catch (e) {
+      if (!controller.signal.aborted) {
+        issue((e as Error).message);
+        if (e instanceof Fault && [401, 403, 409, 410].includes(e.status))
+          w.refresh();
+      }
+    } finally {
+      if (running.current === controller) {
+        running.current = undefined;
+        setPending(false);
+      }
+    }
+  }
+  if (selected)
+    return (
+      <section className="gpu-panel">
+        <Applied selected={selected} row={row} />
+        <div className="actions">
+          <button
+            type="button"
+            onClick={() => apply(selected.original_condition)}
+          >
+            원안으로 복귀
+          </button>
+          <button type="button" onClick={() => apply({ ...row })}>
+            현재 값으로 자유 실행
+          </button>
+        </div>
+      </section>
+    );
+  return (
+    <details className="gpu-panel">
+      <summary>GPU 설정 검토</summary>
+      <p>
+        기본은 자유 실행입니다. 추천 계산은 조건을 바꾸거나 실행을 등록하지
+        않습니다.
+      </p>
+      <div className="fields">
+        {profile && (
+          <label>
+            프로필
+            <select
+              value={profile.profile_id}
+              onChange={(e) => {
+                choose(e.target.value);
+                permit(undefined);
+              }}
+            >
+              {profiles.map((r) => (
+                <option key={r.profile_id} value={r.profile_id}>
+                  {r.spec.level} · {r.spec.workload} · {short(r.profile_id)}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <label>
+          남길 여유 (MiB)
+          <input
+            type="text"
+            inputMode="numeric"
+            value={space}
+            onChange={(e) => headroom(e.target.value)}
+          />
+        </label>
+      </div>
+      {profile && (
+        <>
+          <p>허용 조합 · 마이크로배치 × 누적 횟수</p>
+          <div className="gpu-options">
+            {pairs.map((x) => {
+              const k = x.join("×");
+              return (
+                <label key={k}>
+                  <input
+                    type="checkbox"
+                    checked={allowed.includes(k)}
+                    onChange={(e) =>
+                      permit(
+                        e.target.checked
+                          ? [...allowed, k]
+                          : allowed.filter((s) => s !== k),
+                      )
+                    }
+                  />
+                  {k}
+                </label>
+              );
+            })}
+          </div>
+          <details>
+            <summary>독립변수 지정 · {locked.length}개</summary>
+            <p>
+              연구에서 의도적으로 바꾼 변수를 표시하세요. 이 변수는 자동으로
+              조정하지 않습니다.
+            </p>
+            <div className="gpu-options">
+              {Object.keys(row.parameters).map((k) => (
+                <label key={k}>
+                  <input
+                    type="checkbox"
+                    aria-label={"독립변수 " + k}
+                    checked={locked.includes(k)}
+                    onChange={(e) =>
+                      independent(
+                        e.target.checked
+                          ? [...locked, k]
+                          : locked.filter((s) => s !== k),
+                      )
+                    }
+                  />
+                  {k}
+                </label>
+              ))}
+            </div>
+          </details>
+        </>
+      )}
+      <button
+        type="button"
+        disabled={
+          pending || w.busy || !/^\d+$/.test(space) || Number(space) > 2 ** 31
+        }
+        onClick={() => void calculate()}
+      >
+        {pending ? "확인 중…" : "추천 계산"}
+      </button>
+      {error && <p role="alert">{error}</p>}
+      {preview && (
+        <div aria-label="GPU 후보와 예산" role="region" className="stack">
+          <Budget data={preview} />
+          {preview.candidates.map((c) => (
+            <div key={c.candidate_id} className="gpu-candidate">
+              <div className="spread">
+                <b>
+                  {c.pair.join(" × ")}
+                  {c.candidate_id === preview.recommended_id ? " · 추천" : ""}
+                </b>
+                <small>{message(c.reason)}</small>
+              </div>
+              <Differences values={c.differences} />
+              <p>
+                상태 {memory(c.memory.state_b)} · 예측 상단{" "}
+                {memory(c.prediction.upper_b)}
+              </p>
+              <small>
+                활성값 {memory(c.memory.activation_b)} · logits{" "}
+                {memory(c.memory.logits_b)} · 관측 하한{" "}
+                {memory(c.prediction.observed_lower_b)} · 예측 이력{" "}
+                {c.prediction.ids.length}건
+              </small>
+              {(c.prediction.ids.length > 0 ||
+                c.prediction.observation_ids.length > 0) && (
+                <details>
+                  <summary>과거 실행과 예측 근거</summary>
+                  <pre>{JSON.stringify(c.prediction, null, 2)}</pre>
+                </details>
+              )}
+              <button
+                type="button"
+                disabled={!c.eligible || !profile || w.busy}
+                onClick={() => {
+                  if (profile && !document.hidden && navigator.onLine)
+                    apply(c.condition, {
+                      version: p.version,
+                      profile_id: profile.profile_id,
+                      original_condition: row,
+                      selected_candidate_id: c.candidate_id,
+                      preview_hash: preview.preview_hash,
+                      policy,
+                    });
+                }}
+              >
+                {c.pair.join(" × ")} 선택
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </details>
+  );
+}
+function Budget({ data: d }: { data: Preview }) {
+  const b = d.budget;
+  return (
+    <>
+      <p>
+        {d.level} ·{" "}
+        {b.source === "simulated"
+          ? "모의"
+          : b.source === "measured"
+            ? "실측"
+            : "장치 미확인"}{" "}
+        · {time(d.observed_at)}
+      </p>
+      <div className="gpu-values">
+        <div>
+          <small>예측에 쓸 VRAM</small>
+          <strong>{memory(b.capacity_b)}</strong>
+        </div>
+        <div>
+          <small>장치 여유</small>
+          <strong>{memory(b.free_b)}</strong>
+        </div>
+        <div>
+          <small>RAM 참고값</small>
+          <strong>{memory(d.host.ram_b)}</strong>
+        </div>
+      </div>
+      <small>
+        장치 여유에서 {memory(b.headroom_b)}를 빼고 실행 상한(
+        {b.limit_b === null ? "없음" : memory(b.limit_b)})까지 사용합니다. 시작
+        하한 {memory(b.minimum_b)}은 별도로 확인합니다. 메모리 사용량은 보장되지
+        않습니다.
+      </small>
+      <small>
+        저장 여유 {memory(d.host.disk_b)}
+        {!d.host.ancestors_checked && " · 상위 RAM 한도 미확인"}
+      </small>
+      {d.warnings.map((k) => (
+        <small key={k}>{message(k)}</small>
+      ))}
+      <details>
+        <summary>잠금과 코드 위치</summary>
+        <p>{d.locked.join(", ")}</p>
+        {d.static.locations.map((l, i) => (
+          <div key={i}>
+            {l.line}행 · {l.kind}
+          </div>
+        ))}
+        <pre>{JSON.stringify(d.argv)}</pre>
+        <code>{d.preview_hash}</code>
+      </details>
+    </>
+  );
+}
