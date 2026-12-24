@@ -12,7 +12,7 @@ from . import devices, jobs, research
 from . import gpu_planner as planner
 from .access import Api, Id, Write
 from .catalog import Input, capture, project
-from .common import Record, encode, fingerprint, now, require, uid
+from .common import Problem, Record, encode, fingerprint, now, require, uid
 from .db import DB, MIN_FREE, Store, all_rows, event, expect, one
 from .files import hash_tree
 
@@ -504,7 +504,19 @@ def preview(key: str, body: Preview, api: Api):
     result = inspect_context(api.store, initial["context"])
 
     def checked(db: DB, a: Record):
-        load(db, a)
+        current = load(db, a)["context"]
+        if current.policy.mode in ("auto", "reproduce"):
+            from . import gpu_plans
+
+            try:
+                require(gpu_plans.setting(db)["enabled"], "gpu_disabled", 403)
+                gpu_plans.baseline(db, key, current.condition)
+                gpu_plans.grant(current, result)
+            except Problem as exc:
+                if exc.status >= 500:
+                    raise
+                return result | {"draft_blocked": exc.code}
+            return result | {"draft_blocked": None}
         return result
 
     return api.read(checked)

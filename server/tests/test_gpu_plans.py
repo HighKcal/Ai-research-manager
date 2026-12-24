@@ -277,3 +277,27 @@ def test_t21_mixed_accept_history(lab, monkeypatch, tamper):
             db.execute("UPDATE gpu_plan_history SET reason='other' WHERE version=3")
         with pytest.raises(Problem, match="archive_gpu_history"):
             gpu_plans.check_records(db)
+
+
+@pytest.mark.parametrize(
+    "issue", ["invalid_baseline", "gpu_minimum", "gpu_adapter", "gpu_disabled", None]
+)
+def test_t09_draft_preconditions_displayed_before_submission(lab, monkeypatch, issue):
+    p, c, pid = example(lab, monkeypatch, changed=issue == "gpu_adapter")
+    if issue != "gpu_disabled":
+        enable(lab)
+    if issue == "gpu_minimum":
+        c["research"] = {"min_vram_mib": 0}
+    if issue == "invalid_baseline":
+        c["baseline"] = lab.pc.post(
+            "/projects/" + p["project_id"] + "/batches",
+            p["version"],
+            title="waiting",
+            scope_hash=p["scope_hash"],
+            conditions=[c | {"device": "cpu"}],
+        )["run_ids"][0]
+        p = lab.pc.view(p["project_id"])["project"]
+    v = preview(lab, p, c, pid, {"mode": "reproduce"})
+    assert v["draft_blocked"] == issue
+    with lab.store.tx() as db:
+        assert not db.execute("SELECT 1 FROM gpu_plans").fetchone()
