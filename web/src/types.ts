@@ -95,6 +95,8 @@ export interface Root {
 export interface Project extends Root, State {
   project_id: string;
   gpu_profiles?: import("./gpu").Profile[];
+  gpu_control?: { enabled: boolean; version: number };
+  gpu_plans?: import("./gpu").PlanPage;
   arguments: Record<string, string[]>;
   codex?: {
     reason: string | null;
@@ -349,6 +351,7 @@ export type Run = State &
     position: number;
     baseline_id: string | null;
     dependency_id: string | null;
+    gpu_attempt?: import("./gpu").AttemptTag;
     retry_of: string | null;
     reason: string | null;
     created_at: number;
@@ -416,8 +419,10 @@ export interface GpuSummary {
 export type RunDetail = Read &
   Run & {
     gpu_choice?: import("./gpu").Choice | null;
+    probe_status?: string | null;
     training: TrainingResult | null;
     plan: Condition & {
+      gpu?: import("./gpu").AttemptTag;
       research?: ResearchOptions & {
         sharing: "available" | "desktop" | "exclusive";
       };

@@ -54,3 +54,89 @@ test("GPU grades are server decisions and only explicitly permitted pairs are us
     ),
   ).toEqual([[2, 8]]);
 });
+
+test("fixed reproduction and manual selection clear all previous probe permissions", async () => {
+  const { planPolicy, initialBudget, canDraft, isProbe } =
+    await import("../src/gpu");
+  const common = {
+    allow: ["micro_accum_pair"] as "micro_accum_pair"[],
+    pairs: [[1, 16] as [number, number]],
+    headroom_mib: 768,
+    independent: ["lr"],
+  };
+  const limits = { ...initialBudget, probes: "3", unmeasured: true };
+  const automatic = planPolicy("auto", common, limits);
+  expect(automatic).toMatchObject({
+    max_probes: 3,
+    probe_timeout_s: 120,
+    probe_total_s: 300,
+    allow_unmeasured_probe: true,
+    max_extra_runs: 0,
+    valid_for_s: 28800,
+  });
+  expect(planPolicy("auto", common, initialBudget)).toMatchObject({
+    max_probes: 0,
+    allow_unmeasured_probe: false,
+  });
+  expect(planPolicy("reproduce", common, limits)).toEqual({
+    ...common,
+    mode: "reproduce",
+    pairs: [],
+    allow: [],
+    valid_for_s: 28800,
+  });
+  expect(planPolicy("recommend", common, limits)).toEqual({
+    ...common,
+    mode: "recommend",
+  });
+  expect(
+    planPolicy("auto", common, { ...limits, probes: "3.1" }),
+  ).toBeUndefined();
+  expect(
+    planPolicy("auto", common, { ...limits, total: "10" }),
+  ).toBeUndefined();
+  expect(
+    planPolicy("auto", common, { ...limits, valid: "604801" }),
+  ).toBeUndefined();
+  expect(canDraft({ ...original, baseline: 1, depends_on: null })).toBe(false);
+  expect(canDraft({ ...original, baseline: null, depends_on: null })).toBe(
+    true,
+  );
+  expect(
+    isProbe({
+      gpu_attempt: { purpose: "probe", ordinal: 1, gpu_plan_id: "g" },
+    }),
+  ).toBe(true);
+  expect(isProbe({})).toBe(false);
+});
+
+test("the last passed probe counts immediately, even if no train is issued", async () => {
+  const { maxProbed } = await import("../src/gpu");
+  const attempt = (m: number, verdict: string | null) =>
+    ({
+      purpose: "probe",
+      verdict,
+      selection: { pair: [m, 16 / m] },
+    }) as import("../src/gpu").Attempt;
+  expect(maxProbed([])).toBeNull();
+  expect(maxProbed([attempt(1, "passed"), attempt(2, "passed")])).toBe(2);
+  expect(
+    maxProbed([attempt(1, "passed"), attempt(2, null), attempt(4, "failed")]),
+  ).toBe(1);
+});
+
+test("draft baseline must be a terminal non-probe", async () => {
+  const { canDraft } = await import("../src/gpu");
+  const r = { ...original, baseline: "run", depends_on: null };
+  expect(canDraft(r, [{ run_id: "run", state: "running" }])).toBe(false);
+  expect(
+    canDraft(r, [
+      {
+        run_id: "run",
+        state: "succeeded",
+        gpu_attempt: { purpose: "probe", ordinal: 1, gpu_plan_id: "p" },
+      },
+    ]),
+  ).toBe(false);
+  expect(canDraft(r, [{ run_id: "run", state: "succeeded" }])).toBe(true);
+});

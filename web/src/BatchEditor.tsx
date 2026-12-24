@@ -1,6 +1,13 @@
 import { useState } from "react";
 import { Applied, GpuAdvisor } from "./GpuAdvisor";
-import { activeChoice, choicePayload, type Selection } from "./gpu";
+import {
+  finalRun,
+  activeChoice,
+  choicePayload,
+  type Selection,
+  isProbe,
+  type Policy,
+} from "./gpu";
 import { Check, Copy, Plus, Trash2 } from "lucide-react";
 import type {
   Condition,
@@ -222,28 +229,47 @@ function ResearchFields({
   );
 }
 
-export function BatchEditor({ w, done }: { w: Workspace; done: () => void }) {
+export function BatchEditor({
+  w,
+  done,
+  prior,
+}: {
+  w: Workspace;
+  done: () => void;
+  prior?: import("./gpu").GPUPlan;
+}) {
   const p = w.snap.project!;
   const spec = p.spec;
   const revisions = w.snap.revisions!;
   const pair = spec.training === "cuda";
   const research = spec.research;
-  const runs = w.snap.batches.flatMap((b) => b.runs);
+  const runs = w.snap.batches.flatMap((b) => b.runs).filter((r) => !isProbe(r));
+  const [mode, setMode] = useState<Policy["mode"]>("recommend");
+  const delegated = mode !== "recommend";
   const [title, name] = useState("");
   const [rows, set] = useState<Condition[]>(() => [
-    initialCondition(p, revisions[0].revision_id, 1),
+    prior
+      ? {
+          ...prior.requested,
+          research: {
+            ...initialCondition(p, prior.revision_id, 1).research!,
+            ...prior.requested.research,
+          },
+        }
+      : initialCondition(p, revisions[0].revision_id, 1),
     ...(spec.training
       ? [initialCondition(p, revisions[0].revision_id, 2)]
       : []),
   ]);
   const [rowKeys, keys] = useState(() => rows.map(() => crypto.randomUUID()));
+  const [originalKey] = useState(rowKeys[0]);
   function append(row: Condition) {
     keys([...rowKeys, crypto.randomUUID()]);
     set([...rows, row]);
   }
   const [confirmed, review] = useState<number>();
   const [selected, select] = useState(new Map<Condition, Selection>());
-  const valid = rows.every((r) => {
+  const choicesValid = rows.every((r) => {
     const choice = selected.get(r);
     return (
       !choice ||
@@ -254,7 +280,13 @@ export function BatchEditor({ w, done }: { w: Workspace; done: () => void }) {
       )
     );
   });
+  const valid = !delegated && choicesValid;
   function apply(i: number, row: Condition, decision?: Selection) {
+    if (
+      row.device !== rows[i].device ||
+      row.revision_id !== rows[i].revision_id
+    )
+      setMode("recommend");
     const next = rows.map((r, k) => (i === k ? row : r));
     const choices = new Map([...selected].filter(([r]) => next.includes(r)));
     if (decision) choices.set(row, decision);
@@ -369,6 +401,12 @@ export function BatchEditor({ w, done }: { w: Workspace; done: () => void }) {
           작성 취소
         </button>
       </Title>
+      {prior && (
+        <div className="alert">
+          계획 {short(prior.gpu_plan_id)}의 원안을 불러왔습니다. 이전 시험과
+          시작 권한은 이어지지 않습니다. 실행 방식을 새로 선택하세요.
+        </div>
+      )}
       {research && (
         <div className="panel">
           <b>연구용 실행 · {spec.entry}</b>
@@ -391,7 +429,7 @@ export function BatchEditor({ w, done }: { w: Workspace; done: () => void }) {
             "두 조건은 PC에서 이 묶음 ID로 실행을 허용한 뒤 유휴 GPU에서 순서대로 시작합니다. CPU 대체 실행은 없습니다."}
         </p>
       )}
-      {!valid && (
+      {!choicesValid && (
         <p role="alert">
           등록한 코드나 프로필이 변경되었습니다. 추천 연결을 해제한 뒤 다시
           확인하세요.
@@ -417,7 +455,9 @@ export function BatchEditor({ w, done }: { w: Workspace; done: () => void }) {
                 onClick={() =>
                   append({ ...r, name: "조건 " + (rows.length + 1) })
                 }
-                disabled={pair || (!research && rows.length >= 100)}
+                disabled={
+                  delegated || pair || (!research && rows.length >= 100)
+                }
               >
                 <Copy />
                 복제
@@ -563,12 +603,16 @@ export function BatchEditor({ w, done }: { w: Workspace; done: () => void }) {
               >
                 <option value="">없음</option>
                 {rows.map((other, j) => (
-                  <option key={j} value={j + 1}>
+                  <option key={j} value={j + 1} disabled={delegated}>
                     {j + 1}번 · {other.name}
                   </option>
                 ))}
                 {runs.map((other) => (
-                  <option key={other.run_id} value={other.run_id}>
+                  <option
+                    key={other.run_id}
+                    value={other.run_id}
+                    disabled={delegated && !finalRun(other)}
+                  >
                     {other.name} · {short(other.run_id)}
                   </option>
                 ))}
@@ -585,7 +629,7 @@ export function BatchEditor({ w, done }: { w: Workspace; done: () => void }) {
               >
                 <option value="">독립 실행</option>
                 {rows.slice(0, i).map((other, j) => (
-                  <option key={j} value={j + 1}>
+                  <option key={j} value={j + 1} disabled={delegated}>
                     {j + 1}번 · {other.name}
                   </option>
                 ))}
@@ -603,6 +647,17 @@ export function BatchEditor({ w, done }: { w: Workspace; done: () => void }) {
               w={w}
               row={r}
               selected={selected.get(r)}
+              mode={mode}
+              changeMode={setMode}
+              prior={
+                prior &&
+                prior.revision_id === r.revision_id &&
+                rowKeys[i] === originalKey
+                  ? prior
+                  : undefined
+              }
+              single={rows.length === 1}
+              done={done}
               apply={(row, decision) => apply(i, row, decision)}
             />
           )}
@@ -689,6 +744,15 @@ export function BatchEditor({ w, done }: { w: Workspace; done: () => void }) {
           )}
         </section>
       ))}
+      {delegated && (
+        <div className="alert">
+          GPU 계획을 작성하고 있습니다. 실험 등록은 초안을 수락한 뒤에
+          시작됩니다.
+          <button type="button" onClick={() => setMode("recommend")}>
+            계획 작성 취소
+          </button>
+        </div>
+      )}
       <div className="spread">
         <button
           type="button"
@@ -697,7 +761,7 @@ export function BatchEditor({ w, done }: { w: Workspace; done: () => void }) {
               initialCondition(p, revisions[0].revision_id, rows.length + 1),
             )
           }
-          disabled={pair || (!research && rows.length >= 100)}
+          disabled={delegated || pair || (!research && rows.length >= 100)}
         >
           <Plus />
           조건 추가

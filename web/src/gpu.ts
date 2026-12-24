@@ -56,6 +56,7 @@ export type Candidate = {
   };
 };
 export type Preview = Read & {
+  draft_blocked?: string | null;
   preview_hash: string;
   profile_hash: string | null;
   project_version: number;
@@ -131,3 +132,163 @@ const grades: Record<string, string> = {
 };
 export const grade = (value?: string) =>
   value ? (grades[value] ?? "통제 여부 미확인") : "";
+
+export const initialBudget = {
+  probes: "0",
+  timeout: "120",
+  total: "300",
+  valid: "28800",
+  unmeasured: false,
+  goal: "throughput" as "throughput" | "memory",
+};
+export type BudgetInput = typeof initialBudget;
+export function planPolicy(
+  mode: Policy["mode"],
+  base: Pick<Policy, "allow" | "pairs" | "headroom_mib" | "independent">,
+  limits: BudgetInput,
+): Policy | undefined {
+  const integer = (s: string, min: number, max: number) =>
+    /^\d+$/.test(s) && Number(s) >= min && Number(s) <= max;
+  if (
+    !Number.isInteger(base.headroom_mib) ||
+    base.headroom_mib < 0 ||
+    base.headroom_mib > 2 ** 31
+  )
+    return;
+  if (mode === "recommend") return { ...base, mode };
+  if (!integer(limits.valid, 1, 604800)) return;
+  const valid_for_s = Number(limits.valid);
+  if (mode === "reproduce")
+    return { ...base, mode, pairs: [], allow: [], valid_for_s };
+  if (
+    !integer(limits.probes, 0, 32) ||
+    !integer(limits.timeout, 1, 86400) ||
+    !integer(limits.total, 1, 86400) ||
+    (Number(limits.probes) > 0 && Number(limits.total) < Number(limits.timeout))
+  )
+    return;
+  return {
+    ...base,
+    mode,
+    goal: limits.goal,
+    max_probes: Number(limits.probes),
+    probe_timeout_s: Number(limits.timeout),
+    probe_total_s: Number(limits.total),
+    allow_unmeasured_probe: Number(limits.probes) > 0 && limits.unmeasured,
+    max_extra_runs: 0,
+    valid_for_s,
+  };
+}
+export const finalRun = (r: { state: string }) =>
+  ["succeeded", "failed", "cancelled", "interrupted", "skipped"].includes(
+    r.state,
+  );
+export const canDraft = (
+  row: Condition,
+  runs: { run_id: string; state: string; gpu_attempt?: AttemptTag }[] = [],
+) =>
+  row.depends_on === null &&
+  (row.baseline === null ||
+    runs.some((r) => r.run_id === row.baseline && !isProbe(r) && finalRun(r)));
+export type AttemptTag = {
+  gpu_plan_id: string;
+  purpose: "probe" | "train" | "retry" | "resume";
+  ordinal: number;
+};
+export const isProbe = (r: { gpu_attempt?: AttemptTag }) =>
+  r.gpu_attempt?.purpose === "probe";
+export type Attempt = AttemptTag & {
+  run_id: string;
+  state: string;
+  reason: string | null;
+  verdict: string | null;
+  started_at: number | null;
+  consumed_at: number | null;
+  selection: {
+    pair: Pair;
+    prediction: Candidate["prediction"];
+    budget: Preview["budget"];
+    required_b: number;
+    max_probed_micro: number | null;
+    estimated_s: [number, number] | null;
+    reason: string;
+    timeout_s: number | null;
+  };
+  measurement: {
+    duration_ms: number | null;
+    source: string | null;
+    quality: string | null;
+    peak_b: number | null;
+    error_b: number | null;
+    throughput: number | null;
+    unit: string | null;
+    probe_status: string | null;
+    report_status: string | null;
+  };
+};
+export type GPUPlan = {
+  gpu_plan_id: string;
+  version: number;
+  state: string;
+  reason: string | null;
+  profile_id: string;
+  revision_id: string;
+  prior_plan_id: string | null;
+  project_id: string;
+  scope_hash: string;
+  consent_hash: string;
+  expires_at: number;
+  next_check_at: number | null;
+  requested: Condition;
+  policy: Policy;
+  issued: number;
+  remaining: number;
+  max_starts: number;
+  grant: {
+    profile_hash: string;
+    environment_hash: string;
+    content_hash: string;
+    project_version: number;
+    gpu_uuid: string;
+    level: string;
+    argv: string[];
+    locked: string[];
+    original_micro: number;
+    limits: Record<string, unknown>;
+    candidates: Pick<Candidate, "pair" | "differences" | "candidate_id">[];
+  };
+  pairs: Pair[];
+  attempts: Attempt[];
+  cost: {
+    observed_ms: {
+      probe: number;
+      failed_main: number;
+      successful_main: number;
+    };
+    prepare_ms: number;
+    cleanup_ms: number;
+    unmeasured_runs: number;
+    elapsed_ms: number | null;
+    probes_left: number;
+    probes_issued: number;
+    probe_time_left_ms: number | null;
+    extra_left: number;
+    closed: boolean;
+    missing_phases: Record<string, number>;
+  };
+  history?: {
+    state: string;
+    version: number;
+    actor_kind: string;
+    reason: string | null;
+    time: number;
+  }[];
+};
+export type PlanPage = { plans: GPUPlan[]; next_cursor: string | null };
+
+export function maxProbed(attempts: Attempt[]): number | null {
+  const accepted = attempts
+    .filter((a) => a.purpose === "probe" && a.verdict === "passed")
+    .map((a) => a.selection.pair[0]);
+  return accepted.length ? Math.max(...accepted) : null;
+}

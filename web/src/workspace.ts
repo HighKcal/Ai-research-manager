@@ -270,10 +270,15 @@ export function useWorkspace() {
             "metric",
             reference?.evaluation.metric || run.plan.evaluation.metric,
           );
-          const comparison = await detail<Comparison>("/compare?" + params);
+          const comparison =
+            run.plan.gpu?.purpose === "probe" ||
+            reference?.gpu_attempt?.purpose === "probe"
+              ? undefined
+              : await detail<Comparison>("/compare?" + params);
           // The run may have ended between these reads. The next poll will
           // fetch all three again. Never display a verdict for a different run.
           if (
+            comparison &&
             reference &&
             target &&
             run.project_id === route.project &&
@@ -292,8 +297,11 @@ export function useWorkspace() {
         let missing: string | undefined;
         if (key && validKey(key) && !sending.current) {
           try {
-            const result = await read<Receipt>("/operations/" + key);
+            const result = await read<Receipt & Read>("/operations/" + key);
             if (!token.signal.aborted) {
+              const gpu = result.kind?.startsWith("gpu_");
+              if (gpu && !currentRead(result, snap, snap.as_of_seq))
+                throw new Fault(409, "reset");
               clear(key);
               setMessage(
                 result.operation === "closed"
@@ -305,8 +313,15 @@ export function useWorkspace() {
                       label(result.delivery) +
                       " / 사본 · " +
                       label(result.effect)
-                    : "기존 요청이 처리되었습니다 · " + label(result.state),
+                    : "기존 요청이 처리되었습니다" +
+                      (result.state ? " · " + label(result.state) : ""),
               );
+              if (gpu && result.as_of_seq > snap.as_of_seq) {
+                // The response can be lost before commit. Do not render an
+                // actionable draft older than the receipt we just recovered.
+                void load();
+                return;
+              }
             }
           } catch (e) {
             if (e instanceof Fault && e.code === "not_recorded") missing = key;

@@ -669,3 +669,26 @@
   font-size: 16px;
   line-height: 1.5;
 }
+
+.gpu-plan > summary span {
+  display: block;
+  color: var(--muted);
+  margin-top: 4px;
+}
+.gpu-plan button,
+.gpu-panel select {
+  min-height: 44px;
+  max-width: 100%;
+  white-space: normal;
+}
+.gpu-plan button + button {
+  margin-left: 6px;
+}
+.gpu-plan ol {
+  padding-inline-start: 1.5rem;
+}
+
+.gpu-plan :is(button, summary) {
+  scroll-margin-block: calc(12px + var(--safe-top))
+    calc(78px + var(--safe-bottom));
+}

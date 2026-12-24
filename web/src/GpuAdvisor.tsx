@@ -1,9 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { memory } from "./GpuObservation";
-import { permittedPairs, grade } from "./gpu";
+import {
+  permittedPairs,
+  grade,
+  initialBudget,
+  planPolicy,
+  canDraft,
+} from "./gpu";
 import type { Candidate, Choice, Policy, Preview, Selection } from "./gpu";
 import type { Comparison, Condition, Workspace } from "./types";
-import { api, currentRead, Fault } from "./network";
+import { api, currentRead, Fault, explain } from "./network";
 import { short, time } from "./ui";
 
 const messages: Record<string, string> = {
@@ -82,6 +88,7 @@ export function ProfileManager({ w }: { w: Workspace }) {
     return null;
   const admin = w.me.role === "admin" && !w.me.private;
   const profiles = p.gpu_profiles ?? [];
+  const control = p.gpu_control;
   async function register() {
     let spec: unknown;
     try {
@@ -119,6 +126,34 @@ export function ProfileManager({ w }: { w: Workspace }) {
         코드 버전과 기존 명령 인자에 맞춘 배치 조합입니다. 등록해도 실행되지는
         않습니다.
       </p>
+      {control && (
+        <div className="entry">
+          <b>이 서버의 GPU 계획 · {control.enabled ? "켜짐" : "꺼짐"}</b>
+          <p>
+            모든 프로젝트에 적용됩니다. 끄면 아직 시작권을 쓰지 않은 계획과 추가
+            발급을 중지합니다. 시작한 작업은 계속 추적합니다.
+          </p>
+          {admin && (
+            <button
+              type="button"
+              disabled={w.busy}
+              onClick={() => {
+                if (
+                  !control.enabled ||
+                  confirm(
+                    "모든 프로젝트의 추가 GPU 실행과 대기 중인 위임을 중지할까요?",
+                  )
+                )
+                  void w.write("/gpu-control", control.version, {
+                    enabled: !control.enabled,
+                  });
+              }}
+            >
+              {control.enabled ? "GPU 계획 끄기" : "GPU 계획 켜기"}
+            </button>
+          )}
+        </div>
+      )}
       {profiles.map((r) => (
         <section className="entry" key={r.profile_id}>
           <b>
@@ -303,8 +338,18 @@ export function GpuAdvisor({
   row,
   selected,
   apply,
+  mode,
+  changeMode,
+  prior,
+  single,
+  done,
 }: {
   w: Workspace;
+  mode: Policy["mode"];
+  changeMode: (v: Policy["mode"]) => void;
+  prior?: import("./gpu").GPUPlan;
+  single: boolean;
+  done: () => void;
   row: Condition;
   selected?: Selection;
   apply: (row: Condition, decision?: Selection) => void;
@@ -313,10 +358,15 @@ export function GpuAdvisor({
   const profiles = (p.gpu_profiles ?? []).filter(
     (r) => r.revision_id === row.revision_id,
   );
-  const [id, choose] = useState<string>();
-  const profile = profiles.find((r) => r.profile_id === id) ?? profiles[0];
+  // Pin the actual choice while other devices register or retire profiles.
+  const [id, choose] = useState(
+    prior?.profile_id ?? profiles[0]?.profile_id ?? "",
+  );
+  const profile = profiles.find((r) => r.profile_id === id);
   const [space, headroom] = useState("768");
-  const [locked, independent] = useState<string[]>([]);
+  const [locked, independent] = useState<string[]>(
+    prior?.policy.independent ?? [],
+  );
   const [subset, permit] = useState<string[]>();
   const pairs = profile?.spec.pairs ?? [];
   const allowed = subset ?? pairs.map((x) => x.join("×"));
@@ -324,13 +374,28 @@ export function GpuAdvisor({
   const [error, issue] = useState("");
   const [result, show] = useState<{ data: Preview; stamp: string }>();
   const running = useRef<AbortController | undefined>(undefined);
-  const policy: Policy = {
-    mode: "recommend",
-    allow: ["micro_accum_pair"],
-    pairs: permittedPairs(pairs, allowed),
-    independent: locked,
-    headroom_mib: Number(space),
-  };
+  const [limits, editLimits] = useState(initialBudget);
+  const planning = mode !== "recommend";
+  const available = !!(single && p.gpu_control?.enabled && profile);
+  const policy = planPolicy(
+    mode,
+    {
+      allow: ["micro_accum_pair"],
+      pairs: permittedPairs(pairs, allowed),
+      independent: locked,
+      headroom_mib: Number(space),
+    },
+    limits,
+  );
+  const independentRow = canDraft(
+    row,
+    w.snap.batches.flatMap((b) => b.runs),
+  );
+  const allowedPlan =
+    available &&
+    independentRow &&
+    (mode !== "auto" ||
+      (profile?.spec.level !== "L1" && !!policy?.pairs.length));
   const body = {
     project_version: p.version,
     scope_hash: p.scope_hash,
@@ -338,7 +403,12 @@ export function GpuAdvisor({
     profile_id: profile?.profile_id,
     policy,
   };
-  const stamp = JSON.stringify([w.me.session_id, w.snap.generation, body]);
+  const stamp = JSON.stringify([
+    w.me.session_id,
+    w.snap.generation,
+    p.gpu_control?.version,
+    body,
+  ]);
   useEffect(
     () => () => {
       running.current?.abort();
@@ -357,7 +427,13 @@ export function GpuAdvisor({
       ? result.data
       : undefined;
   async function calculate() {
-    if (w.busy || document.hidden || !navigator.onLine || running.current)
+    if (
+      !policy ||
+      w.busy ||
+      document.hidden ||
+      !navigator.onLine ||
+      running.current
+    )
       return;
     const controller = new AbortController();
     running.current = controller;
@@ -391,6 +467,33 @@ export function GpuAdvisor({
       }
     }
   }
+  async function saveDraft() {
+    if (
+      !planning ||
+      !preview ||
+      preview.draft_blocked !== null ||
+      !profile ||
+      !allowedPlan ||
+      !policy ||
+      w.busy ||
+      document.hidden ||
+      !navigator.onLine
+    )
+      return;
+    const saved = await w.write(
+      "/projects/" + p.project_id + "/gpu-plans",
+      p.version,
+      {
+        condition: row,
+        profile_id: profile.profile_id,
+        policy,
+        preview_hash: preview.preview_hash,
+        scope_hash: p.scope_hash,
+        ...(prior ? { prior_plan_id: prior.gpu_plan_id } : {}),
+      },
+    );
+    if (saved) done();
+  }
   if (selected)
     return (
       <section className="gpu-panel">
@@ -415,17 +518,29 @@ export function GpuAdvisor({
         기본은 자유 실행입니다. 추천 계산은 조건을 바꾸거나 실행을 등록하지
         않습니다.
       </p>
+      {id && !profile && (
+        <p role="alert">
+          선택한 프로필이 폐기됐습니다. 새 프로필을 직접 선택하세요.
+        </p>
+      )}
       <div className="fields">
-        {profile && (
+        {profiles.length > 0 && (
           <label>
             프로필
             <select
-              value={profile.profile_id}
+              value={profile?.profile_id ?? ""}
               onChange={(e) => {
                 choose(e.target.value);
                 permit(undefined);
+                editLimits(initialBudget);
+                changeMode("recommend");
               }}
             >
+              {!profile && (
+                <option value="" disabled>
+                  프로필 선택
+                </option>
+              )}
               {profiles.map((r) => (
                 <option key={r.profile_id} value={r.profile_id}>
                   {r.spec.level} · {r.spec.workload} · {short(r.profile_id)}
@@ -444,7 +559,137 @@ export function GpuAdvisor({
           />
         </label>
       </div>
-      {profile && (
+      {available && (
+        <label>
+          실행 방식
+          <select
+            value={mode}
+            onChange={(e) => {
+              changeMode(e.target.value as Policy["mode"]);
+              editLimits(initialBudget);
+            }}
+          >
+            <option value="recommend">자유 실행 · 직접 추천 선택</option>
+            {profile?.spec.level !== "L1" && (
+              <option value="auto">자동 선택 · 한도 지정</option>
+            )}
+            <option value="reproduce">원안 재현 · 여유 대기</option>
+          </select>
+        </label>
+      )}
+      {planning && (
+        <>
+          {!available && (
+            <p role="alert">등록된 프로필과 서버의 계획 설정을 확인하세요.</p>
+          )}
+          {!independentRow && (
+            <p role="alert">
+              실행 의존성은 없음으로, 비교 기준은 없음 또는 종료한 실행으로
+              지정하세요.
+            </p>
+          )}
+          <div className="fields">
+            <label>
+              시작 권한 유효 시간 (초)
+              <input
+                inputMode="numeric"
+                value={limits.valid}
+                onChange={(e) =>
+                  editLimits({ ...limits, valid: e.target.value })
+                }
+              />
+            </label>
+            {mode === "auto" && (
+              <>
+                <label>
+                  선택 목표
+                  <select
+                    value={limits.goal}
+                    onChange={(e) =>
+                      editLimits({
+                        ...limits,
+                        goal:
+                          e.target.value === "memory" ? "memory" : "throughput",
+                      })
+                    }
+                  >
+                    <option value="throughput">처리량 우선</option>
+                    <option value="memory">여유 우선</option>
+                  </select>
+                </label>
+                <label>
+                  시험 횟수 상한
+                  <input
+                    inputMode="numeric"
+                    value={limits.probes}
+                    onChange={(e) =>
+                      editLimits({
+                        ...limits,
+                        probes: e.target.value,
+                        unmeasured: false,
+                      })
+                    }
+                  />
+                </label>
+                <label>
+                  시험 한 건 (초)
+                  <input
+                    inputMode="numeric"
+                    value={limits.timeout}
+                    onChange={(e) =>
+                      editLimits({ ...limits, timeout: e.target.value })
+                    }
+                  />
+                </label>
+                <label>
+                  시험 전체 (초)
+                  <input
+                    inputMode="numeric"
+                    value={limits.total}
+                    onChange={(e) =>
+                      editLimits({ ...limits, total: e.target.value })
+                    }
+                  />
+                </label>
+              </>
+            )}
+          </div>
+          {mode === "auto" ? (
+            <>
+              <div className="gpu-options">
+                <label>
+                  <input
+                    type="checkbox"
+                    disabled={!(Number(limits.probes) > 0)}
+                    checked={limits.unmeasured}
+                    onChange={(e) =>
+                      editLimits({ ...limits, unmeasured: e.target.checked })
+                    }
+                  />
+                  미측정 후보 시험 허용
+                </label>
+              </div>
+              <p>
+                시험은 최대 32건입니다. 검증한 이력이 없으면 시험 통과가
+                필요합니다. 실패하거나 시작하지 못한 시도도 발급할 때
+                차감됩니다.
+              </p>
+            </>
+          ) : (
+            <p>
+              원래 조합을 고정합니다. 검증한 이력이 없다면 최소 여유 VRAM을
+              설정하세요.
+            </p>
+          )}
+          {!policy && (
+            <p role="alert">
+              유효 시간은 1~604800초, 시험은 0~32건입니다. 시험 시간은
+              1~86400초이며 전체 시간은 한 건 이상이어야 합니다.
+            </p>
+          )}
+        </>
+      )}
+      {profile && mode !== "reproduce" && (
         <>
           <p>허용 조합 · 마이크로배치 × 누적 횟수</p>
           <div className="gpu-options">
@@ -499,11 +744,15 @@ export function GpuAdvisor({
       <button
         type="button"
         disabled={
-          pending || w.busy || !/^\d+$/.test(space) || Number(space) > 2 ** 31
+          pending ||
+          w.busy ||
+          !policy ||
+          !/^\d+$/.test(space) ||
+          (planning && !allowedPlan)
         }
         onClick={() => void calculate()}
       >
-        {pending ? "확인 중…" : "추천 계산"}
+        {pending ? "확인 중…" : planning ? "계획 미리보기" : "추천 계산"}
       </button>
       {error && <p role="alert">{error}</p>}
       {preview && (
@@ -536,25 +785,53 @@ export function GpuAdvisor({
                   <pre>{JSON.stringify(c.prediction, null, 2)}</pre>
                 </details>
               )}
-              <button
-                type="button"
-                disabled={!c.eligible || !profile || w.busy}
-                onClick={() => {
-                  if (profile && !document.hidden && navigator.onLine)
-                    apply(c.condition, {
-                      version: p.version,
-                      profile_id: profile.profile_id,
-                      original_condition: row,
-                      selected_candidate_id: c.candidate_id,
-                      preview_hash: preview.preview_hash,
-                      policy,
-                    });
-                }}
-              >
-                {c.pair.join(" × ")} 선택
-              </button>
+              {!planning && policy && (
+                <button
+                  type="button"
+                  disabled={!c.eligible || !profile || w.busy}
+                  onClick={() => {
+                    if (profile && !document.hidden && navigator.onLine)
+                      apply(c.condition, {
+                        version: p.version,
+                        profile_id: profile.profile_id,
+                        original_condition: row,
+                        selected_candidate_id: c.candidate_id,
+                        preview_hash: preview.preview_hash,
+                        policy,
+                      });
+                  }}
+                >
+                  {c.pair.join(" × ")} 선택
+                </button>
+              )}
             </div>
           ))}
+          {planning && preview.draft_blocked && (
+            <p role="alert">{explain(preview.draft_blocked)}</p>
+          )}
+          {planning &&
+            preview.draft_blocked === null &&
+            policy &&
+            preview.candidates.length > 0 && (
+              <div className="gpu-candidate">
+                <b>
+                  시험 최대 {policy.max_probes ?? 0}건 · 본 실행 1건 · 추가 시작{" "}
+                  {policy.max_extra_runs ?? 0}건
+                </b>
+                <p>
+                  초안은 실행되지 않습니다. 다음 화면에서 범위와 기한을 확인하고
+                  수락하세요.
+                </p>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={w.busy || !allowedPlan}
+                  onClick={() => void saveDraft()}
+                >
+                  GPU 계획 초안 만들기
+                </button>
+              </div>
+            )}
         </div>
       )}
     </details>

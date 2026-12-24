@@ -10,7 +10,7 @@ from tests.support import API
 from tests.test_gpu_planner import PROFILE, project_case
 
 
-def intercept_gpu(page, origin, api, pid, requests):
+def intercept_gpu(page, origin, api, pid, requests, *, lose_accept=False):
     def route_gpu(route):
         request = route.request
         assert request.method == "POST"
@@ -22,10 +22,15 @@ def intercept_gpu(page, origin, api, pid, requests):
             if k in ("origin", "cookie", "x-csrf-token", "content-type")
         }
         reply = api.post(path, content=request.post_data_buffer, headers=headers)
-        route.fulfill(json=reply.json(), status=reply.status_code)
+        if lose_accept and path.endswith("/accept"):
+            assert reply.status_code == 202
+            route.abort("failed")
+        else:
+            route.fulfill(json=reply.json(), status=reply.status_code)
 
     for path in ("gpu-preview", "batches", "gpu-plans"):
         page.route(origin + API + f"/projects/{pid}/" + path, route_gpu)
+    page.route(origin + API + "/gpu-plans/*/accept", route_gpu)
 
 
 def enter(page, services, secret, pid):

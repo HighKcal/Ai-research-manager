@@ -39,6 +39,7 @@ export function canApply(c: Citation) {
 }
 export function sameCode(r: Run, a: Application) {
   return (
+    r.gpu_attempt?.purpose !== "probe" &&
     r.project_id === a.project_id &&
     r.actual_revision_id === a.revision_id &&
     !!r.started_at &&

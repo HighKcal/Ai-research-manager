@@ -1,6 +1,26 @@
 import type { Read, Route } from "./types";
 
 const labels: Record<string, string> = {
+  invalid_baseline: "비교 기준은 같은 프로젝트의 종료된 본 실행을 선택하세요.",
+  gpu_disabled: "PC 관리자가 이 서버의 GPU 계획을 껐습니다.",
+  gpu_independent: "계획은 다른 행에 의존하지 않는 한 조건으로 작성하세요.",
+  gpu_expired: "권한 기한이나 부팅 상태가 바뀌었습니다. 새 계획을 검토하세요.",
+  gpu_adapter: "지원하는 어댑터의 코드·환경·입출력과 일치하지 않습니다.",
+  gpu_probe_reserved:
+    "시험 목적 인자는 위임된 계획 안에서만 사용할 수 있습니다.",
+  gpu_minimum: "원안 재현에 필요한 최소 여유 VRAM을 지정하세요.",
+  gpu_mode: "계획 방식과 허용 범위를 확인하세요.",
+  gpu_candidates: "지정한 조합과 고정 변수가 등록 양식에 맞는지 확인하세요.",
+  gpu_consent: "수락한 범위 또는 계획 상태가 바뀌었습니다.",
+  gpu_user_stop: "사용자가 추가 실행을 중지했습니다.",
+  gpu_limit: "요구량이 명시한 한도를 초과합니다.",
+  gpu_probe_time: "남은 시험 시간 안에 완료할 수 없습니다.",
+  gpu_exhausted: "허용된 시작 횟수를 모두 사용했습니다.",
+  gpu_sampling: "같은 장치의 최신 표본을 다시 확인합니다.",
+  gpu_unverified: "검증한 후보나 실행 근거가 부족합니다.",
+  gpu_new_plan: "자동 시도는 새 계획에서 다시 검토하세요.",
+  ram_capacity: "필요한 RAM 여유가 생길 때까지 대기합니다.",
+  disk_capacity: "저장 공간을 확보한 뒤 다시 확인합니다.",
   gpu_arguments:
     "등록 양식에서 바인딩에 쓰는 옵션 이름과 중복 여부를 확인하세요.",
   gpu_value: "프로필의 쌍과 학습·시험 값이 양식의 허용값에 없습니다.",
