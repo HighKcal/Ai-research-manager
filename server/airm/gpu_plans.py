@@ -9,7 +9,7 @@ from pydantic import Field
 from . import gpu_planner as planner
 from . import gpu_profiles as profiles
 from . import gpu_reports as reports
-from . import jobs, research
+from . import gpu_resume, jobs, research
 from .access import Api, Id, Write
 from .catalog import project
 from .common import Record, boot_id, encode, fingerprint, now, require, uid
@@ -246,7 +246,15 @@ def instrumented(ctx: profiles.Context, profile: planner.Profile):
     versions = spec["research_environment"]["versions"]
     require(
         profile.adapter == reports.ADAPTER
-        and profile.level == "L2"
+        and (
+            profile.level == "L2"
+            or (
+                profile.level == "L3"
+                and profile.restart == "checkpoint"
+                and (profile.output_b or 0) >= 1 << 20
+                and (profile.ram_b or 0) >= 64 << 20
+            )
+        )
         and profile.report == reports.REPORT
         and ctx.rev["manifest"]["files"].get("code/adapter.py") == reports.ENTRY_HASH
         and spec["entry"] == "adapter.py"
@@ -311,9 +319,12 @@ def grant(ctx: profiles.Context, view: Record) -> Record:
         require(
             pol.mode == "auto"
             and pol.max_extra_runs == 1
-            and pol.reuse == "from_start"
-            and profile.restart == "from_start"
-            and len(view["pairs"]) > 1,
+            and (
+                pol.reuse == profile.restart == "from_start"
+                and len(view["pairs"]) > 1
+                or pol.reuse == profile.restart == "checkpoint"
+                and profile.level == "L3"
+            ),
             "gpu_reuse",
         )
     if pol.mode == "reproduce":
@@ -349,6 +360,7 @@ def grant(ctx: profiles.Context, view: Record) -> Record:
         "evaluation": ctx.project["spec"]["evaluation"],
         "max_starts": pol.max_probes + 1 + pol.max_extra_runs,
         "seal_observation": True,
+        **({"checkpoint": gpu_resume.allowance()} if pol.reuse == "checkpoint" else {}),
     }
 
 
@@ -651,64 +663,68 @@ def checked_receipt(db: DB, plan: Record, h: Record):
 
 
 def check_records(db: DB):
-    from .gpu_queue import check_attempts
-
     archived = control(db)["host"] == "archive"
     require(not archived or not setting(db)["enabled"], "archive_gpu_control", 409)
     for plan in db.execute("SELECT * FROM gpu_plans"):
-        history = all_rows(
-            db,
-            "SELECT * FROM gpu_plan_history WHERE gpu_plan_id=? ORDER BY version",
-            plan["gpu_plan_id"],
-        )
-        profile = one(db, "SELECT * FROM gpu_profiles WHERE profile_id=?", plan["profile_id"])
+        check_record(db, plan, archived=archived)
+
+
+def check_record(db: DB, plan: Record, *, archived: bool = False):
+    from .gpu_queue import check_attempts
+
+    history = all_rows(
+        db,
+        "SELECT * FROM gpu_plan_history WHERE gpu_plan_id=? ORDER BY version",
+        plan["gpu_plan_id"],
+    )
+    profile = one(db, "SELECT * FROM gpu_profiles WHERE profile_id=?", plan["profile_id"])
+    require(
+        consent(plan) == plan["consent_hash"]
+        and len(history) == plan["version"]
+        and history[0]["state"] == "draft"
+        and history[-1]["state"] == plan["state"]
+        and profile["profile_hash"] == plan["grant"]["profile_hash"]
+        and profile["revision_id"] == plan["revision_id"]
+        and profile["scope_hash"] == plan["scope_hash"]
+        and (not archived or plan["state"] not in STATES),
+        "archive_gpu_consent",
+        409,
+    )
+    check_attempts(db, plan, profile, history)
+    accepted = len(history) > 1 and history[1]["state"] == "pending"
+    require(
+        accepted == (plan["accepted_at"] is not None)
+        and history[-1]["reason"] == plan["reason"]
+        and history[0]["device_id"] == plan["created_by"],
+        "archive_gpu_history",
+        409,
+    )
+    for i, h in enumerate(history):
+        user = not i or i == 1 and accepted or h["reason"] == "gpu_user_stop"
         require(
-            consent(plan) == plan["consent_hash"]
-            and len(history) == plan["version"]
-            and history[0]["state"] == "draft"
-            and history[-1]["state"] == plan["state"]
-            and profile["profile_hash"] == plan["grant"]["profile_hash"]
-            and profile["revision_id"] == plan["revision_id"]
-            and profile["scope_hash"] == plan["scope_hash"]
-            and (not archived or plan["state"] not in STATES),
-            "archive_gpu_consent",
-            409,
-        )
-        check_attempts(db, plan, profile, history)
-        accepted = len(history) > 1 and history[1]["state"] == "pending"
-        require(
-            accepted == (plan["accepted_at"] is not None)
-            and history[-1]["reason"] == plan["reason"]
-            and history[0]["device_id"] == plan["created_by"],
+            user == (h["actor_kind"] == "user")
+            and user == bool(h["device_id"])
+            and user == bool(h["op_id"]),
             "archive_gpu_history",
             409,
         )
-        for i, h in enumerate(history):
-            user = not i or i == 1 and accepted or h["reason"] == "gpu_user_stop"
-            require(
-                user == (h["actor_kind"] == "user")
-                and user == bool(h["device_id"])
-                and user == bool(h["op_id"]),
-                "archive_gpu_history",
-                409,
-            )
-            if user:
-                checked_receipt(db, plan, h)
-            require(
-                h["version"] == i + 1
-                and (not i or h["state"] in STATES.get(history[i - 1]["state"], set())),
-                "archive_gpu_history",
-                409,
-            )
-        if plan["accepted_at"] is not None:
-            require(
-                len(history) >= 2
-                and history[1]["state"] == "pending"
-                and history[1]["device_id"] == plan["accepted_by"]
-                and history[1]["detail"].get("consent_hash") == plan["consent_hash"],
-                "archive_gpu_history",
-                409,
-            )
+        if user:
+            checked_receipt(db, plan, h)
+        require(
+            h["version"] == i + 1
+            and (not i or h["state"] in STATES.get(history[i - 1]["state"], set())),
+            "archive_gpu_history",
+            409,
+        )
+    if plan["accepted_at"] is not None:
+        require(
+            len(history) >= 2
+            and history[1]["state"] == "pending"
+            and history[1]["device_id"] == plan["accepted_by"]
+            and history[1]["detail"].get("consent_hash") == plan["consent_hash"],
+            "archive_gpu_history",
+            409,
+        )
 
 
 def accounting(db: DB, plan: Record, rows: list[Record]) -> Record:
@@ -716,11 +732,11 @@ def accounting(db: DB, plan: Record, rows: list[Record]) -> Record:
     from . import gpu_profile
     from .gpu_selection import remaining_ms
 
-    duration = {"probe": 0.0, "failed_main": 0.0, "successful_main": 0.0}
+    duration = {"probe": 0.0, "failed_main": 0.0, "successful_main": 0.0, "checkpoint": 0.0}
     unknown = 0
     phases = {"prepare_ms": 0, "cleanup_ms": 0}
     missing = {"prepare_ms": 0, "cleanup_ms": 0}
-    for row in rows:
+    for i, row in enumerate(rows):
         measure = gpu_profile.stored(db, row["run_id"])
         d = measure["details"] if measure and isinstance(measure["details"], dict) else {}
         report = d["report"] if isinstance(d.get("report"), dict) else {}
@@ -741,12 +757,18 @@ def accounting(db: DB, plan: Record, rows: list[Record]) -> Record:
             "probe_status": d.get("probe_status"),
             "report_status": report.get("status"),
             "failure": d.get("failure"),
+            "checkpoint": report.get("checkpoint"),
+            "first_update": report.get("first_update"),
+            "updates": report.get("updates"),
+            "combined": gpu_resume.combined(db, rows[i - 1] if i else None, row, measure),
             "pressure": d.get("pressure"),
         }
         if row["started_at"] and d.get("duration_ms") is not None:
             category = (
                 "probe"
                 if row["purpose"] == "probe"
+                else "checkpoint"
+                if row["verdict"] == "checkpoint_exit"
                 else "successful_main"
                 if row["verdict"] == "completed"
                 else "failed_main"

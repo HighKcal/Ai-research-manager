@@ -4,6 +4,7 @@ import time
 
 from . import gpu_planner as planner
 from . import gpu_recovery as recovery
+from . import gpu_resume
 from .common import Problem, Record, now, require
 
 WAITING = {
@@ -79,6 +80,45 @@ def select(plan: Record, view: Record, attempts: list[Record], gpu: Record) -> R
     candidates = sorted(view["candidates"], key=lambda c: c["pair"][0])
     require(candidates and len(attempts) < grant["max_starts"], "gpu_exhausted", 409)
     b = view["budget"]
+    if gpu_resume.pending(attempts):
+        a = attempts[-1]
+        previous = a["selection"]
+        match = next((c for c in candidates if c["candidate_id"] == a["candidate_hash"]), None)
+        require(
+            match
+            and match["history_key"] == previous["history_key"]
+            and match["pair"] == previous["pair"],
+            "gpu_checkpoint",
+            409,
+        )
+        assert match
+        cost = gpu_resume.link(attempts)
+        required = max(gpu_resume.minimum(a), needed(match) + gpu_resume.VRAM_B)
+        capacity(b, required)
+        host = view["host"].copy()
+        host["required_ram_b"] += gpu_resume.RAM_B
+        host["required_disk_b"] += cost["copy_b"]
+        return {
+            **cost,
+            "resume_window": {"first_ns": gpu["first_ns"], "last_ns": gpu["observed_ns"]},
+            "purpose": "resume",
+            "reason": "gpu_resume",
+            "pair": match["pair"],
+            "candidate_id": match["candidate_id"],
+            "history_key": match["history_key"],
+            "budget": b,
+            "host": host,
+            "driver": gpu["driver"],
+            "uuid": gpu["uuid"],
+            "timeout_s": grant["limits"]["timeout_s"],
+            "required_b": required,
+            "floor_b": match["memory"]["floor_b"],
+            "prediction": match["prediction"] | {"upper_b": required, "reusable": False},
+            "max_probed_micro": previous["max_probed_micro"],
+            "monotone": previous["monotone"],
+            "estimated_s": None,
+            "remaining_probe_ms": remaining_ms(policy, attempts),
+        }
     allowed: list[Record] = []
     fresh: list[Record] = []
     waiting = False

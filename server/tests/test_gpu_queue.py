@@ -110,7 +110,8 @@ class Rig:
             assert spec["plan_hash"] == r["plan_hash"] and not set(spec) & {"token", "path"}
             m = spec["pair"][0]
             simulated_report(row, out, peak=m * 512 * MIB, elapsed=100 / m)
-        if row["plan"]["gpu"]["purpose"] != "probe":
+        paused = row["plan"]["gpu"].get("checkpoint", {}).get("pause_at") == 4
+        if row["plan"]["gpu"]["purpose"] != "probe" and not paused:
             supervisor.save(
                 out,
                 "metrics.json",
@@ -131,11 +132,26 @@ class Rig:
             )
             sample.append(t)
         end = {"ended_at": now(), "ended_ns": 5 * TICK, "exit_code": 0, "signal": None}
+        if paused:
+            end["exit_code"] = 75
         if self.damage:
             self.damage(row, out, end, sample)
         with (folder / "resources.jsonl").open("w") as f:
             f.writelines(encode(t) + "\n" for t in sample)
         supervisor.save(folder, "end.json", ids | end)
+        if row["plan"]["gpu"]["level"] == "L3":
+            from airm.results import inventory
+
+            provisional = inventory(out, large=True)[0]
+            with store.tx(True) as db:
+                jobs.update(
+                    db,
+                    row,
+                    "finalizing",
+                    **end,
+                    provisional_json=encode(provisional),
+                    reason=None if end["exit_code"] == 0 else "exit_" + str(end["exit_code"]),
+                )
 
     def run(self, *, until=None, limit=40):
         p = self.view()

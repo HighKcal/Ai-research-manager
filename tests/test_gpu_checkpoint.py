@@ -39,7 +39,7 @@ def l3(root, binding, *, pause=False, resume=None, probe=False, micro=4):
     return out, row, env, args
 
 
-def isolated_cpu(case, source=None, *, code=0, controls=None, setup=None):
+def isolated_cpu(case, source=None, *, code=0, controls=None, setup=None, mounts=None):
     out, row, env, args = case
     assert env["AIRM_BACKEND"] == "cpu" and not env["CUDA_VISIBLE_DEVICES"]
     cmd = [
@@ -59,6 +59,8 @@ def isolated_cpu(case, source=None, *, code=0, controls=None, setup=None):
     for path, target in ((source, "/resume"), (controls, "/control")):
         if path is not None:
             cmd.extend(["--ro-bind", str(path), target])
+    for target, fd in (mounts or {}).items():
+        cmd.extend(["--ro-bind-fd", str(fd), target])
     for key, value in (env | {"AIRM_OUTPUT": "/out", "HOME": "/tmp"}).items():
         cmd.extend(["--setenv", key, value])
     cmd.extend(["--remount-ro", "/", "/venv/bin/python", "-IBu"])
@@ -73,7 +75,17 @@ def isolated_cpu(case, source=None, *, code=0, controls=None, setup=None):
         )
     cmd.extend(["/adapter.py", *args[3:]])
     row["started_ns"] = time.monotonic_ns()
-    r = subprocess.run(cmd, cwd=out, env={}, capture_output=True, timeout=30, check=False)
+    r = subprocess.run(
+        cmd,
+        cwd=out,
+        env={},
+        capture_output=True,
+        timeout=30,
+        check=False,
+        pass_fds=tuple((mounts or {}).values()),
+    )
+    if setup and r.stdout:
+        print(r.stdout.decode("utf-8")[:500])
     row["ended_ns"] = time.monotonic_ns()
     row.update(exit_code=r.returncode, signal=None)
     assert r.returncode == code, (r.returncode, r.stderr[-500:])
@@ -304,3 +316,62 @@ def test_t17_mounted_generation_requires_the_matching_resume_contract(tmp_path, 
     ordinary[2].pop("AIRM_GPU_SPEC")
     files = isolated_cpu(ordinary)
     assert "model.json" in files and "metrics.json" in files
+
+
+def test_t17_descriptor_mount_and_restore_cost(tmp_path, saved_cpu):
+    from contextlib import ExitStack
+
+    from airm import gpu_resume
+    from airm.files import copy_file
+
+    binding, first = saved_cpu
+    case = l3(tmp_path, binding, resume=reference(*first[:2]))
+    folder = tmp_path / "new"
+    target = folder / "resume"
+    target.mkdir(parents=True)
+    inputs = {}
+    for name in ("manifest.json", "state.json"):
+        inputs[name] = copy_file(generation(first[0], 4), name, target)
+        (target / name).chmod(0o400)
+    target.chmod(0o500)
+    setup = """
+import errno,os,resource,tracemalloc
+for path in ("/resume/state.json","/resume/manifest.json"):
+    try:
+        os.chmod(path,0o600)
+    except OSError as e:
+        assert e.errno==errno.EROFS
+    else:
+        raise AssertionError("read-only mount required")
+try:
+    with open("/resume/new", "xb"):
+        pass
+except OSError as e:
+    assert e.errno==errno.EROFS
+else:
+    raise AssertionError("writable directory")
+def measure(frame,event,arg):
+    if frame.f_code.co_name=="restore" and frame.f_code.co_filename=="/adapter.py":
+        if event=="call":
+            global baseline
+            baseline=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            tracemalloc.start()
+        elif event=="return":
+            peak=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            print("CPU restore RSS high-water KiB",baseline,peak,"traced peak B",tracemalloc.get_traced_memory()[1])
+            tracemalloc.stop()
+            sys.setprofile(None)
+sys.setprofile(measure)
+"""
+    with ExitStack() as stack:
+        mounts = gpu_resume.handles(folder, inputs, stack)
+        files = isolated_cpu(case, setup=setup, mounts=mounts)
+    assert "metrics.json" in files
+    assert [step["update"] for step in read_steps(case[0]) if step["optimizer_applied"]] == [
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+    ]

@@ -80,7 +80,7 @@ def consume(
 ) -> Record:
     row = owned(db, key, token)
     eligible(db, row, props)
-    from . import gpu_queue, gpu_reports
+    from . import gpu_queue, gpu_reports, gpu_resume
 
     tag = gpu_queue.binding(db, row)
     shared = False
@@ -88,6 +88,7 @@ def consume(
         plan = row["plan"]
         verify_research(project(db, row["project_id"]), row, actual["revision"], tag)
         if tag:
+            gpu_resume.check_copy(db, row, actual)
             gpu_queue.check_start(
                 db,
                 row,
@@ -97,6 +98,7 @@ def consume(
                     "observed_ns": actual["device"].get("observed_ns")
                     or actual["device"].get("window", {}).get("ended_ns", 0),
                 },
+                copied=tag["purpose"] == "resume",
             )
             require(
                 actual["env"].get("AIRM_GPU_SPEC")
@@ -359,6 +361,10 @@ def enter(
         parent, init = socket.socketpair()
         with parent, init, ExitStack() as stack:
             mounts = mount_handles(store, row, stack)
+            if "resume" in actual:
+                from . import gpu_resume
+
+                mounts.update(gpu_resume.handles(folder, actual["resume"]["files"], stack))
             argv = command(
                 store, row, folder, actual["device"], actual["env"], status.fileno(), mounts
             )
@@ -520,6 +526,14 @@ def supervise(store: Store, key: str, token: str):
             devices.require_gpu_scope(store, row, manifest)
             env["CUDA_VISIBLE_DEVICES"] = plan["gpu_uuid"]
             env["CUDA_MODULE_LOADING"] = "LAZY"
+        restore = None
+        if plan.get("gpu", {}).get("purpose") == "resume":
+            from . import gpu_resume
+
+            inputs = gpu_resume.copy_inputs(store, row, folder)
+            with ExitStack() as checks:
+                gpu_resume.handles(folder, inputs, checks)
+            restore = {"files": inputs, "stamp": gpu_resume.copy_stamp(folder, inputs)}
         trial = desktop.for_run(store, row)
         admission = None
         if row["device"] == "gpu" and plan.get("research"):
@@ -550,6 +564,8 @@ def supervise(store: Store, key: str, token: str):
             "invocation": row["invocation"],
             "cgroup": row["cgroup"],
         }
+        if restore is not None:
+            actual["resume"] = restore
         if plan.get("gpu"):
             from .gpu_profiles import host_budget
 

@@ -15,6 +15,7 @@ from . import (
     gpu_profiles,
     gpu_queue,
     gpu_reports,
+    gpu_resume,
     occupancy,
     training,
     units,
@@ -296,7 +297,9 @@ def finalize(store: Store, row: Record, evidence: Record):
         )
         if report:
             gpu_reports.attach(facts, observation, report)
-        if final == "failed" or (report and report["status"] == "failed"):
+        if (
+            final == "failed" and (guard or not report or report["status"] != "checkpoint_exit")
+        ) or (report and report["status"] == "failed"):
             observation["details"]["failure"] = gpu_failures.classify(
                 facts, evidence, observation, guard, folder, bool(data.get("cuda_trace_id"))
             )
@@ -313,12 +316,17 @@ def finalize(store: Store, row: Record, evidence: Record):
         current = owned(db, key, row["token"])
         expect(current, row["version"])
         require(current["state"] in OCCUPIED, "invalid_transition", 409)
+        artifact_ids: dict[str, str] = {}
         if observation is not None:
+            summary = observation["details"].get("report") or {}
+            if summary.get("checkpoint"):
+                artifact_ids = {name[4:]: uid() for name in gpu_resume.hashes(summary)}
+                summary["checkpoint"]["artifact_ids"] = artifact_ids
             gpu_profile.save(db, facts, observation)
         for name, entry in data["files"].items():
             db.execute(
                 "INSERT INTO artifacts VALUES(?,?,?,?,?)",
-                (uid(), key, name, entry["size"], entry["sha256"]),
+                (artifact_ids.get(name) or uid(), key, name, entry["size"], entry["sha256"]),
             )
         update(
             db,
@@ -611,6 +619,7 @@ class Scheduler:
                     "gpu_consent",
                     "gpu_recovery_proof",
                     "gpu_probe_changed",
+                    "gpu_checkpoint",
                 ):
                     with self.store.tx(True) as db:
                         current = run_row(db, r["run_id"])

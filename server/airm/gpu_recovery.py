@@ -4,7 +4,7 @@ import os
 import time
 from pathlib import Path
 
-from . import desktop
+from . import desktop, gpu_resume
 from . import gpu_failures as failures
 from .common import Problem, Record, encode, fingerprint, now, require
 from .db import DB, Store, one
@@ -189,9 +189,27 @@ def probe_proof(a: Record, obs: Record) -> Record:
             "out/airm-report.json": report["report_hash"],
             "out/airm-steps.jsonl": report["steps_hash"],
             "out/model.json": report["model_hash"],
+            **gpu_resume.hashes(report),
         },
         "evidence_hash": fingerprint(obs),
     }
+
+
+def sealed_inputs(attempts: list[Record]) -> bool:
+    return bool(recovered(attempts)) or gpu_resume.pending(attempts)
+
+
+def exact_contents(folder: int, expected: set[str]):
+    children = {n.split("/", 1)[0] for n in expected}
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            require(entry.name in children, "gpu_recovery_proof", 409)
+            children.remove(entry.name)
+            nested = {n.split("/", 1)[1] for n in expected if n.startswith(entry.name + "/")}
+            if nested:
+                with beneath(folder, entry.name, directory=True) as child:
+                    exact_contents(child, nested)
+        require(not children, "gpu_recovery_proof", 409)
 
 
 def file_stamp(root: Path, attempts: list[Record]) -> str:
@@ -199,18 +217,15 @@ def file_stamp(root: Path, attempts: list[Record]) -> str:
     items = []
     try:
         for a in attempts:
-            proof = a["support"] if a["verdict"] == "passed" else a["recovery"]
+            proof = a["recovery"] if a["verdict"] == "failed" else a["support"]
             names = set(proof["hashes"])
             expected = {k[4:] for k in names if k.startswith("out/")}
             names.update(("start.json", "end.json"))
             if a["verdict"] == "failed":
                 names.add("stderr")
             with root_handle(root / "runs" / a["run_id"]) as fd:
-                with beneath(fd, "out", directory=True) as out, os.scandir(out) as entries:
-                    for entry in entries:
-                        require(entry.name in expected, "gpu_recovery_proof", 409)
-                        expected.remove(entry.name)
-                    require(not expected, "gpu_recovery_proof", 409)
+                with beneath(fd, "out", directory=True) as out:
+                    exact_contents(out, expected)
                 for name in sorted(names):
                     with beneath(fd, name) as node:
                         st = os.fstat(node)
@@ -223,7 +238,7 @@ def file_stamp(root: Path, attempts: list[Record]) -> str:
 
 
 def verify_stamp(db: DB, attempts: list[Record], picked: Record):
-    if not recovered(attempts):
+    if not sealed_inputs(attempts):
         require("recovery_stamp" not in picked, "gpu_recovery_proof", 409)
         return
     root = Path(one(db, "SELECT file FROM pragma_database_list WHERE name='main'")["file"]).parent
@@ -238,11 +253,11 @@ def verify_files(store: Store, attempts: list[Record]) -> str | None:
     """No file reads under the SQLite writer lock. Called also at preflight and launch."""
     from .scheduler import read_evidence
 
-    if not recovered(attempts):
+    if not sealed_inputs(attempts):
         return None
     before = file_stamp(store.root, attempts)
     for a in attempts:
-        proof = a["support"] if a["verdict"] == "passed" else a["recovery"]
+        proof = a["recovery"] if a["verdict"] == "failed" else a["support"]
         rid = a["run_id"]
         with store.tx() as db:
             row = one(db, "SELECT * FROM runs WHERE run_id=?", rid)
@@ -250,7 +265,7 @@ def verify_files(store: Store, attempts: list[Record]) -> str | None:
         try:
             require(
                 all(row.get(k) == v for k, v in read_evidence(folder, row).items())
-                and (a["verdict"] == "passed" or failures.clue(folder) == "marker"),
+                and (a["verdict"] != "failed" or failures.clue(folder) == "marker"),
                 "gpu_recovery_proof",
                 409,
             )
@@ -291,6 +306,7 @@ def check_link(
     issued_ms: int | None = None,
     issued_ns: int | None = None,
 ):
+    gpu_resume.check_link(prior, picked, issued_ms, issued_ns)
     bad = recovered(prior)
     if not bad:
         require(

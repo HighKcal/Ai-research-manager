@@ -90,6 +90,13 @@ def records(db: DB, root: Path) -> tuple[dict[str, str | None], list[str]]:
                         files[loc + name] = None
             if run["actual"]:
                 files[loc + "actual.json"] = digest(encode(run["actual"]).encode())
+                if run["plan"].get("gpu", {}).get("purpose") == "resume":
+                    source = (run["actual"].get("resume") or {}).get("files", {})
+                    require(
+                        set(source) == {"manifest.json", "state.json"}, "archive_gpu_report", 409
+                    )
+                    for name, sha in source.items():
+                        files[loc + "resume/" + name] = sha
             for row in all_rows(db, "SELECT * FROM artifacts WHERE run_id=?", run["run_id"]):
                 files[loc + "out/" + relative(row["name"])] = row["sha256"]
     if db.execute(
