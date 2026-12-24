@@ -506,6 +506,56 @@ def test_t13_retry_comparison_and_baseline_denied(lab, monkeypatch):
     )
 
 
+def test_t13_t20_only_main_training_can_be_linked_as_paper_evidence(lab, monkeypatch):
+    from tests.test_evidence import confirm, initial, proof
+
+    rig = Rig(lab, monkeypatch)
+    plan = rig.run()
+    assert plan["state"] == "completed"
+    pid, rev = plan["project_id"], plan["revision_id"]
+    paper = initial(lab, pid)
+    eid, cid = paper["edition_id"], paper["citation_id"]
+    source = proof(lab)
+    lab.pc.post(f"/editions/{eid}/verify", **source)
+    assert confirm(lab, cid)["state"] == "confirmed"
+    app = lab.phone.post(
+        f"/citations/{cid}/applications",
+        2,
+        edition_version=2,
+        path="adapter.py",
+        symbol="train",
+        revision_id=rev,
+    )["application_id"]
+    for attempt in plan["attempts"]:
+        key = attempt["run_id"]
+        run = lab.pc.get("/runs/" + key)
+        probe = attempt["purpose"] == "probe"
+        response = lab.phone.post(
+            f"/applications/{app}/runs",
+            1,
+            run_id=key,
+            run_version=run["version"],
+            edition_version=2,
+            observation="synthetic fixture",
+            limitations="simulation only",
+            code=409 if probe else 201,
+        )
+        if probe:
+            assert response["code"] == "gpu_probe_result"
+        else:
+            assert response["state"] == "linked" and response["run_id"] == key
+    main = plan["attempts"][-1]["run_id"]
+    for path in (f"/runs/{main}", f"/revisions/{rev}/evidence?path=adapter.py&project_id={pid}"):
+        link = lab.pc.get(path)["citations"][0]
+        assert link["citation_id"] == cid and link["edition"]["sha256"] == source["sha256"]
+        application = link["applications"][0]
+        assert application["path"] == "adapter.py" and application["symbol"] == "train"
+        assert [r["run"]["run_id"] for r in application["results"]] == [main]
+        assert application["results"][0]["run"]["metrics"]["source"] == "simulated"
+    with lab.store.tx() as db:
+        assert db.execute("SELECT run_id FROM application_runs").fetchall() == [{"run_id": main}]
+
+
 def test_t13_mutating_spec_or_fresh_memory_stops_before_consume(lab, monkeypatch):
     rig = Rig(lab, monkeypatch)
 
