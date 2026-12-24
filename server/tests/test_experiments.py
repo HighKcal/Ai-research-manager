@@ -276,7 +276,7 @@ def test_device_rules(lab, queue, when):
         assert first["state"] == "cancelled" and not first["consumed_at"]
 
 
-def test_foreign_unit_holds_dispatch_but_not_our_verified_cleanup(lab, queue, monkeypatch):
+def blocked_service(lab, queue, monkeypatch):
     url, create = queue
     first, second = lab.pc.post(url, **create())["run_ids"]
     row = reserve_one(lab, first)
@@ -291,6 +291,42 @@ def test_foreign_unit_holds_dispatch_but_not_our_verified_cleanup(lab, queue, mo
         "ExecMainExitTimestampMonotonic": "12",
     }
     monkeypatch.setattr(units, "inspect", lambda name: exited)
+    return first, second, row, exited
+
+
+@pytest.mark.parametrize("scenario", ["released", "occupied", "changed", "probe_failed"])
+def test_worker_exit_only_collects_its_verified_released_service(lab, queue, monkeypatch, scenario):
+    from threading import Event
+
+    from airm.worker import dispatch
+
+    first, second, row, exited = blocked_service(lab, queue, monkeypatch)
+    if scenario != "occupied":
+        Scheduler(lab.store).tick()
+    if scenario == "changed":
+        exited["InvocationID"] = "different"
+    foreign = f"airm-run-{uid()}.service"
+    calls = []
+
+    def visible():
+        if scenario == "probe_failed":
+            raise Problem(503, "service_query")
+        return {foreign, row["unit"]}
+
+    monkeypatch.setattr(units, "units", visible)
+    monkeypatch.setattr(units, "systemctl", lambda *args: calls.append(args))
+    stopped = Event()
+    stopped.set()  # SIGINT after release, before the next scheduler iteration
+    dispatch(lab.store, stopped)
+    assert calls == ([("stop", row["unit"])] if scenario == "released" else [])
+    with lab.store.tx() as db:
+        assert bool(run_row(db, first)["cleaned_at"]) == (scenario == "released")
+        assert slot(db)["run_id"] == (first if scenario == "occupied" else None)
+        assert not run_row(db, second)["token"]
+
+
+def test_foreign_unit_holds_dispatch_but_not_our_verified_cleanup(lab, queue, monkeypatch):
+    first, second, row, _ = blocked_service(lab, queue, monkeypatch)
     scheduler = Scheduler(lab.store)
     scheduler.tick()
     # Reproduce discovery of another data directory's unit before ours.

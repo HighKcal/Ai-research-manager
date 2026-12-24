@@ -6,7 +6,7 @@ import socket
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 from .actor import Actor
 from .codex_isolation import authorize
@@ -56,6 +56,11 @@ def dispatch(store: Store, stopped: threading.Event, cuda_batch: str | None = No
         except Problem, OSError:
             stopped.wait(0.8)
         stopped.wait(0.3)
+    # A shutdown may land in the gap between releasing a slot and collecting
+    # the exited service. Do not tick again or start another queued job.
+    # Unconfirmed cleanup remains pending for the next worker.
+    with suppress(Problem, OSError):
+        scheduler.clear_services()
 
 
 @contextmanager

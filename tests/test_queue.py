@@ -148,6 +148,23 @@ def test_competing_worker_rejected_before_service_creation(lab, services):
     assert lab.pc.get("/me")["worker"] == "stopped"
 
 
+def test_orderly_worker_exit_immediately_after_last_release(lab, services):
+    project, revision = example(lab)
+    for options in ((), ("--user-service",)):
+        body = batch_body(lab, project, revision, [1])
+        (key,) = lab.pc.post(f"/projects/{project}/batches", **body)["run_ids"]
+        services.start("worker", *options)
+        row = wait_for(lab, key, {"succeeded"})
+        assert row["released_at"]
+        services.stop("worker")
+        # No replacement worker or recovery helper should be needed here.
+        with lab.store.tx() as db:
+            assert run_row(db, key)["cleaned_at"]
+            assert one(db, "SELECT * FROM slot")["run_id"] is None
+        assert row["unit"] not in units.units()
+        observations(lab, [key])
+
+
 def test_workerless_cleanup_reconciles_only_the_started_trial(lab, services):
     from conftest import reconcile_test_services
 

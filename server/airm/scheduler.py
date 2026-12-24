@@ -370,7 +370,8 @@ class Scheduler:
         for unit in units.units():
             with self.store.tx() as db:
                 row = db.execute(
-                    "SELECT * FROM runs WHERE unit=? AND released_at IS NOT NULL AND boot=?",
+                    "SELECT * FROM runs WHERE unit=? AND released_at IS NOT NULL "
+                    "AND cleaned_at IS NULL AND boot=?",
                     (unit, boot_id()),
                 ).fetchone()
             if not row:
