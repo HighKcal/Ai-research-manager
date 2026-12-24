@@ -102,10 +102,21 @@ def records(db: DB, root: Path) -> tuple[dict[str, str | None], list[str]]:
     if db.execute(
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='gpu_observations'"
     ).fetchone():
-        for obs in all_rows(
-            db, "SELECT run_id,trace_hash FROM gpu_observations WHERE trace_hash IS NOT NULL"
+        from . import gpu_boundary
+
+        for obs in db.execute(
+            "SELECT run_id,trace_hash,json_extract(details_json,'$.report.control') AS decision_json FROM gpu_observations"
         ):
-            files["runs/" + relative(obs["run_id"]) + "/resources.jsonl"] = obs["trace_hash"]
+            loc = "runs/" + relative(obs["run_id"]) + "/"
+            if obs["trace_hash"] is not None:
+                files[loc + "resources.jsonl"] = obs["trace_hash"]
+            decision = obs["decision"]
+            if decision is not None:
+                name = loc + gpu_boundary.PATH
+                expected = decision.get("request_hash")
+                require((name in files) == (expected is not None), "archive_gpu_report", 409)
+                if expected is not None:
+                    files[name] = expected
     if db.execute(
         "SELECT 1 FROM sqlite_schema WHERE name='gpu_choices' AND type='table'"
     ).fetchone():

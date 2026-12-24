@@ -148,6 +148,11 @@ def simulated_report(row, out, *, peak=1000, elapsed=1000, stop=False, shrink_af
             {"start": 1, "end": shrink_after, "pair": spec["pair"]},
             {"start": index, "end": 10, "pair": pair},
         ]
+    if stop or shrink_after is not None:
+        command = next(s for s in steps if "control" in s)
+        command["received_ns"] = row["started_ns"] + max(
+            900_000_000, round((command["seq"] - 1) * elapsed * 1_000_000) + 1
+        )
     if not pause_at:
         (out / "model.json").write_text(encode(model))
     (out / "airm-steps.jsonl").write_text("".join(encode(step) + "\n" for step in steps))

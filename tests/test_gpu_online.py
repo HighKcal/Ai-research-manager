@@ -2,11 +2,12 @@
 
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 
 import pytest
 from test_gpu_checkpoint import generation, isolated_cpu, l3, read_steps, reference, scope
 
-from airm import gpu_reports
+from airm import gpu_online, gpu_reports
 from airm.common import Problem, decode, digest, encode, fingerprint, uid
 from airm.files import atomic
 
@@ -77,8 +78,9 @@ def clip(*a, **kw):
 torch.nn.utils.clip_grad_norm_ = clip
 """
 
-    with ThreadPoolExecutor(1) as pool:
-        task = pool.submit(isolated_cpu, case, controls=control, setup=setup)
+    with ExitStack() as stack, ThreadPoolExecutor(1) as pool:
+        handle = gpu_online.handle(control.parent, stack)
+        task = pool.submit(isolated_cpu, case, mounts={"/control": handle}, setup=setup)
         deadline = time.monotonic() + 20
         while not (out / "ready").exists():
             if task.done():
@@ -112,6 +114,10 @@ def test_t18_pressure_arrives_during_accumulation(tmp_path):
     assert gpu_reports.spec(row) == decode(case[2]["AIRM_GPU_SPEC"])
     result = gpu_reports.check(row, out, files)
     assert result["segments"] == segments
+    assert result["segment_work"] == [
+        {"updates": 2, "samples": 32, "tokens": sum(v["valid_units"] for v in units[:2])},
+        {"updates": 8, "samples": 128, "tokens": sum(v["valid_units"] for v in units[2:])},
+    ]
     assert result["control"]["state"] == "applied"
     assert result["control"]["ack"] == ack
     assert result["control"]["request_hash"] == digest(encode(request).encode())

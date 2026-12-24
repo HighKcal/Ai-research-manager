@@ -6,10 +6,10 @@ from typing import Annotated
 from fastapi import APIRouter, Query
 from pydantic import Field
 
+from . import gpu_online, gpu_resume, jobs, research
 from . import gpu_planner as planner
 from . import gpu_profiles as profiles
 from . import gpu_reports as reports
-from . import gpu_resume, jobs, research
 from .access import Api, Id, Write
 from .catalog import project
 from .common import Record, boot_id, encode, fingerprint, now, require, uid
@@ -307,7 +307,9 @@ def instrumented(ctx: profiles.Context, profile: planner.Profile):
 def grant(ctx: profiles.Context, view: Record) -> Record:
     pol = ctx.policy
     require(
-        pol.mode in ("auto", "reproduce") and not pol.online_change and pol.advice == "off",
+        pol.mode in ("auto", "reproduce")
+        and pol.advice == "off"
+        and not (pol.online_change and pol.reuse == "from_start"),
         "gpu_mode",
     )
     require(ctx.profile and view["candidates"], "gpu_candidates")
@@ -360,6 +362,7 @@ def grant(ctx: profiles.Context, view: Record) -> Record:
         "evaluation": ctx.project["spec"]["evaluation"],
         "max_starts": pol.max_probes + 1 + pol.max_extra_runs,
         "seal_observation": True,
+        **gpu_online.grant(pol, profile, view),
         **({"checkpoint": gpu_resume.allowance()} if pol.reuse == "checkpoint" else {}),
     }
 
@@ -758,6 +761,9 @@ def accounting(db: DB, plan: Record, rows: list[Record]) -> Record:
             "report_status": report.get("status"),
             "failure": d.get("failure"),
             "checkpoint": report.get("checkpoint"),
+            "control": report.get("control"),
+            "segments": report.get("segments"),
+            "segment_work": report.get("segment_work"),
             "first_update": report.get("first_update"),
             "updates": report.get("updates"),
             "combined": gpu_resume.combined(db, rows[i - 1] if i else None, row, measure),

@@ -66,8 +66,36 @@ def allocation(values, total: int) -> int | None:
     return None if missing else amount
 
 
+def recorded_device(row: Record) -> Record:
+    """Distinguish malformed execution evidence from an ordinary pending plan."""
+    actual = row.get("actual")
+    plan = row.get("plan") or {}
+    if actual is None:
+        return {"source": "unknown"} if plan.get("gpu") and row.get("started_at") else {}
+    if not isinstance(actual, dict) or not isinstance(actual.get("device"), dict):
+        return {"source": "unknown"}
+    device = actual["device"]
+    if "source" in device and device["source"] not in ("simulated", "measured"):
+        return device | {"source": "unknown"}
+    # Physical NVML readings can predate the explicit source field. For a
+    # delegated attempt, the frozen evaluation also records the effective source.
+    if plan.get("gpu") and plan.get("evaluation"):
+        expected = plan["evaluation"]
+        if device.get("source") == "simulated":
+            expected = expected | {"source": "simulated"}
+        env = actual.get("env")
+        if (
+            not isinstance(env, dict)
+            or env.get("AIRM_EVALUATION") != encode(expected)
+            or "source" not in device
+            and not device.get("driver")
+        ):
+            return device | {"source": "unknown"}
+    return device
+
+
 def origin(row: Record) -> str:
-    device = (row.get("actual") or {}).get("device") or {}
+    device = recorded_device(row)
     source = device.get("source", "measured" if device.get("driver") else "unknown")
     return source if source in ("measured", "simulated") else "unknown"
 
@@ -123,10 +151,7 @@ def check_sample(item: Record, row: Record, previous: int) -> int:
         and gpu.get("source", origin(row)) == origin(row)
         and (
             "total_bytes" not in gpu
-            or ((row.get("actual") or {}).get("device") or {}).get(
-                "total_bytes", gpu["total_bytes"]
-            )
-            == gpu["total_bytes"]
+            or recorded_device(row).get("total_bytes", gpu["total_bytes"]) == gpu["total_bytes"]
         )
         and (
             gpu.get("uuid") == row["plan"]["gpu_uuid"]
@@ -164,6 +189,7 @@ def summarize(
     peak = ram = low = cpu_start = cpu_end = ram_high = None
     external = external_peak = None
     pressure = Pressure(headroom_b)
+    first_pressure = None
     cpu_count = 0
     total = device_bytes
     errors: Counter[str] = Counter()
@@ -260,6 +286,8 @@ def summarize(
                     occupancy = number(gpu["external_vram_bytes"], size)
                     external_peak = max(external_peak or 0, occupancy)
             pressure.feed(free if not issues and amount is not None else None, occupancy)
+            if pressure.active and first_pressure is None:
+                first_pressure = stamp
         except Problem as exc:
             invalid = exc.code
         except ValueError, TypeError, KeyError, RecursionError, OverflowError:
@@ -306,6 +334,7 @@ def summarize(
             "external_count_max": external,
             "external_peak_b": external_peak,
             "pressure": pressure.summary(),
+            "pressure_first_ns": first_pressure,
         },
     }
 
@@ -338,7 +367,7 @@ def recent_pressure(samples: list[Record], headroom_mib: int) -> Record:
 
 def observe(folder: Path, row: Record, expected=None, *, headroom_mib: int = 768) -> Record:
     actual = row.get("actual") or {}
-    device = actual.get("device", {})
+    device = recorded_device(row)
     source = origin(row)
     ids = {k: row.get(k) for k in ("boot", "invocation", "cgroup")}
     uuid = row["plan"]["gpu_uuid"]

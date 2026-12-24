@@ -10,7 +10,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from . import desktop, devices, occupancy, research, training, units
+from . import desktop, devices, gpu_online, occupancy, research, training, units
 from .actor import ticks
 from .catalog import project
 from .common import Problem, Record, boot_id, decode, encode, fingerprint, now, require
@@ -295,6 +295,7 @@ def monitor(
         if plan.get("research")
         else row["device"] == "gpu"
     )
+    publisher = gpu_online.Publisher(row) if "online" in plan.get("gpu", {}) else None
     while True:
         reading = sample_to(folder, row, trial)
         if guarded:
@@ -317,6 +318,8 @@ def monitor(
                 return
             if limit:
                 return
+        if publisher:
+            publisher.offer(folder, reading)
         if select.select([parent], [], [], 0.4 if guarded or row["device"] == "gpu" else 2)[0]:
             return
 
@@ -361,6 +364,9 @@ def enter(
         parent, init = socket.socketpair()
         with parent, init, ExitStack() as stack:
             mounts = mount_handles(store, row, stack)
+            if "online" in row["plan"].get("gpu", {}):
+                require("/control" not in mounts, "gpu_boundary", 409)
+                mounts["/control"] = gpu_online.handle(folder, stack)
             if "resume" in actual:
                 from . import gpu_resume
 
@@ -572,6 +578,9 @@ def supervise(store: Store, key: str, token: str):
             actual["gpu_host"] = host_budget(store.root, plan)
         if admission:
             actual["memory_events_before"] = devices.memory_events(row["cgroup"])
+        if "online" in plan.get("gpu", {}):
+            require(device.get("source") == "simulated", "gpu_boundary", 409)
+            (folder / "control").mkdir(mode=0o700)
         save(folder, "actual.json", actual)
         if admission:
             enter(store, row, props, folder, actual, admission)

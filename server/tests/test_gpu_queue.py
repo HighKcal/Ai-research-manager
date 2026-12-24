@@ -29,6 +29,7 @@ class Rig:
         self.damage: Callable | None = None
         self.hook: Callable | None = None
         self.probes = 0
+        self.acknowledge_pressure = False
         self.s = scheduler.Scheduler(lab.store)
         if l1:
             from tests.test_gpu_planner import project_case, register_profile
@@ -102,6 +103,7 @@ class Rig:
         with store.tx(True) as db:
             row = jobs.update(db, row, "running", **start)
         out = folder / "out"
+        paused = False
         if row["plan"]["gpu"]["level"] == "L1":
             assert "AIRM_GPU_SPEC" not in actual["env"]
             m = row["plan"]["parameters"]["mb"]
@@ -109,8 +111,16 @@ class Rig:
             spec = decode(actual["env"]["AIRM_GPU_SPEC"])
             assert spec["plan_hash"] == r["plan_hash"] and not set(spec) & {"token", "path"}
             m = spec["pair"][0]
-            simulated_report(row, out, peak=m * 512 * MIB, elapsed=100 / m)
-        paused = row["plan"]["gpu"].get("checkpoint", {}).get("pause_at") == 4
+            action = spec.get("online", {}).get("action") if self.acknowledge_pressure else None
+            report, _ = simulated_report(
+                row,
+                out,
+                peak=m * 512 * MIB,
+                elapsed=100 / m,
+                stop=action == "save_and_exit",
+                shrink_after=2 if action == "shrink_next" else None,
+            )
+            paused = report["status"] == "checkpoint_exit"
         if row["plan"]["gpu"]["purpose"] != "probe" and not paused:
             supervisor.save(
                 out,
@@ -713,10 +723,17 @@ def test_t11_use_window_minimum_when_consuming(lab, monkeypatch):
     assert p["attempts"][0]["reason"] == "insufficient_memory"
 
 
-def test_t11_interrupt_without_observations_blocks_historical_reuse(lab, monkeypatch):
+@pytest.mark.parametrize("legacy_driver", [False, True])
+def test_t11_interrupt_without_observations_blocks_historical_reuse(
+    lab, monkeypatch, legacy_driver
+):
     from airm import gpu_planner, gpu_profiles
 
     rig = Rig(lab, monkeypatch, {"mode": "reproduce"})
+    # Only the synthetic launch receipt exists. Exercise a consistent legacy
+    # driver and evaluation together, then the same interrupted simulation.
+    if legacy_driver:
+        rig.device.pop("source")
     save = supervisor.save
     # The test service has a valid start but the exit file was never written.
     monkeypatch.setattr(
@@ -734,13 +751,17 @@ def test_t11_interrupt_without_observations_blocks_historical_reuse(lab, monkeyp
             rig.profile,
             gpu_planner.Policy(mode="reproduce"),
         )
-        assert not gpu_profiles.observations(db, ctx, IDLE, {key})
         assert not db.execute("SELECT 1 FROM gpu_observations").fetchone()
-        # Synthetic metadata only. No measurements or successful results are created.
-        db.execute(
-            "UPDATE runs SET actual_json=json_remove(actual_json,'$.device.source') WHERE run_id=?",
-            (a["run_id"],),
-        )
+        if not legacy_driver:
+            assert not gpu_profiles.observations(db, ctx, IDLE, {key})
+            # Removing a source label must not turn an interrupted simulation into
+            # a measurement when its frozen evaluation still says simulated.
+            db.execute(
+                "UPDATE runs SET actual_json=json_remove(actual_json,'$.device.source') WHERE run_id=?",
+                (a["run_id"],),
+            )
+            assert not gpu_profiles.observations(db, ctx, IDLE, {key})
+            return
         rows = gpu_profiles.observations(db, ctx, IDLE, {key})
         assert key in rows and len(rows[key]) == 1
         pred = gpu_planner.predict(0, rows[key])

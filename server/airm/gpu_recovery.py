@@ -167,7 +167,7 @@ def enforce_delay(attempts: list[Record]):
         )
 
 
-def probe_proof(a: Record, obs: Record) -> Record:
+def probe_proof(db: DB, parent: Record, a: Record, obs: Record) -> Record:
     details = obs["details"]
     report = details.get("report") or {}
     require(
@@ -182,9 +182,39 @@ def probe_proof(a: Record, obs: Record) -> Record:
         "gpu_probe_changed",
         409,
     )
+    execution = {}
+    if parent["policy"].get("online_change"):
+        row = one(
+            db,
+            "SELECT * FROM runs WHERE project_id=? AND run_id=?",
+            parent["project_id"],
+            a["run_id"],
+        )
+        gpu_resume.check_execution(db, a, row)
+        plan = row["plan"]
+        require(
+            row["consumed_at"]
+            and row["cleaned_at"]
+            and row["device_id"] == parent["accepted_by"]
+            and row["revision_id"] == parent["revision_id"]
+            and row["actual"]["device"]["source"] == obs["source"] == "simulated"
+            and row["plan_hash"] == fingerprint(plan)
+            and plan["gpu"]["candidate_hash"] == a["candidate_hash"]
+            and plan["gpu"]["prediction_hash"] == a["prediction_hash"]
+            and plan["gpu"]["consent_hash"] == parent["consent_hash"],
+            "gpu_probe_changed",
+            409,
+        )
+        execution = {
+            "actual.json": fingerprint(row["actual"]),
+            "plan.json": fingerprint(
+                {"run_id": row["run_id"], "plan": plan, "hash": row["plan_hash"]}
+            ),
+        }
     return {
         "run_id": a["run_id"],
         "hashes": {
+            **execution,
             "resources.jsonl": obs["trace_hash"],
             "out/airm-report.json": report["report_hash"],
             "out/airm-steps.jsonl": report["steps_hash"],
@@ -196,7 +226,11 @@ def probe_proof(a: Record, obs: Record) -> Record:
 
 
 def sealed_inputs(attempts: list[Record]) -> bool:
-    return bool(recovered(attempts)) or gpu_resume.pending(attempts)
+    return (
+        bool(recovered(attempts))
+        or gpu_resume.pending(attempts)
+        or bool(attempts and attempts[0].get("selection", {}).get("boundary_check"))
+    )
 
 
 def exact_contents(folder: int, expected: set[str]):

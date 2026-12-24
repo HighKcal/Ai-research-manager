@@ -5,6 +5,7 @@ from pathlib import Path
 from .common import Record, digest, encode, fingerprint, require
 from .files import beneath, read_fd, root_handle
 from .gpu_checkpoint import PAUSE, identifier
+from .gpu_profile import recorded_device
 
 PATH = "control/request.json"
 ERR = "gpu_boundary"
@@ -51,7 +52,7 @@ def request(row: Record) -> bytes:
     require(
         row["plan"]["device"] == "cpu"
         or row["plan"]["device"] == "gpu"
-        and ((row.get("actual") or {}).get("device") or {}).get("source") == "simulated",
+        and recorded_device(row).get("source") == "simulated",
         ERR,
     )
     return encode(
@@ -79,6 +80,9 @@ class Receipt:
     """Reconstruct only from the frozen plan, supervisor file and ordered step records."""
 
     def __init__(self, row: Record, folder: Path, params: Record):
+        self.start, self.end = row["started_ns"], row["ended_ns"]
+        self.received: int | None = None
+        self.before_ns = 0
         self.target = params["online"]
         self.initial = params["pair"]
         self.raw = read(folder)
@@ -87,7 +91,9 @@ class Receipt:
         self.ack: Record | None = None
         self.split: int | None = None
 
-    def step(self, current: Record, phase: str, before: int, paused: bool) -> Record:
+    def step(
+        self, current: Record, phase: str, before: int, paused: bool, elapsed_ns: int
+    ) -> Record:
         if "control" not in current:
             return {}
         require(
@@ -116,10 +122,19 @@ class Receipt:
         self.ack = ack
         if applies and not stop:
             self.split = before
-        return {"control": ack}
+        received = current.get("received_ns")
+        require(
+            type(received) is int and self.start + elapsed_ns <= received < self.end,
+            "gpu_control_time",
+        )
+        self.before_ns = elapsed_ns
+        self.received = received
+        return {"control": ack, "received_ns": received}
 
-    def finish(self, paused: bool) -> Record:
+    def finish(self, paused: bool, elapsed_ns: int) -> Record:
         require(self.raw is None or self.ack is not None, "gpu_control_unknown")
+        if self.received is not None:
+            require(self.received + elapsed_ns - self.before_ns <= self.end, "gpu_control_time")
         applied = self.ack is not None and self.ack["reason"] is None
         require(paused == (self.save and applied), "gpu_control_ack")
         return {
@@ -127,6 +142,7 @@ class Receipt:
             "action": self.target["action"],
             "request_hash": digest(self.raw) if self.raw is not None else None,
             "ack": self.ack,
+            "received_ns": self.received,
         }
 
     def segments(self, update: int) -> Record:
@@ -145,18 +161,23 @@ def qualify(row: Record, observation: Record, report: Record):
     target = row["plan"]["gpu"]["online"]
     outcome = report.get("control") or {}
     pressure = observation["details"].get("pressure") or {}
+    first = observation["details"].get("pressure_first_ns")
+    received = outcome.get("received_ns")
     trusted = (
         observation["quality"] == "complete"
-        and observation["source"]
-        == (row.get("actual") or {}).get("device", {}).get("source")
-        == "simulated"
+        and observation["source"] == recorded_device(row).get("source") == "simulated"
+        and isinstance(pressure, dict)
+        and type(pressure.get("headroom_b")) is int
+        and pressure["headroom_b"] == target["headroom_b"]
+        and type(pressure.get("episodes")) is int
         and (
-            outcome.get("state") != "applied"
-            or isinstance(pressure, dict)
-            and type(pressure.get("headroom_b")) is int
-            and pressure["headroom_b"] == target["headroom_b"]
-            and type(pressure.get("episodes")) is int
+            outcome.get("state") == "idle"
+            and pressure["episodes"] == 0
+            or outcome.get("state") in ("applied", "rejected")
             and pressure["episodes"] > 0
+            and type(first) is int
+            and type(received) is int
+            and row["started_ns"] <= first <= received < row["ended_ns"]
         )
     )
     if not trusted and report["status"] in ("verified", "checkpoint_exit"):
@@ -168,3 +189,5 @@ def qualify(row: Record, observation: Record, report: Record):
             "request_hash": outcome.get("request_hash"),
         }
         report.pop("segments", None)
+        report.pop("segment_work", None)
+        report.pop("throughput", None)

@@ -70,6 +70,9 @@ def test_t18_only_approved_control_contract(change):
         "no_request",
         "malformed",
         "measured",
+        "timing_early",
+        "timing_late",
+        "timing_type",
     ],
 )
 def test_t18_full_evidence_required(tmp_path, damage):
@@ -109,6 +112,12 @@ def test_t18_full_evidence_required(tmp_path, damage):
         (tmp_path / gpu_boundary.PATH).write_text("{")
     if damage == "measured":
         row["actual"]["device"]["source"] = "measured"
+    if damage == "timing_early":
+        steps[3]["received_ns"] = row["started_ns"] + 10
+    if damage == "timing_late":
+        steps[3]["received_ns"] = row["ended_ns"] - 10
+    if damage == "timing_type":
+        steps[3]["received_ns"] = float(steps[3]["received_ns"])
     (out / "airm-report.json").write_text(encode(rep))
     (out / "airm-steps.jsonl").write_text("".join(encode(step) + "\n" for step in steps))
     (out / "metrics.json").write_text("{}")
@@ -138,7 +147,7 @@ def test_t18_checkpoint_cannot_claim_control_without_pressure(tmp_path, missing)
     obs = {
         "quality": "partial" if missing == "quality" else "complete",
         "source": "measured" if missing == "source" else "simulated",
-        "details": {"pressure": pressure},
+        "details": {"pressure": pressure, "pressure_first_ns": 2},
     }
     if missing == "device":
         row["actual"]["device"]["source"] = "measured"

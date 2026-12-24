@@ -406,7 +406,7 @@ def observations(db: DB, ctx: Context, gpu: Record, keys: set[str]) -> dict[str,
     ):
         # A started child can lose its entire trace or exit record. Its
         # independent launch receipt still excludes automatic history reuse.
-        actual = (row["actual"] or {}).get("device") or {}
+        actual = gpu_profile.recorded_device(row)
         if (
             actual.get("source", "measured") != "measured"
             or actual.get("driver") != gpu["driver"]

@@ -3,7 +3,7 @@
 import time
 from collections.abc import Callable
 
-from . import desktop, devices, gpu_resume, jobs, research
+from . import desktop, devices, gpu_online, gpu_resume, jobs, research
 from . import gpu_planner as planner
 from . import gpu_plans as plans
 from . import gpu_profiles as profiles
@@ -37,6 +37,7 @@ def check_cost(plan: Record, prior: list[Record], picked: Record):
     )
     retry = purpose == "retry"
     recovery.check_link(prior, picked)
+    gpu_online.check_link(plan, prior, picked)
     if purpose == "resume":
         require(
             gpu_resume.pending(prior)
@@ -150,6 +151,7 @@ def build(
         "prediction_hash": fingerprint(picked),
         "level": profile.level,
         **gpu_resume.contract(parent, picked),
+        **gpu_online.contract(parent, picked),
     }
     predecessor = picked.get("recovery", {}).get("failures")
     retry_of = predecessor[-1] if predecessor and purpose in ("probe", "retry") else None
@@ -260,7 +262,7 @@ def check_host(requirements: Record, host: Record):
             require(host[key] is not None and host[key] >= need, reason, 409)
 
 
-def issue(db: DB, plan: Record, picked: Record, env: Record):
+def issue(db: DB, plan: Record, picked: Record, env: Record, gpu: Record):
     current = plans.get(db, plan["gpu_plan_id"])
     expect(current, plan["version"])
     require(
@@ -285,6 +287,12 @@ def issue(db: DB, plan: Record, picked: Record, env: Record):
     prediction_hash = fingerprint(picked)
     issued_ms, issued_ns = now(), time.monotonic_ns()
     require(not plans.expired(current, issued_ms, issued_ns), "gpu_expired", 409)
+    require(
+        0 <= issued_ns - gpu["observed_ns"] <= desktop.MAX_GAP * 10**9
+        and 0 <= issued_ns - gpu["first_ns"] <= 3 * 10**9,
+        "gpu_sampling",
+        409,
+    )
     recovery.check_link(prior, picked, issued_ms=issued_ms, issued_ns=issued_ns)
     db.execute(
         "INSERT INTO gpu_attempts(gpu_plan_id,ordinal,project_id,run_id,purpose,candidate_hash,"
@@ -358,8 +366,8 @@ def outcomes(db: DB, key: str) -> list[Record]:
             if parent["grant"]["level"] == "L3":
                 require(obs["details"]["report"].get("checkpoint"), "gpu_checkpoint", 409)
                 gpu_resume.artifacts(db, a["run_id"], obs["details"]["report"])
-            a["support"] = recovery.probe_proof(a, obs)
-            if parent["policy"]["reuse"] != "none":
+            a["support"] = recovery.probe_proof(db, parent, a, obs)
+            if gpu_online.checks_probes(parent):
                 detail = one(
                     db,
                     "SELECT detail_json FROM gpu_plan_history WHERE gpu_plan_id=? AND state='pending' AND json_extract(detail_json,'$.run_id')=? AND json_extract(detail_json,'$.verdict')='passed'",
@@ -465,11 +473,14 @@ def process(db: DB, *, stopped_only: bool = False):
             reason = "gpu_recovery_proof"
         elif verdict == "passed":
             next_state = "pending"
-            if parent["policy"]["reuse"] != "none":
+            if gpu_online.checks_probes(parent):
                 assert obs is not None
-                detail["support_hash"] = fingerprint(
-                    recovery.probe_proof(a | {"verdict": verdict}, obs)
-                )
+                try:
+                    detail["support_hash"] = fingerprint(
+                        recovery.probe_proof(db, parent, a | {"verdict": verdict}, obs)
+                    )
+                except Problem, KeyError, TypeError, ValueError:
+                    next_state, reason = "review", "gpu_probe_changed"
         elif verdict == "checkpoint_exit":
             try:
                 assert obs is not None
@@ -672,7 +683,7 @@ class Dispatch:
                         return
                     if current["state"] == "waiting":
                         current = plans.change(db, current, "pending")
-                    issue(db, current, picked, env)
+                    issue(db, current, picked, env, gpu)
                     self.windows.pop(key, None)
                     return
             except (Problem, OSError, ValueError, KeyError, TypeError, ArithmeticError) as exc:
@@ -724,6 +735,7 @@ def check_attempts(db: DB, parent: Record, profile: Record, history: list[Record
             409,
         )
         gpu_resume.check_row(item)
+        gpu_online.check_link(parent, prior[: index - 1], picked)
         if parent["grant"]["level"] == "L3":
             gpu_resume.check_execution(db, item, run)
         recovery.check_link(
@@ -811,8 +823,8 @@ def check_attempts(db: DB, parent: Record, profile: Record, history: list[Record
                     409,
                 )
         if item["verdict"] == "passed":
-            item["support"] = recovery.probe_proof(item, obs)
-            if parent["policy"]["reuse"] != "none" and follow and follow["state"] != "stopped":
+            item["support"] = recovery.probe_proof(db, parent, item, obs)
+            if gpu_online.checks_probes(parent) and follow and follow["state"] != "stopped":
                 require(
                     follow["detail"].get("support_hash") == fingerprint(item["support"]),
                     "archive_gpu_attempt",

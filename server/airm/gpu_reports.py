@@ -18,7 +18,7 @@ from .common import Problem, Record, decode, digest, encode, fingerprint, requir
 from .files import beneath, read_fd, root_handle
 
 ADAPTER = "masked-linear-v1"
-ENTRY_HASH = "d824146710ccf42201d65411ff85d1fb8f9d50464ff0699996b33d32d9fe07ef"
+ENTRY_HASH = "1909bb59eccd60604cdf7fc88b5fec0cce8683f602e3098dedd1cfeeae611251"
 REPORT = "airm-training-v1"
 MAX_REPORT = 256 * 1024
 MAX_ROW = 16 * 1024
@@ -286,6 +286,7 @@ def check(row: Record, out: Path, files: Record) -> Record:
     )
     rows = raw[:-1].split(b"\n") if raw else []
     timed = total = 0
+    first_tokens = 0
     update = offset
     duration = overhead = 0.0
     elapsed_ns = 0
@@ -298,8 +299,10 @@ def check(row: Record, out: Path, files: Record) -> Record:
     for seq, (line, phase) in enumerate(zip(rows, phases, strict=True), start=1):
         require(0 < len(line) < MAX_ROW, "gpu_line")
         step = decode(line)
-        control = receipt.step(step, phase, update, paused) if receipt else {}
+        control = receipt.step(step, phase, update, paused, elapsed_ns) if receipt else {}
         if receipt and receipt.split is not None:
+            if receipt.split == update:
+                first_tokens = total
             pair = receipt.target["pair"]
         a, r = allocation(step, cuda)
         if a is not None and r is not None:
@@ -372,7 +375,7 @@ def check(row: Record, out: Path, files: Record) -> Record:
             saved=saved,
             metrics=not (failed or paused or purpose == "probe"),
         )
-    outcome = receipt.finish(paused) if receipt else None
+    outcome = receipt.finish(paused, elapsed_ns) if receipt else None
     segments = receipt.segments(update) if receipt else {}
     expected = identity | {
         **segments,
@@ -410,6 +413,14 @@ def check(row: Record, out: Path, files: Record) -> Record:
     }
     if outcome:
         result.update(control=outcome, **segments)
+    if receipt and receipt.split is not None:
+        result["segment_work"] = [
+            {"updates": n, "samples": 16 * n, "tokens": tokens}
+            for n, tokens in (
+                (receipt.split, first_tokens),
+                (update - receipt.split, total - first_tokens),
+            )
+        ]
     if checkpoint:
         result.update(checkpoint=checkpoint, first_update=offset + 1)
     if failed:

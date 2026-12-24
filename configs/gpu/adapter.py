@@ -270,6 +270,7 @@ class Journal:
         }
         if self.ack is not None:
             row["control"] = self.ack
+            row["received_ns"] = self.received_ns
             self.ack = None
         with (self.out / "airm-steps.jsonl").open("a") as f:
             f.write(encode(row) + "\n")
@@ -308,6 +309,7 @@ class Journal:
             "candidate_id": self.online["candidate_id"],
             "valid_until_update": self.online["valid_until_update"],
         }
+        self.received_ns = time.monotonic_ns()
         self.received = True
         matches = raw == encode(expected).encode()
         expired = self.update > expected["valid_until_update"]

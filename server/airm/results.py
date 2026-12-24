@@ -5,7 +5,7 @@ import os
 from decimal import Decimal
 from pathlib import Path
 
-from . import training
+from . import gpu_profile, training
 from .common import Problem, Record, decode, digest, require
 from .files import MAX_INPUT, beneath, read_fd, root_handle, scan, stream_hash
 
@@ -41,8 +41,8 @@ def inventory(out: Path, seal: bool = False, *, large: bool = False) -> tuple[Re
 
 def evaluation(plan: Record, device: Record) -> Record:
     # A replay or simulated device can never produce a measured observation.
-    if device.get("source") == "simulated":
-        return {**plan["evaluation"], "source": "simulated"}
+    if device.get("source") in ("simulated", "unknown"):
+        return {**plan["evaluation"], "source": device["source"]}
     return plan["evaluation"]
 
 
@@ -110,7 +110,8 @@ def collect(r: Record, out: Path) -> Record:
         score = value.pop("value")
         require(type(score) in (float, int) and math.isfinite(score), "invalid_value")
         require(
-            value == evaluation(plan, (r.get("actual") or {}).get("device", {}))
+            value == evaluation(plan, gpu_profile.recorded_device(r))
+            and value.get("source") != "unknown"
             and type(value["denominator"]) is int,
             "wrong_evaluation",
         )
@@ -179,7 +180,7 @@ def summary(row: Record) -> Record:
         ),
         "parameters": plan["parameters"],
         "seed": plan["seed"],
-        "evaluation": evaluation(plan, (row.get("actual") or {}).get("device", {})),
+        "evaluation": evaluation(plan, gpu_profile.recorded_device(row)),
         "hypothesis": plan["hypothesis"],
         "partial": row["state"] != "succeeded" and row["metrics"] is not None,
     }

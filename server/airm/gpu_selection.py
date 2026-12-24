@@ -2,9 +2,9 @@
 
 import time
 
+from . import gpu_online, gpu_resume
 from . import gpu_planner as planner
 from . import gpu_recovery as recovery
-from . import gpu_resume
 from .common import Problem, Record, now, require
 
 WAITING = {
@@ -80,6 +80,8 @@ def select(plan: Record, view: Record, attempts: list[Record], gpu: Record) -> R
     candidates = sorted(view["candidates"], key=lambda c: c["pair"][0])
     require(candidates and len(attempts) < grant["max_starts"], "gpu_exhausted", 409)
     b = view["budget"]
+    if policy.get("online_change"):
+        require(b["source"] == "simulated", "gpu_boundary", 409)
     if gpu_resume.pending(attempts):
         a = attempts[-1]
         previous = a["selection"]
@@ -102,6 +104,7 @@ def select(plan: Record, view: Record, attempts: list[Record], gpu: Record) -> R
             **cost,
             "resume_window": {"first_ns": gpu["first_ns"], "last_ns": gpu["observed_ns"]},
             "purpose": "resume",
+            **gpu_online.selection(plan, "resume", match, []),
             "reason": "gpu_resume",
             "pair": match["pair"],
             "candidate_id": match["candidate_id"],
@@ -209,6 +212,7 @@ def select(plan: Record, view: Record, attempts: list[Record], gpu: Record) -> R
     speed = best["prediction"]["throughput"]
     return {
         "purpose": purpose,
+        **gpu_online.selection(plan, purpose, best, allowed),
         **recovery.link(attempts, gpu),
         "candidate_id": best["candidate_id"],
         "pair": best["pair"],

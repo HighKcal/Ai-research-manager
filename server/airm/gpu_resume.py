@@ -4,9 +4,9 @@ import os
 from contextlib import ExitStack
 from pathlib import Path
 
-from . import desktop
+from . import desktop, gpu_boundary, gpu_online, gpu_profile
 from . import gpu_checkpoint as cp
-from .common import Problem, Record, encode, fingerprint, require
+from .common import Problem, Record, digest, encode, fingerprint, require
 from .db import DB, Store, all_rows, one
 from .files import beneath, copy_file, identity, root_handle, stream_hash, sync_dir
 
@@ -41,7 +41,7 @@ def contract(parent: Record, picked: Record) -> Record:
             ERR,
             409,
         )
-        if picked["purpose"] == "train":
+        if picked["purpose"] == "train" and not policy.get("online_change"):
             pause = cp.PAUSE
     else:
         require("restore" not in picked, ERR, 409)
@@ -100,8 +100,16 @@ def check_execution(db: DB, a: Record, row: Record):
         return
     actual = row["actual"] or {}
     plan = row["plan"]
+    picked = a["selection"]
     require(
-        row["reserved_at"]
+        isinstance(actual, dict)
+        and isinstance(actual.get("env"), dict)
+        and isinstance(actual.get("device"), dict)
+        and gpu_profile.origin(row) == picked["budget"]["source"]
+        and actual["device"].get("uuid") == picked["uuid"]
+        and actual["device"].get("driver") == picked["driver"]
+        and actual["device"].get("total_bytes") == picked["budget"]["total_b"]
+        and row["reserved_at"]
         and row["reserved_at"] <= row["consumed_at"]
         and row["actual_revision_id"] == row["revision_id"]
         and all(
@@ -110,8 +118,8 @@ def check_execution(db: DB, a: Record, row: Record):
         and all(actual.get(k) == plan[k] for k in ("argv", "environment", "cwd"))
         and fingerprint(actual.get("revision"))
         == plan["gpu"]["checkpoint"]["scope"]["content_hash"]
-        and (actual.get("env") or {}).get("AIRM_GPU_SPEC") == encode(spec(row))
-        and (actual.get("env") or {}).get("AIRM_SEED") == str(plan["seed"]),
+        and actual["env"].get("AIRM_GPU_SPEC") == encode(spec(row))
+        and actual["env"].get("AIRM_SEED") == str(plan["seed"]),
         ERR,
         409,
     )
@@ -198,6 +206,35 @@ def proof(db: DB, parent: Record, a: Record, obs: Record, after_ns: int) -> Reco
         "out/airm-steps.jsonl": report["steps_hash"],
     }
     require({"out/" + item["name"]: item["sha256"] for item in files} == expected, ERR, 409)
+    if parent["policy"].get("online_change"):
+        target = gpu_online.contract(parent, picked)["online"]
+        command = digest(gpu_boundary.request(row))
+        received = report["control"]["received_ns"]
+        require(
+            tag["online"] == target
+            and target["action"] == "save_and_exit"
+            and type(received) is int
+            and type(d.get("pressure_first_ns")) is int
+            and row["started_ns"] <= d["pressure_first_ns"] <= received < row["ended_ns"]
+            and encode(report.get("control"))
+            == encode(
+                {
+                    "action": "save_and_exit",
+                    "state": "applied",
+                    "request_hash": command,
+                    "received_ns": received,
+                    "ack": {
+                        "seq": 1,
+                        "after_update": cp.PAUSE,
+                        "applied_update": cp.PAUSE,
+                        "reason": None,
+                    },
+                }
+            ),
+            ERR,
+            409,
+        )
+        expected[gpu_boundary.PATH] = command
     return {
         "restore": {
             "run_id": rid,
