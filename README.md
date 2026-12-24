@@ -102,6 +102,8 @@ PC에서 [http://127.0.0.1:8741](http://127.0.0.1:8741)을 연다. `serve --port
 2. 사설 소켓을 사용 중이라면 먼저 해당 프록시의 연결과 사설 프로세스를 종료한다. 작업자, API 순으로 각 터미널에서 `Ctrl+C`를 누른다. 브라우저 종료만으로는 두 프로세스가 멈추지 않는다. 실행 감독은 별도 사용자 서비스여서 작업자를 멈춰도 살아 있을 수 있다. `systemctl --user list-units 'airm-run-*.service' --all --no-legend --plain`으로 남은 서비스를 조회한다. 다른 작업을 강제 종료하거나 슬롯을 직접 지우지 않는다.
 3. 같은 자료 경로로 3절을 반복한다. 첫 설치 명령을 다시 실행할 필요가 없다. 작업자가 강제 종료된 경우 옛 연결은 잠기고 전송 이력은 보존된다. 시스템이 깨어 있고 로그인 세션과 사용자 서비스가 유지되는 동안에만 야간 지속을 기대할 수 있다. 확인한 PC의 사용자 서비스 설정은 `Linger=no`였다. OS 로그아웃·절전과 재부팅은 실검증하지 않았다.
 
+정상 종료 시 작업자는 슬롯이 해제된 자기 서비스의 소속과 종료를 한 번 더 대조해 정리한다. 조회 실패나 강제 종료로 `active/exited` 서비스가 남으면 원래 자료 경로의 대기열을 확인한 뒤 같은 작업자를 재기동한다. 이때 아직 시작하지 않은 유효한 조건이 실행될 수 있으므로 원하지 않는 대기 건은 먼저 취소한다.
+
 | 관측 | 조치 |
 | --- | --- |
 | 연결 단절, 미확정 제출 | 재인증하고 최신 조회를 기다린다. 원장이 미접수이면 해당 조작을 미접수로 종결한 뒤 새로 입력할 수 있다. 자동 재제출은 없다. |
@@ -200,7 +202,7 @@ export AIRM_CHECK="$(mktemp -d /tmp/airm.XXXXXXXX)"
 
 ```sh
 mkdir "$AIRM_CHECK/home"
-(cd "$AIRM_CHECK" && env -i PATH="$PATH" HOME="$AIRM_CHECK/home" CODEX_HOME="$AIRM_CHECK/home" codex app-server generate-json-schema --out "$AIRM_CHECK/schema")
+(cd "$AIRM_CHECK" && env -i PATH="$PATH" HOME="$AIRM_CHECK/home" CODEX_HOME="$AIRM_CHECK/home" /usr/lib/chatgpt/resources/codex app-server generate-json-schema --out "$AIRM_CHECK/schema")
 (cd server && AIRM_SCHEMA="$AIRM_CHECK/schema" uv run --locked pytest tests/test_protocol.py tests/test_live.py -q --basetemp="$AIRM_CHECK/protocol")
 ```
 
@@ -273,11 +275,12 @@ PC에서 실제 장치 조회와 실행을 구분한다. 이 버전의 대상은
 
 ### CUDA 환경 확인과 실장치 시험
 
-장치가 바쁘거나 사용할 수 없어도 고정 패키지와 화면을 따로 확인할 수 있다. CUDA 환경 설치 후 일반 작업자와 실행 서비스를 정지한 시험 환경에서 다음을 실행한다. 새 위치에 가짜 장치 ID로 두 조건을 등록하고 일반 작업자의 보류 상태와 두 건 취소, 시작 0회를 확인한다. 패키지 가져오기는 장치 파일이 없는 별도 격리 환경에서 한다. 이 검사는 CUDA 실행이 아니다. 검사 종료 뒤 방금 만든 시험 경로만 정리한다.
+장치가 바쁘거나 사용할 수 없어도 고정 패키지와 화면을 따로 확인할 수 있다. CUDA 환경 설치 후 일반 작업자와 실행 서비스를 정지한 시험 환경에서 다음을 실행한다. 첫 검사는 가짜 장치 ID로 두 조건을 등록하고 일반 작업자의 보류 상태와 취소를 확인한다. 두 번째는 작업자를 켜지 않고 일반 연구 양식에서 단건과 세 조건을 등록하고 취소한다. 두 검사 모두 실행 시작 0건을 확인한다. 패키지 가져오기는 장치 파일이 없는 별도 격리 환경에서 한다. 검사 종료 뒤 방금 만든 시험 경로만 정리한다.
 
 ```sh
 export AIRM_DRY="$(mktemp -d /tmp/airm-dry.XXXXXXXX)"
 (cd server && uv run --locked python ../tests/manual_cuda.py --check-in "$AIRM_DRY/check")
+(cd server && uv run --locked python ../tests/manual_research.py --check-in "$AIRM_DRY/research")
 ```
 
 이 PC에서 [B4와 고정 합성 시험](docs/VALIDATION.md#제한적-공존에서-실제-b4와-cuda) 4건, [일반 연구용 CUDA](docs/VALIDATION.md#일반-연구용-cuda와-점유-판정) 4건을 서로 다른 허용 범위로 확인했다. **두 시험의 실행 횟수는 모두 소진됐다.** 아래 절차는 별도 허용을 받은 B4와 고정 합성 시험에만 쓴다. 자동 검사에는 들어가지 않는다. 두 도우미는 매번 새 자료 경로와 새 ID를 만든다.

@@ -11,6 +11,51 @@
 | 실패와 수정 | 사용자 서비스 단독 격리에서 UID 매핑이 거부됐다. 검증된 터미널과 서비스를 결합했다. 초기 Codex 실패 내역은 아래에 구분했다. B의 세 번째 종료 3은 의도한 실패 주입이다. |
 | 보류 | 개인 연구 자료 전송·실제 계정 교체, iPhone Safari·홈 화면 PWA·운영 VPN·실제 푸시·잠금 화면 |
 
+## S7 최종 회귀와 재현
+
+2026-12-25 KST, `develop`의 구현 기준 `74e066a`. Ubuntu 26.04.1 LTS x86_64, systemd 259, Bubblewrap 0.11.1, Python 3.14.4·SQLite 3.46.1, uv 0.14.0, FastAPI 0.168.4, Node 26.15.1·npm 11.21.3, React 19.3.1·Vite 8.4.6, Chrome 159.0.8154.112와 Playwright 1.66.1에서 확인했다. [요구별 대조](#요구별-대조)는 현재 판정이며 아래 과거 재현 사례의 수치와 합산하지 않는다.
+
+### 고정 사본과 명령
+
+- [설치](../README.md#1-준비와-설치)부터 다시 확인했다. 같은 Ubuntu에서 `git archive 74e066a`를 빈 위치에 풀고 별도 홈·개인 DB·서버 및 CPU·CUDA 가상환경·웹 설치를 만들었다. OS와 개발 도구는 기존 것을 썼고 잠금 패키지 캐시는 재사용했다. 설치 전후 서버·학습·웹 잠금 파일의 SHA-256 앞 12자리 `c48b34854bd2`·`e0dfdbc17065`·`88661bf8c233`가 같았다. Git에 기록된 168개 파일과 사본 바이트, 원본의 소스·검사·설정을 대조했다.
+- [§7](../README.md#7-전체-검사)의 서버 pytest 405건, 웹 Vitest 29건, Pyright와 TypeScript, Ruff 검사와 형식 89개, Prettier, 프로덕션 빌드가 양쪽에서 통과했다. 원본 서버 전체 검사에 `AIRM_SCHEMA`를 지정했다. 사본에서는 기본 검사 후 별도로 프로토콜·실연동 계약 63건을 확인했다. 외부 통신을 차단한 빈 홈에서 설치판의 `app-server generate-json-schema`로 다시 추출한 335개가 기존 규격과 전부 같았다. [실제 시험](#0180-실연동-재검증) 이후 변경된 긴 메시지와 일반 첨부 경로는 모의 서버로만 확인했다.
+- [§2](../README.md#2-처음-한-번만-할-설정)·[§6](../README.md#6-프로젝트와-실행-양식)·[§8](../README.md#8-고정된-합성-학습)의 첫 설정 블록으로 후보 세 개를 만들었다. 기본 포트 8741의 `serve`와 별도 `worker`에서 PC 등록·코드 버전 생성과 모바일 자격 조회를 거쳤다. Chrome의 일반 연구 CPU 3건 `16592990`·`7499e3e2`·`a69565c7`은 순차 종료했고 MSE는 각각 0.114765·0.018658·0.013317이었다. SIGINT 후 서비스와 슬롯 해제, `backup`·`verify-backup`·`migrate --backup-to`의 스키마 10·40파일·누락 판본 0개, 두 사본과 원 DB의 실행 ID·구간·산출물 9개를 대조했다. 재기동 후 두 자격으로 같은 값을 다시 읽고 종료했다. [구 스키마](../server/tests/test_archive.py) 5·7·8·9에서는 실패 주입·롤백·백업 검증 후 10으로 이관해 관계를 대조했다.
+- 새 설치에서 `manual_cuda.py --check-in` 2건과 `manual_research.py --check-in` 1+3건을 별도 위치에서 등록·취소했다. 두 DB에서 장치 실행권 소비와 시작이 모두 0건이었다. 로그인 없는 전용 홈의 `codex-check --user-service`도 오프라인 격리와 결합 서비스를 통과했다. 기존 시험 자료는 로컬 `codex-status`와 읽기 전용 DB로 확인했다. 누계 대화 22개 모두 종료·봉인, 미결 0건, 0.180의 다섯 봉인 해시와 실제 사본이 일치했고 허용한 파일 하나만 바뀌었다. 시험 근거 유효, 활성화와 전송 모두 꺼짐이다.
+
+### A–D 통합 결과
+
+첫 검사는 연동 모듈 수정 도중 새 프로세스가 `parse_permit`를 불러오지 못했다. 73건 통과·준비 오류 1건이었다. 같은 경로와 일반 프로젝트 화면을 포함한 5건을 다시 확인했다. 다음 실행은 상위 `codex` 프로세스의 SIGTERM으로 종료 코드 143이 됐다. 신호를 보낸 이유는 확인되지 않았다. 소속과 종료를 대조하고 남은 서비스가 없는 상태에서 별도 경로로 전체를 다시 실행했다. 두 중간 결과는 통과 수에 넣지 않았다.
+
+| 위치 | 통합 | A · 거절 우선 / 허용 우선 요청 | B · 묶음 / 세 번째 실행 | C · 판본 / 유지한 실행 |
+| --- | --- | --- | --- | --- |
+| 원본 | 76건 · 467.78초 | `19f0b7f3` / `0e18d06f` | `2e23ce6a` / `840cf35f` | `fae3623e` / `1077bc36` |
+| 별도 설치 | 76건 · 465.61초 | `d44f39d6` / `3498ec65` | `b2827483` / `0e9534d0` | `86acf01b` / `8d114bed` |
+
+- **A** [두 프로필](../tests/test_lifecycle.py)의 반대 결정에 항상 200과 409가 한 번씩 돌아왔다. 이 표의 Codex는 모의 stdio다. 신규 [코드 첨부](#선택한-코드-사본으로-지시하기)에서 빈 선택과 구 클라이언트의 제출 지문은 같고, 동일 집합의 선택 순서가 달라도 같았다. 파일이나 해시를 바꾸면 지문도 달라졌다.
+- **B** [야간 대기열](../tests/test_queue.py) 한 묶음마다 브라우저 종료·두 번째 실행 중 API 재시작·작업자 경합이 있었다. 원장·서비스 식별자·시작과 종료 파일·독립 관찰 기록에서 서로 다른 6건의 시작 각 1회, 동시 최대 1건, 종료 코드 `0 0 3 0 0 0`과 마지막 슬롯·서비스 해제를 확인했다. 손실 0.40·0.35·0.48·0·0.39·0.33 중 세 번째는 실패의 부분 결과다. 앞 두 건 차이 −0.05, 네 번째 0은 결측이 아니다. 실행당 세 파일의 해시 18개가 일치했다.
+- **C** [두 프로젝트](../tests/test_evidence_flow.py)의 판본 ID는 같고 인용 이유와 실제 실행은 달랐다. 원본 해시, 메모 6건, 보관한 쪽 해제 시각, 다른 쪽의 활성 연결을 판본부터 코드 버전·실행까지 양방향으로 대조했다. 논문·판본·인용·메모·적용·실행 연결 여섯 테이블이 조회 전용 백업과 일치했다.
+- **D** [재접속](../tests/test_reconnect.py)과 [사설 통합](../tests/test_phone_https.py)에서 오프라인·숨김·재인증, 알림을 열거나 다시 열 때 최신 조회와 자동 제출 0건, 분실 기기 철회와 410 응답을 대조했다. 두 주소 설정에서 명시적 허용과 거절 각 2건, 세션 만료·기기 철회 중 미결 요청 4건의 결정과 송신은 0건이다.
+
+### 원장과 산출물 재대조
+
+각 환경에서 SQLite 원장 72개와 백업 2개의 `integrity_check`가 정상이고 `foreign_key_check` 위반이 없었다. 시험 DB에 열린 슬롯은 없었다. 모의 서버 요청 30건 중 `written` 20, `none` 7, `unknown` 2, `suppressed` 1이었다. 송신 20건은 결정·시도·쓰기·해제 시각을 대조했다. 도달 불명 2건은 해제가 없었다. 일반 프로젝트의 사전 시험용 [가짜 예약](../server/tests/test_live.py) 5건은 각각 다른 봉인 대화와 같은 합성 본문 해시에 연결됐다. 외부 계정 조회는 0건이다.
+
+- 각 환경의 CPU 시작 39건 중 실제 종료 구간이 완전한 38건과 모의 GPU 5건에 중첩이 없었다. 나머지 CPU 한 건은 [감독 종료 근거 유실](../tests/test_queue.py)을 주입한 사례로 정상 종료에 넣지 않았다.
+- 각 환경에서 CPU 산출물 106개와 모의 GPU 산출물 15개의 해시가 일치했다. [129 MiB 체크포인트](../tests/test_research_flow.py) 1개는 정상 다운로드·해시 대조 후 시험이 고의로 바꿔 409를 검증했다. 원래 129 MiB와 끝 4바이트로 독립 재계산한 해시는 DB와 같고 바뀐 내용은 달랐다.
+
+### 브라우저별 추가 확인
+
+같은 설치 사본에서 [§7 nginx](../README.md#7-전체-검사)와 [Linux WebKit 명령](#linux-webkit-추가-검사)을 별도 시험 경로로 실행했다. 검사 시간에는 동일 사용자 검사 잠금 대기가 포함된다.
+
+| 환경 | 결과와 근거 |
+| --- | --- |
+| Chrome 159 · nginx 1.28.3 | 17건 통과. nginx 구문 검사와 시험 주소의 실제 발송 거부 각 16회. 모의 접수 6건, 실패 응답 2건, 명시적 허용·거절 각 2건. 만료·철회 중 4건은 결정과 송신 0회 |
+| Linux WebKit 2413 | 일반 검사 26건 통과. PC와 375px에서 두 화면 경합, 코드 첨부, 추가 지시, 재접속과 실험 비교를 확인했다. DB 26개, CPU 12건의 시작과 종료 각 1회, 중첩 0건, 산출물 36개 해시 일치 |
+| Linux WebKit · nginx HTTPS | 8건 통과. 모의 접수 3건, 실패 응답 1건. 허용·거절 각 1건, 세션 만료·철회 중 2건의 결정과 송신 0건 |
+| 실제 iPhone Safari / 홈 앱 / Apple 푸시 | 각각 미실시. [기기 확인 순서와 중지 조건](HANDOFF.md#iphone-실기기-체크리스트--전부-미실시)을 따른다 |
+
+첫 WebKit HTTPS 회차에서 7건이 끝나고 마지막 사례 도중 상위 프로세스가 SIGTERM을 보냈다. 원인은 확인되지 않았다. 포트 8곳의 연결 거부와 자식 종료, DB 8개의 무결성·외래 키와 비어 있는 슬롯을 확인했다. 중단 회차를 제외하고 같은 명령을 새 경로에서 처음부터 실행해 72.05초에 8건을 마쳤다. Chrome은 합성 서비스 워커 이벤트, WebKit은 페이지가 받는 알림 메시지와 주소부터 확인했다. 실제 발송과 기기 수신은 없었다. 종료 후 8741·8443 리스너와 AIRM 임시 사용자 서비스는 0개였다.
+
 ## 실제 Codex 대화와 승인
 
 2026-12-25 KST · Ubuntu 26.04.1 x86_64 · 같은 PC의 독립된 Chrome 프로필 두 개 · 설치판 `0.179.0-alpha.5.1` · 전용 ChatGPT 관리 로그인과 사용자가 지정한 개인 워크스페이스·GPT-6.2 Sol. 연구 자료와 iPhone은 쓰지 않았다. [준비·종료 절차](../README.md#9-codex-실연동-준비)를 따른다. 계정 확인·모델 호출을 허용한 범위와 **파일 한 건의 승인**을 분리했다.
@@ -100,6 +145,12 @@ Chrome과 Linux WebKit의 375px 프로필에서 [모의 프로젝트 대화](../
 - **실제 장치에서 읽기만 한 검사**. 05:47에 대상 UUID를 대조하고 같은 표본을 정책별로 평가했다. 계산 프로세스 4개, 사용률 8%, 여유 6683 MiB. 기본값과 최소 4096 MiB는 `gpu_coexistence` 경고와 배정 가능, 최소 6684 MiB는 `insufficient_memory`, 단독은 `busy`였다. 이전 진단 문구는 일반 조건 충족 여부를 보여 주지 않았다. [회귀 검사](../server/tests/test_desktop.py) 3건을 먼저 실패시킨 뒤 조회 전용 [진단](../server/tests/live_gpu.py)에서 같은 판정기를 사용했다. 05:48에 `cd server` 후 `uv run --locked python -m tests.live_gpu --explain`으로 계산·그래픽 겸용 4개, 4%, 여유 6722 MiB, `busy`와 일반 연구 조건 충족·경고를 함께 확인했다. PID와 UUID는 출력하지 않는다. 장치·실험·연구 검사 145건 통과. 경고 문자열의 타입 추론 오류를 수정하고 Pyright와 전체 서버 검사도 다시 통과했다.
 - [연구 환경](../server/airm/research.py), [등록](../server/airm/catalog.py), [명령 생성](../server/airm/jobs.py), [조건 편집](../web/src/BatchEditor.tsx), [비교](../web/src/Experiments.tsx)는 프로젝트별 프로그램, 환경, 데이터, 시드와 인자, 조건별 선택 한도를 기록한다. PC가 등록한 스크립트와 입력은 버전마다 내용을 대조한다. 예제 해시·시드 17·두 조건·60초·1 GiB 제한은 일반 학습에 적용하지 않는다. 실제 CPU와 [모의 CUDA](../tests/test_simulated_cuda.py)에서 외부 점유, 조건 변경, 과부하, 선택 제한, 재시작을 따로 확인했다.
 
+### 기본 공유 정책의 경계값
+
+구현 기준 `74e066a`의 [Admission.review](../server/airm/occupancy.py)를 실제 장치 호출 없이 직접 대조했다. 8192 MiB 가상 장치에서 최소 여유량 0·1·512·4096·8192·9000 MiB, 여유량 0·1바이트·1 MiB 직전과 경계·511·512 MiB·4096 MiB 직전과 경계·8000·8192 MiB, 외부 계산 0·1·2·200개, 부하 0·3·20·21·98·100%와 부하 표본 없음의 조합이다.
+
+시작 판정 1680건 중 여유가 양수이고 최소량 이상인 700건만 허용하고 980건을 `insufficient_memory`로 보류했다. 공유·부하·낮은 여유량 경고도 표본별로 대조했다. 실행 중 같은 조합을 대입했을 때 외부 앱 유무와 여유량 변화로 중단한 건은 없었다. 별도 8건인 UUID 불일치, 여유량 음수·불리언·결측·총량 초과, 총량 0, 조회 실패와 계산 목록 누락은 시작을 거부했다. [대기열 회귀](../server/tests/test_research.py)는 조건 103개 등록, 선택 한도 해제, 엄격 모드, 장치 불명과 슬롯 보호를 포함한다. 실장치 실행 수와 합산하지 않는다.
+
 ### 단건과 세 조건의 실제 측정
 
 [일반 연구용 수동 검사](../tests/manual_research.py)의 `--check-in`으로 시작 0건을 확인한 뒤 전용 경로에 `--run-four-in`을 한 번 사용했다. Chrome PC와 375px 화면에서 [다항 회귀](../configs/research/fit.py)를 1건과 3건으로 등록했다. **이 네 건에만** 일반 데스크톱 앱과의 공존을 허용받아 `desktop` 설정, 10초 저부하, 여유 4096 MiB 이상, 각 90초와 프로세스 VRAM 2048 MiB 감시를 적용했다. 합성 입력, 외부 통신 차단, 다른 프로세스 조작 없음. 매번 시작 전 21표본에서 계산·그래픽 겸용 5개를 확인했다. 일반 기본값으로 실장치 학습을 추가 실행하지 않았다.
@@ -114,6 +165,8 @@ Chrome과 Linux WebKit의 375px 프로필에서 [모의 프로젝트 대화](../
 네 실행 모두 최초 1회, 종료 코드 0, 지표 유효, 구간 중첩 0건, 마지막 슬롯 해제. 각 10표본 중 실행 VRAM 5회 관측, 표본 최대 158 MiB. `3aa506af`는 약 96ms 동안 `launch_unconfirmed`로 다음 배정이 잠겼고 같은 서비스로 복귀했다. 재시작 횟수 0회. [별도 계산](../tests/research_flow.py)으로 순전파·기울기·갱신 후 검증 손실 139단계와 최종 가중치를 대조했다. 같은 검증 표본 48개의 마지막 MSE이며 낮을수록 개선이다. 다른 데이터에서의 가설 지지를 뜻하지 않는다.
 
 05:45에 개인 경로의 DB와 실행별 시작·종료·감독·실제 명세, 표준 출력과 관찰 기록의 동일성, 빈 표준 오류, 12개 산출물 해시, 시작 횟수와 슬롯을 읽기 전용으로 재대조했다. SQLite 무결성 정상, 외래 키 오류 0건. 이후 uv 가상환경의 공유 파일 대조와 선택한 런타임 표시를 보완했고 CPU로 재검사했다. **실제 4건 한도는 소진됐다.**
+
+별도 설치한 CPU 예제와 위 일반 CUDA의 저장값도 대조했다. `fit.py`와 `points.json` 해시, 시드 291, 명령 인자와 평가 기준이 같은 차수 3의 세 조건만 골랐다. 36단계씩 학습 MSE·기울기 노름·검증 MSE와 조건별 최종 가중치 4개를 읽었다. 336개 값의 최대 절대 차이는 1.193×10⁻⁷ 미만으로 [예제의 수치 판정](../tests/research_flow.py) 범위 안이다. 학습률 0.025·0.080·0.155 순으로 마지막 검증 MSE의 CUDA − CPU는 0·+3.73×10⁻⁹·−1.86×10⁻⁹였다. 같은 합성 예제의 수치 일치만 확인했으며 장치별 속도나 일반 모델 성능을 비교하지 않았다.
 
 ## 제한적 공존에서 실제 B4와 CUDA
 
@@ -139,6 +192,8 @@ Chrome 화면에서 같은 코드·데이터·환경과 시드 17, 서로 다른
 **실장치 결과의 백업·검증** [README §5](../README.md#정지-상태에서-백업과-이관)에 따라 저장된 두 DB와 실행·코드 파일의 별도 사본에 새 설치본의 `backup`과 `verify-backup`을 적용했다. 스키마 9, B4 22개·CUDA 25개 파일이 검증됐다. DB 외 파일 45개의 해시와 네 실행의 원장·묶음·코드 버전·산출물·이력, 종료 근거와 지표를 원본과 대조했다. 저장된 CUDA 시작 허용 행 2개, 기기 검증값 4개와 세션 검증값 5개는 백업에 남지 않았다. 두 보관본 모두 이관 시 `archive_read_only`로 차단됐다. 별도의 손상 시험 사본에서 B4 지표와 CUDA 체크포인트를 각각 한 바이트만 바꾸자 둘 다 `archive_content_changed`로 거부됐다. 본래 보관본은 다시 통과했고 원래 시험 파일·원장과 실행 수는 그대로였다.
 
 ## 설치판 오프라인 격리 수정
+
+이 절부터 [요구별 대조](#요구별-대조) 전까지는 앞선 작업의 기록이다. 당시에는 실제 계정 사용이 보류돼 있었다. 이후 [터미널과 사용자 서비스 결합](#연결과-격리)을 확인하고 별도 동의로 [실계정 재검증](#0180-실연동-재검증)을 마쳤다. 기존 GPU 점유 조건은 [일반 연구](#일반-대기열)와 구분한다.
 
 2026-12-25 KST. 사용자 동의는 설정 출력과 오프라인 `codex sandbox`까지다. PC의 설치판은 0.179.0-alpha.5.1, SHA-256 앞자리 `a0cf6db450c6`다. [기존 중첩 대조](#codex를-실행하지-않는-격리-재현) 이후 다음을 따로 확인했다.
 
@@ -371,19 +426,19 @@ PY
 
 | 요구 | 단계와 구현 경로 | 시나리오와 판정 |
 | --- | --- | --- |
-| R1 등록과 접근 | S2·S6 · `access.py`, `api.py`, `catalog.py`, `files.py`, `Management.tsx` | A·D 로컬 통과. PC 전용 등록·기기 철회, 세션·CSRF·부모 ID·경로·링크 교체 차단 |
-| R2 작업 | S1·S3·S6 · `protocol.py`, `live.py`, `codex_isolation.py`, `codex_namespace.py`, `bridge.py`, `model_relay.py`, `actor.py`, `events.py`, `Tasks.tsx` | A 설치판 오프라인 격리와 모의 stdio 통과. 보충·질문·중단·최종 본문, 실제 사본과 자식 종료 확인. 실계정 보류 |
-| R3 일회 결정 | S1·S3·S6 · `access.py`, `conversations.py`, `review.py`, `actor.py`, `Tasks.tsx`, `Review.tsx` | A·D 실제 HTTP 경합과 모의 응답 통과. 결정·송신·해제·항목·효과 분리 |
-| R4 사설 접속·알림 | S2·S6 · `private.py`, `notices.py`, `push.py`, `Install.tsx`, [웹 워커](../web/scripts/worker.js) | A·D 임시 HTTPS·nginx·소켓과 모의 구독·알림 통과. 운영 사설망·iOS·푸시 실연동 보류 |
-| R5 대기열 | S2·S4 · `jobs.py`, `scheduler.py`, `units.py`, `supervisor.py`, `runner.py`, `devices.py`, `desktop.py`, `training.py` | B·D 실제 CPU·서비스 통과. RTX 한정 진단·합성 학습 각각 2/2건 통과 |
-| R6 비교 | S4·S6 · `results.py`, `experiments.py`, `training.py`, `BatchEditor.tsx`, `Experiments.tsx`, `Training.tsx` | B·D 두 프로필 통과. 예제 모의 지표, CPU·CUDA 실측 손실과 모의 CUDA 증거를 분리 |
+| R1 등록과 접근 | S2·S6 · `access.py`, `api.py`, `catalog.py`, `files.py`, `Management.tsx` | A·D 로컬 통과. PC 한정 등록·기기 철회, 세션·CSRF·부모 ID·경로·링크 교체 차단 |
+| R2 작업 | S1·S3·S6 · `protocol.py`, `live.py`, `codex_account.py`, `codex_isolation.py`, `codex_namespace.py`, `user_service.py`, `model_relay.py`, `actor.py`, `events.py`, `Tasks.tsx` | A [전용 로그인과 실제 설치판](#0180-실연동-재검증)에서 지시·추가 지시·중단·최종 메시지 확인. 질문·계정 전환·[일반 코드 첨부](#선택한-코드-사본으로-지시하기)는 모의 통과 |
+| R3 일회 결정 | S1·S3·S6 · `access.py`, `conversations.py`, `review.py`, `actor.py`, `Tasks.tsx`, `Review.tsx` | A·D 실제 PC 두 프로필 경합 200/409, 허용 1건과 사본 쓰기 1회. 별도 거절·중단·만료·단절 시 변경 0회. 해제·항목·효과 분리, 단절 시 도달 불명 유지. 역순·철회·부분 쓰기 등은 모의 연동 |
+| R4 사설 접속·알림 | S2·S6 · `private.py`, `notices.py`, `push.py`, `Install.tsx`, [웹 워커](../web/scripts/worker.js), [프록시](../configs/private-proxy.example.conf) | A·D 로컬 HTTPS·nginx·소켓 통과. 모의 구독·암호문 대조·알림 열기와 재열기에서 자동 쓰기 0회. 운영 사설망·iOS·외부 발송 보류 |
+| R5 대기열 | S2·S4 · `jobs.py`, `scheduler.py`, `units.py`, `supervisor.py`, `runner.py`, `devices.py`, `occupancy.py`, `research.py`, `training.py` | B·D 실제 CPU 6건, 종료 코드 3은 세 번째만, 최대 동시 실행 1건. RTX 진단 2/2·고정 합성 2/2·[일반 양식](#단건과-세-조건의-실제-측정) 4/4. 기본 공유 정책은 장치 조회와 모의 배정으로 대조 |
+| R6 비교 | S4·S6 · `results.py`, `experiments.py`, `training.py`, `conditions.ts`, `BatchEditor.tsx`, `Experiments.tsx`, `Training.tsx` | B·D 두 프로필에서 기준과 차이, 평가 조건·결측·실패 및 로그 대조. 예제 모의 지표, CPU·CUDA 실측 손실과 모의 CUDA 증거 분리 |
 | R7 논문 기록 | S5·S6 · `editions.py`, `evidence.py`, `Papers.tsx`, `ReferenceForms.tsx` | C·D 로컬 통과. 판본 확인·서로 다른 위치와 메모·원문 변경 재확인 |
-| R8 근거 추적 | S4·S5 · `evidence.py`, `experiments.py`, `Management.tsx`, `Papers.tsx` | C 로컬 통과. 코드와 실제 실행 귀속, 연결 해제와 보관 뒤 동일성 |
-| R9 복귀·재현 | S2–S7 · `db.py`, `archive.py`, `worker.py`, `network.ts`, `workspace.ts` | A–D 로컬 통과. 별도 홈에서 재설치·재기동. 부팅 변경은 주입, 실기기 복귀는 보류 |
+| R8 근거 추적 | S4·S5 · `evidence.py`, `experiments.py`, `Management.tsx`, `Papers.tsx` | C 로컬 통과. 코드와 실제 실행 귀속, 한쪽 연결 해제와 보관 뒤 원문·메모·다른 쪽 연결과 백업 대조 |
+| R9 복귀·재현 | S2–S7 · `db.py`, `archive.py`, `worker.py`, `user_service.py`, `network.ts`, `workspace.ts` | A–D 별도 홈과 고정 사본에서 설치·기동·재접속·백업·이관·재기동 확인. 부팅 변경은 모의, 실기기 복귀는 보류 |
 
 ## A · 같은 요청에 결정 하나
 
-아래 A–D의 ID는 초기 검사의 재현 사례다. 후속 수정과 새 회귀 결과는 [12월 25일 검사](#12월-25일-후속-수정과-검사)에 정리했다.
+아래 A–D의 ID와 통과 수는 초기 검사의 재현 사례다. 이후 [설치판 0.180 실연동](#0180-실연동-재검증)과 [일반 GPU 실행](#일반-연구용-cuda와-점유-판정)을 별도로 검증했다. 아래의 실서버 미기동과 점유 대기 기록은 각 검사 당시의 조건이다.
 
 설치판 `codex-cli 0.179.0-alpha.5.1`의 버전·도움말과 [App Server 계약](https://learn.chatgpt.com/docs/app-server)을 대조했다. 빈 홈에서 `generate-json-schema`로 안정 규격 333개를 추출했다. v2 묶음의 SHA-256은 `9d6e129226b769314b881529e52056686d6072a0d2addd9be269912f09e3a67c`다. 임시 홈이라 PATH 별칭을 만들 수 없다는 경고가 있었다. 새 환경에서 안정 규격을 다시 추출해 모든 파일을 대조했다. 실험 규격 499개는 별도 경로에서 비교했다. 기본 연결은 실험 필드를 사용하지 않는다.
 
@@ -543,6 +598,7 @@ AIRM_TEST_WEBKIT=1 uv run --locked pytest -p no:cacheprovider -q --tb=short \
   ../tests/test_queue.py::test_unattributed_service_reported_on_both_screens \
   ../tests/test_queue.py::test_conflicting_supervisor_record_holds_the_queue_across_restart \
   ../tests/test_queue.py::test_pc_and_mobile_submit_and_follow_changes \
+  ../tests/test_research_flow.py::test_mobile_batch_pc_comparison_and_restart \
   --basetemp="$AIRM_CHECK/webkit"
 ```
 
@@ -564,7 +620,7 @@ Chrome에서는 설치된 워커에 합성 `push`·`notificationclick` 이벤트
 
 ### 설치와 전체 검사
 
-아래는 **최초 S1–S7 사본의 기록**이다. 설치판 스키마 비교도 당시 실시했다. 12월 25일 후속 검사에서는 사용자가 허용한 오프라인 설정 출력과 도구 격리만 실시했다. [후속 재현](#새-홈-재현)을 함께 본다.
+아래는 **최초 S1–S7 사본의 기록**이다. 당시 설치판의 스키마 비교와 [다음 회차의 새 홈 재현](#새-홈-재현)을 보존했다. 현재 판정은 [요구별 대조](#요구별-대조)를 따른다.
 
 Ubuntu 26.04.1 LTS x86_64, 커널 7.0.0-48-generic, systemd 259, cgroup v2, Bubblewrap 0.11.1, Python 3.14.4, SQLite 3.46.1, uv 0.14.0, FastAPI 0.168.4, Node 26.15.1, npm 11.21.3, React 19.3.1, TypeScript 7.1.2, Vite 8.4.6, Playwright 1.66.1을 사용했다.
 
