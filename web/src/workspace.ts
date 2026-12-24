@@ -407,6 +407,19 @@ export function useWorkspace() {
     };
   }, [load, lock]);
 
+  // Short turns can reach an approval before the regular change poll.
+  // Refresh only the transition to a live conversation or a running task.
+  const starting =
+    mode === "ready" &&
+    state?.route.page === "tasks" &&
+    (state.snap.conversations[0]?.state === "opening" ||
+      ["queued", "starting"].includes(state.snap.currentTask?.state ?? ""));
+  useEffect(() => {
+    if (!starting) return;
+    const timer = setInterval(() => void load(true), 350);
+    return () => clearInterval(timer);
+  }, [starting, load]);
+
   const go = (next: Route) => {
     if (!leaveCitation()) return;
     const dest = encodeRoute(next);

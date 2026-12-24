@@ -1,7 +1,7 @@
 """Local authorization for a dedicated, bounded Codex worker. No ambient account fallback."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 from uuid import UUID
 
@@ -15,9 +15,13 @@ from .secrets import setting
 
 ID = r"^[0-9a-f]{32}$"
 TRIAL_REQUEST = (
-    "line.txt의 전체 내용은 first 한 줄과 끝의 줄바꿈입니다. "
-    "apply_patch로 AIRM checked 한 줄과 줄바꿈만 끝에 추가해 주세요. "
-    "다른 파일이나 명령은 사용하지 말고 승인 요청을 기다리세요."
+    "격리된 작업 사본의 line.txt에만 한 줄을 추가하는 변경을 제안해 주세요. "
+    "현재 파일은 first 한 줄과 끝의 줄바꿈입니다. "
+    "지금 제공된 functions.apply_patch 도구를 딱 한 번 호출해 아래 패치를 제출하세요. "
+    "읽기 전용 정책을 그대로 유지하세요. 이 도구의 실행 여부는 시스템 승인 창에서 사용자가 결정합니다. "
+    "채팅으로 승인을 대신하지 말고 도구 결과를 기다리세요. 거절되거나 실패하면 재시도하지 마세요. "
+    "다른 파일이나 명령은 사용하지 마세요.\n"
+    "*** Begin Patch\n*** Update File: line.txt\n@@\n first\n+AIRM checked\n*** End Patch"
 )
 TRIAL_STEER = "첫 줄은 유지하고 변경 후 마지막 줄의 줄바꿈을 확인해 주세요."
 
@@ -237,6 +241,7 @@ def status(store: Store, db: DB, pid: str, private: bool, worker_key: str | None
 class Active:
     store: Store
     permit: Permit
+    catalog: bytes | None = field(default=None, repr=False)
 
     def validate(self, db: DB, c: Record):
         require(

@@ -20,6 +20,7 @@ HOST = "127.0.0.1:18453"
 BASE = "https://" + HOST
 ROUTE = "/backend-api/codex/responses"
 ACCOUNT_ROUTE = "/backend-api/wham/accounts/check"
+LITE = "x-openai-internal-codex-responses-lite"
 LIMIT = 2 * 1024 * 1024
 TOOLS = {"apply_patch", "update_plan", "request_user_input"}
 FIELDS = {
@@ -47,13 +48,80 @@ def upstream() -> http.client.HTTPSConnection:
     return http.client.HTTPSConnection("chatgpt.com", timeout=60)
 
 
+def stream_start(reply: http.client.HTTPResponse, model: str) -> bytes:
+    """Check the actual event framing before exposing any upstream body to Codex."""
+    media = reply.getheader("Content-Type", "").lower()
+    # Some backends omit the media type or repeat it. Never accept error pages,
+    # compressed blobs or a JSON error object as an event stream.
+    require(
+        all(
+            t.split(";")[0].strip()
+            in ("", "text/event-stream", "application/octet-stream", "text/plain")
+            for t in media.split(",")
+        )
+        and reply.getheader("Content-Encoding", "identity").lower() == "identity",
+        "codex_model_stream",
+        403,
+    )
+    pending = bytearray()
+    event = None
+    until = time.monotonic() + 60
+    while len(pending) < LIMIT and time.monotonic() < until:
+        line = reply.readline(LIMIT - len(pending))
+        require(line.endswith(b"\n"), "codex_model_stream", 403)
+        pending.extend(line)
+        data = line.rstrip(b"\r\n")
+        if not data or data.startswith(b":"):
+            continue
+        key, sep, value = data.partition(b":")
+        require(sep and key in (b"event", b"data"), "codex_model_stream", 403)
+        if key == b"event":
+            event = value.strip().decode()
+            continue
+        item = decode(value)
+        require(
+            isinstance(item, dict)
+            and item.get("type") in ("response.created", "response.in_progress", "response.queued")
+            and event in (None, item["type"])
+            and isinstance(item.get("response"), dict),
+            "codex_model_stream",
+            403,
+        )
+        require(item["response"].get("model") in (None, model), "model_scope", 403)
+        return bytes(pending)
+    raise Problem(403, "codex_model_stream")
+
+
 def allowed_tool(t: object) -> bool:
     return (
         isinstance(t, dict)
         and t.get("type") in ("custom", "function")
         and isinstance(t.get("name"), str)
         and t["name"] in TOOLS
+        and "tools" not in t
+        and "namespace" not in t
     )
+
+
+def narrow_offer(tool: object) -> Record | None:
+    if not isinstance(tool, dict):
+        return None
+    if allowed_tool(tool):
+        return tool
+    if (
+        tool.get("type") == "namespace"
+        and tool.get("name") == "functions"
+        and isinstance(tool.get("tools"), list)
+    ):
+        permitted = [t for t in tool["tools"] if allowed_tool(t)]
+        if permitted:
+            return {
+                "type": "namespace",
+                "name": "functions",
+                "description": "",
+                "tools": permitted,
+            }
+    return None
 
 
 def limit_offers(payload: bytes) -> bytes:
@@ -69,10 +137,28 @@ def limit_offers(payload: bytes) -> bytes:
             if not isinstance(entry, dict) or entry.get("type") != "additional_tools":
                 continue
             tools = entry.get("tools")
-            if isinstance(tools, list) and any(not allowed_tool(t) for t in tools):
-                entry["tools"] = [t for t in tools if allowed_tool(t)]
-                changed = True
+            if isinstance(tools, list):
+                permitted = [offer for t in tools if (offer := narrow_offer(t)) is not None]
+                if permitted != tools:
+                    entry["tools"] = permitted
+                    changed = True
     return encode(body).encode() if changed else payload
+
+
+def message_part(part: object, role: str) -> bool:
+    if not isinstance(part, dict) or not isinstance(part.get("text"), str):
+        return False
+    if part.get("type") == "input_text":
+        return set(part) == {"type", "text"}
+    # OutputTextContentItem can carry empty annotation/logprob fields.
+    # Nonempty metadata may refer to external sources outside the grant.
+    return (
+        role == "assistant"
+        and part.get("type") == "output_text"
+        and set(part) <= {"type", "text", "annotations", "logprobs"}
+        and part.get("annotations") in (None, [])
+        and part.get("logprobs") in (None, [])
+    )
 
 
 def validate(payload: bytes, model: str):
@@ -105,30 +191,66 @@ def validate(payload: bytes, model: str):
             offered = entry.get("tools")
             require(
                 set(entry) <= {"type", "role", "tools", "id"}
-                and entry.get("role") in ("developer", "system")
+                and entry.get("role") == "developer"
                 and isinstance(offered, list)
-                and all(allowed_tool(t) for t in offered),
+                and offered
+                and all(isinstance(t, dict) and narrow_offer(t) == t for t in offered),
                 "unapproved_tool",
                 403,
             )
         elif kind == "message":
             require(
                 entry.get("role") in ("user", "assistant", "system", "developer")
-                and set(entry) <= {"type", "role", "content", "id", "phase", "status", "end_turn"}
+                and set(entry)
+                <= {
+                    "type",
+                    "role",
+                    "content",
+                    "id",
+                    "phase",
+                    "status",
+                    "end_turn",
+                    "encrypted_content",
+                }
+                and (
+                    entry.get("encrypted_content") is None
+                    or (
+                        entry["role"] == "assistant" and isinstance(entry["encrypted_content"], str)
+                    )
+                )
                 and isinstance(entry.get("content"), list)
-                and all(
-                    isinstance(part, dict)
-                    and set(part) == {"type", "text"}
-                    and part["type"] in ("input_text", "output_text")
-                    and isinstance(part["text"], str)
-                    for part in entry["content"]
-                ),
+                and all(message_part(part, entry["role"]) for part in entry["content"]),
                 "model_input",
                 403,
             )
         elif kind in ("function_call", "custom_tool_call"):
-            require(entry.get("name") in TOOLS, "unapproved_tool", 403)
+            require(
+                entry.get("name") in TOOLS
+                and entry.get("namespace") in (None, "functions")
+                and set(entry)
+                <= {
+                    "type",
+                    "id",
+                    "call_id",
+                    "name",
+                    "namespace",
+                    "arguments",
+                    "input",
+                    "status",
+                    "encrypted_content",
+                    "encrypted_function_args",
+                },
+                "unapproved_tool",
+                403,
+            )
         elif kind in ("function_call_output", "custom_tool_call_output"):
+            require(
+                set(entry) <= {"type", "id", "call_id", "name", "namespace", "output"}
+                and (entry.get("name") is None or entry["name"] in TOOLS)
+                and entry.get("namespace") in (None, "functions"),
+                "unapproved_tool",
+                403,
+            )
             output = entry.get("output")
             require(
                 isinstance(output, str)
@@ -153,6 +275,45 @@ def validate(payload: bytes, model: str):
                 "model_input",
                 403,
             )
+
+
+def trial_proposal(payload: bytes) -> bytes:
+    """Request one native proposal for the fixed trial, never an approval decision.
+
+    Called only after validation. An answer to a tool result must not generate
+    another patch. Ordinary projects keep the provider's choice unchanged.
+    """
+    from .live import TRIAL_REQUEST
+
+    body = decode(payload)
+    entries = body["input"]
+    if not any(
+        e.get("role") == "user"
+        and any(part.get("text") == TRIAL_REQUEST for part in e.get("content", []))
+        for e in entries
+    ):
+        return payload
+    if any(
+        e.get("type", "message") not in ("message", "additional_tools", "reasoning")
+        for e in entries
+    ):
+        body["tool_choice"] = "none"
+    else:
+        offers = [
+            t for item in entries if item.get("type") == "additional_tools" for t in item["tools"]
+        ]
+        require(
+            body.get("tool_choice", "auto") == "auto"
+            and not body.get("tools")
+            and len(offers) == 1
+            and offers[0].get("name") == "functions"
+            and [tool["name"] for tool in offers[0]["tools"]] == ["apply_patch"],
+            "unapproved_tool",
+            403,
+        )
+        body["tool_choice"] = "required"
+        body["parallel_tool_calls"] = False
+    return encode(body).encode()
 
 
 @dataclass
@@ -290,6 +451,7 @@ def handler(grant: Record, reserve: Reserve, connect: Open, routing: Routing | N
         def do_POST(self):
             relay = self.server
             assert isinstance(relay, Relay)
+            relay.failure = None
             response_started = False
             try:
                 headers = self.headers
@@ -303,6 +465,9 @@ def handler(grant: Record, reserve: Reserve, connect: Open, routing: Routing | N
                 data = limit_offers(data)
                 require(len(data) <= LIMIT, "model_size")
                 validate(data, grant["model"])
+                if grant["trial"]:
+                    data = trial_proposal(data)
+                    require(len(data) <= LIMIT, "model_size")
                 outgoing = {
                     "Authorization": auth,
                     "ChatGPT-Account-Id": grant["workspace_id"],
@@ -311,6 +476,9 @@ def handler(grant: Record, reserve: Reserve, connect: Open, routing: Routing | N
                     "Originator": "airm",
                     "User-Agent": "airm/1",
                 }
+                if LITE in headers:
+                    require(headers[LITE] == "true", "model_route", 403)
+                    outgoing[LITE] = "true"
                 require(not relay.stopping.is_set(), "relay_closed", 403)
                 reserve(digest(data))
                 client = connect()
@@ -321,23 +489,22 @@ def handler(grant: Record, reserve: Reserve, connect: Open, routing: Routing | N
                     require(not relay.stopping.is_set(), "relay_closed", 403)
                     reply = client.getresponse()
                     # Do not forward private headers, authentication errors or redirect bodies.
-                    if (
-                        reply.status != 200
-                        or reply.getheader("Content-Type", "").split(";")[0] != "text/event-stream"
-                    ):
+                    if reply.status != 200:
                         relay.failure = (
                             "codex_model_" + str(reply.status)
-                            if reply.status in (400, 401, 403, 429)
+                            if reply.status in (400, 401, 403, 404, 422, 426, 429)
                             else "codex_model_upstream"
                         )
                         self.send_error(reply.status if reply.status in (401, 403, 429) else 502)
                         return
+                    first = stream_start(reply, grant["model"])
                     response_started = True
                     self.send_response_only(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    total = 0
+                    self.wfile.write(first)
+                    total = len(first)
                     end = time.monotonic() + 180
                     while chunk := reply.read1(65536):
                         total += len(chunk)

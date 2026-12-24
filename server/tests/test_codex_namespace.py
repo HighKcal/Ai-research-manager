@@ -228,3 +228,52 @@ print('ok')
                 connection.sendall(b"fixture reply")
             assert proc.communicate(timeout=4)[0] == b"ok\n" and proc.returncode == 0
             assert not locked(lease)
+
+
+def test_offline_catalog_keeps_the_exact_model_and_requires_direct_patch():
+    from airm.common import decode
+
+    selected = {
+        "slug": "gpt-demo",
+        "tool_mode": "code_mode_only",
+        "use_responses_lite": True,
+        "experimental_supported_tools": ["clock"],
+        "apply_patch_tool_type": "freeform",
+        "base_instructions": "fixture",
+        "context_window": 42,
+    }
+    source = encode({"models": [{"slug": "other"}, selected]}).encode()
+    catalog = iso.direct_catalog(source, "gpt-demo")
+    assert decode(catalog) == {
+        "models": [{**selected, "tool_mode": "direct", "experimental_supported_tools": []}]
+    }
+    for invalid in [
+        [],
+        [selected, selected],
+        [{**selected, "slug": "gpt-other"}],
+        [{**selected, "use_responses_lite": False}],
+        [{**selected, "apply_patch_tool_type": None}],
+    ]:
+        with pytest.raises(Problem, match="codex_catalog"):
+            iso.direct_catalog(encode({"models": invalid}).encode(), "gpt-demo")
+    config = tomllib.loads(iso.configuration("gpt-demo", iso.PROBE_ID, catalog=True))
+    assert config["model_catalog_json"] == "/state/models.json" and config["model"] == "gpt-demo"
+    namespace = {
+        "type": "namespace",
+        "name": "functions",
+        "description": "",
+        "tools": [{"name": "exec", "type": "custom"}, {"name": "apply_patch", "type": "custom"}],
+    }
+    items = [
+        {"type": "additional_tools", "role": "developer", "tools": [namespace]},
+        {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "offline"}],
+            "internal_chat_message_metadata_passthrough": {"provenance": "fixture"},
+        },
+    ]
+    iso.check_offers(encode(items).encode(), "gpt-demo")
+    namespace["tools"] = [{"name": "exec", "type": "custom"}]
+    with pytest.raises(Problem):
+        iso.check_offers(encode(items).encode(), "gpt-demo")

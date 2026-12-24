@@ -123,17 +123,24 @@ def test_no_unapproved_paths_or_model(lab):
             validate(encode({**base, **updated}).encode(), grant.model)
 
 
+FIRST = b'data: {"type":"response.created","response":{}}\n'
+STREAM = FIRST + b"\ndata: fixture\n\n"
+
+
 class FixtureResponse:
     status = 200
 
-    def getheader(self, *_):
-        return "text/event-stream"
+    def getheader(self, key, default=""):
+        return "text/event-stream" if key == "Content-Type" else default
+
+    def readline(self, n):
+        return FIRST
 
     def read1(self, n):
         if getattr(self, "sent", False):
             return b""
         self.sent = True
-        return b"data: fixture\n\n"
+        return b"\ndata: fixture\n\n"
 
 
 class FixtureClient:
@@ -203,7 +210,7 @@ def test_relay_has_one_upstream_and_no_redirects(lab, monkeypatch):
         ]:
             assert call(relay, body, **headers)[0] == 403
         assert not reserved and not client.requests
-        assert call(relay, body) == (200, b"data: fixture\n\n")
+        assert call(relay, body) == (200, STREAM)
         monkeypatch.setattr(FixtureResponse, "status", 302)
         assert call(relay, body) == (502, b"")
         assert len(reserved) == len(client.requests) == 2
@@ -249,7 +256,7 @@ def test_model_socket_with_a_long_private_path(lab):
         try:
             assert call(relay, body, address=f"/proc/self/fd/{fd}/model.sock") == (
                 200,
-                b"data: fixture\n\n",
+                STREAM,
             )
         finally:
             os.close(fd)
@@ -553,7 +560,7 @@ sys.stdout.buffer.write(reply.read())
             timeout=10,
         )
     assert completed.returncode == 0, completed.stderr
-    assert completed.stdout == b"data: fixture\n\n"
+    assert completed.stdout == STREAM
     assert len(reserved) == 1 and client.requests == [body] and not path.exists()
 
 
@@ -752,3 +759,173 @@ def test_additional_tool_items_can_only_reduce_the_advertised_scope(lab):
     for bad in ({"role": "user"}, {"tools": None}, {"file_id": "external"}):
         with pytest.raises(Problem):
             validate(limit_offers(message({**offer, **bad})), grant.model)
+
+
+def test_lite_namespace_preserves_only_allowed_declarations_and_header(lab):
+    from airm.common import decode
+    from airm.model_relay import LITE
+
+    grant = trial(lab)
+    patch = {"type": "custom", "name": "apply_patch", "format": {"type": "text"}}
+    denied = {"type": "function", "name": "exec"}
+    family = {"type": "namespace", "name": "functions", "description": "", "tools": [denied, patch]}
+    offer = {
+        "type": "additional_tools",
+        "role": "developer",
+        "tools": [family, {**family, "name": "clock"}],
+    }
+    invocation = {
+        "type": "custom_tool_call",
+        "namespace": "functions",
+        "name": "apply_patch",
+        "input": "fixture",
+    }
+    body = encode(
+        {"model": grant.model, "stream": True, "store": False, "input": [offer, invocation]}
+    ).encode()
+
+    class Client(FixtureClient):
+        def request(self, method, path, body, headers):
+            assert headers[LITE] == "true"
+            super().request(method, path, body, headers)
+
+    client: Any = Client()
+    reserved = []
+    with Relay(
+        lab.path / "local.sock", grant.model_dump(), reserved.append, lambda: client
+    ) as relay:
+        assert call(relay, body, **{LITE: "other"})[0] == 403
+        assert not client.requests and not reserved
+        assert call(relay, body, **{LITE: "true"})[0] == 200
+        assert len(reserved) == len(client.requests) == 1
+        transmitted = decode(client.requests[0])
+        assert transmitted["input"] == [
+            {**offer, "tools": [{**family, "tools": [patch]}]},
+            invocation,
+        ]
+        transmitted["input"][1]["namespace"] = "unknown"
+        assert call(relay, encode(transmitted).encode(), **{LITE: "true"})[0] == 403
+        assert len(client.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "media",
+    [
+        "text/event-stream; charset=utf-8",
+        "text/event-stream, text/event-stream",
+        "",
+        "text/plain",
+        "application/octet-stream",
+    ],
+)
+def test_stream_requires_a_valid_initial_response_even_without_a_media_type(media):
+    import io
+
+    from airm.model_relay import stream_start
+
+    opening = b': keepalive\r\n\r\nevent: response.created\r\ndata: {"type":"response.created","response":{"model":"gpt-demo"}}\r\n'
+
+    class Reply(io.BytesIO):
+        def getheader(self, name, default):
+            return media if name == "Content-Type" else default
+
+    original: Any = Reply(opening + b"\r\nnext")
+    assert stream_start(original, "gpt-demo") == opening
+    assert original.read() == b"\r\nnext"
+    for invalid in (
+        b'{"error":true}\n',
+        b"<html>\n",
+        b'data: {"type":"error"}\n',
+        opening[:-1],
+        opening.replace(b"gpt-demo", b"gpt-other"),
+        opening.replace(b"event: response.created", b"event: error"),
+    ):
+        bad: Any = Reply(invalid)
+        with pytest.raises(Problem):
+            stream_start(bad, "gpt-demo")
+
+
+def test_trial_requires_a_native_proposal_only_before_the_tool_result(lab):
+    from airm.common import decode
+    from airm.model_relay import trial_proposal
+
+    grant = trial(lab)
+    offer = {
+        "type": "namespace",
+        "name": "functions",
+        "description": "",
+        "tools": [{"type": "custom", "name": "apply_patch"}],
+    }
+    items = [
+        {"type": "additional_tools", "role": "developer", "tools": [offer]},
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": live.TRIAL_REQUEST}],
+        },
+    ]
+    body = {
+        "model": grant.model,
+        "stream": True,
+        "store": False,
+        "tool_choice": "auto",
+        "input": items,
+    }
+    data = encode(body).encode()
+    validate(data, grant.model)
+    requested = decode(trial_proposal(data))
+    assert requested == {**body, "tool_choice": "required", "parallel_tool_calls": False}
+    assert "decision" not in requested and "approval" not in requested
+    with pytest.raises(Problem):
+        trial_proposal(encode({**body, "tool_choice": "none"}).encode())
+    offer["tools"].append({"type": "function", "name": "update_plan"})
+    with pytest.raises(Problem):
+        trial_proposal(encode(body).encode())
+    offer["tools"].pop()
+    items.append({"type": "custom_tool_call_output", "output": "declined"})
+    assert decode(trial_proposal(encode(body).encode())) == {**body, "tool_choice": "none"}
+    items.pop()
+    items[1]["content"][0]["text"] = "ordinary"
+    regular = encode(body).encode()
+    assert trial_proposal(regular) == regular
+
+
+def test_approved_file_followup_allows_empty_annotations_but_no_attachments(lab):
+    grant = trial(lab)
+
+    def payload(part):
+        return encode(
+            {
+                "model": grant.model,
+                "stream": True,
+                "store": False,
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [part],
+                        "phase": "commentary",
+                        "status": "completed",
+                    },
+                    {
+                        "type": "custom_tool_call",
+                        "name": "apply_patch",
+                        "call_id": "test",
+                        "input": "trial",
+                    },
+                    {"type": "custom_tool_call_output", "call_id": "test", "output": "declined"},
+                ],
+            }
+        ).encode()
+
+    text = {"type": "output_text", "text": "example"}
+    for fields in ({}, {"annotations": []}, {"logprobs": [], "annotations": None}):
+        validate(payload(text | fields), grant.model)
+    for fields in (
+        {"annotations": [{"url": "test"}]},
+        {"logprobs": ["unknown"]},
+        {"file_id": "other"},
+        {"type": "input_image"},
+    ):
+        with pytest.raises(Problem, match="model_input"):
+            validate(payload(text | fields), grant.model)
