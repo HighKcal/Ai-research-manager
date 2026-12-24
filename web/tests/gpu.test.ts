@@ -140,3 +140,32 @@ test("draft baseline must be a terminal non-probe", async () => {
   ).toBe(false);
   expect(canDraft(r, [{ run_id: "run", state: "succeeded" }])).toBe(true);
 });
+
+test("a fresh start requires an explicit choice and two allowed pairs", async () => {
+  const { initialBudget, planPolicy } = await import("../src/gpu");
+  const base = {
+    allow: ["micro_accum_pair"] as "micro_accum_pair"[],
+    pairs: [
+      [4, 4],
+      [2, 8],
+    ] as [number, number][],
+    headroom_mib: 768,
+    independent: ["lr"],
+  };
+  const opted = { ...initialBudget, restart: true };
+  expect(planPolicy("auto", base, initialBudget)).toMatchObject({
+    reuse: "none",
+    max_extra_runs: 0,
+  });
+  expect(planPolicy("auto", base, opted)).toMatchObject({
+    reuse: "from_start",
+    max_extra_runs: 1,
+  });
+  expect(
+    planPolicy("auto", { ...base, pairs: [[2, 8]] }, opted),
+  ).toBeUndefined();
+  for (const mode of ["recommend", "reproduce"] as const) {
+    expect(planPolicy(mode, base, opted)).not.toHaveProperty("reuse");
+    expect(planPolicy(mode, base, opted)).not.toHaveProperty("max_extra_runs");
+  }
+});

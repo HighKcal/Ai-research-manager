@@ -19,6 +19,13 @@ const labels: Record<string, string> = {
   gpu_sampling: "같은 장치의 최신 표본을 다시 확인합니다.",
   gpu_unverified: "검증한 후보나 실행 근거가 부족합니다.",
   gpu_new_plan: "자동 시도는 새 계획에서 다시 검토하세요.",
+  gpu_reuse: "프로필의 재시작 방식과 허용할 조합, 추가 횟수를 확인하세요.",
+  gpu_cooling:
+    "이전 실행 정리 후 30초 이상 기다립니다. 다시 측정한 뒤 결정합니다.",
+  gpu_external_wait: "외부 점유가 늘었습니다. 여유가 회복될 때까지 기다립니다.",
+  gpu_recovery_proof: "이전 실행의 종료·파일·판정 근거를 확인할 수 없습니다.",
+  gpu_probe_changed:
+    "통과한 시험의 근거가 바뀌었습니다. 새 계획에서 확인하세요.",
   ram_capacity: "필요한 RAM 여유가 생길 때까지 대기합니다.",
   disk_capacity: "저장 공간을 확보한 뒤 다시 확인합니다.",
   gpu_arguments:

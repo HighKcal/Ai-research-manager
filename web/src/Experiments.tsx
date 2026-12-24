@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 import { BatchEditor } from "./BatchEditor";
 import { Training } from "./Training";
-import { GpuObservation } from "./GpuObservation";
+import { GpuObservation, PressureInfo } from "./GpuObservation";
 import { ProfileManager, ChoiceRecord, ControlDifferences } from "./GpuAdvisor";
 import { grade, isProbe, type GPUPlan } from "./gpu";
 import { GpuPlans, purposeName } from "./GpuPlans";
@@ -902,6 +902,7 @@ function RunView({ w }: { w: Workspace }) {
           detail={"실행 서비스 전체 · " + resourceSummary(r.resources)}
         />
         {r.gpu_summary && <GpuObservation summary={r.gpu_summary} />}
+        <PressureInfo pressure={r.recent_pressure} live />
         {r.resource_error && (
           <p role="alert">
             최근 자원 기록의 형식이나 실행 ID를 확인할 수 없습니다.

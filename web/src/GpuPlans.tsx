@@ -9,7 +9,7 @@ import {
   type GPUPlan,
   type PlanPage,
 } from "./gpu";
-import { memory } from "./GpuObservation";
+import { memory, FailureInfo, PressureInfo } from "./GpuObservation";
 import { reasonText, source } from "./comparison";
 
 const states: Record<string, string> = {
@@ -25,6 +25,8 @@ const states: Record<string, string> = {
   unverified: "검증 미완료",
   verified: "내부 검증 완료",
   probe_next: "순차 시험",
+  probe_smaller: "더 작은 조합 시험",
+  gpu_smaller_retry: "더 작은 조합으로 처음부터",
   fixed: "원안 고정",
   throughput: "처리량 우선",
   headroom: "예측 여유 우선",
@@ -57,6 +59,16 @@ function AttemptRow({ w, a }: { w: Workspace; a: Attempt }) {
         </small>
       </div>
       {a.reason && <p>{reason(a.reason)}</p>}
+      {a.retry_of && (
+        <p>
+          이전 실패 실행 <code>{a.retry_of}</code>
+        </p>
+      )}
+      {m.quality === "invalid" && (
+        <p>관측 기록을 확인할 수 없어 측정값을 제외했습니다.</p>
+      )}
+      <FailureInfo failure={m.failure} />
+      <PressureInfo pressure={m.pressure} />
       <p>
         {state(s.reason)} ·{" "}
         {s.timeout_s ? s.timeout_s + "초 한도" : "시간 한도 없음"}
@@ -242,6 +254,14 @@ function Plan({ w, plan: p, reopen }: PlanProps & { plan: GPUPlan }) {
           : String(g.limits.vram_limit_mib) + " MiB"}{" "}
         · 시작 하한 {String(g.limits.min_vram_mib)} MiB
       </p>
+      {policy.reuse === "from_start" && (
+        <p>
+          <strong>처음부터 재시도 최대 {policy.max_extra_runs}건</strong> ·
+          확인된 CUDA 메모리 부족에만 적용합니다. 정리 후 최소 30초 대기하고
+          여유를 다시 측정합니다. 더 작은 허용 조합으로 시드와 유효 배치를
+          유지합니다. 시험 실패는 시험 한도에서 처리합니다.
+        </p>
+      )}
       <p>허용 조합 {p.pairs.map((x) => x.join(" × ")).join(", ")}</p>
       <p>잠금 {g.locked.join(", ")}</p>
       {g.level === "L1" && <p>내부 학습 조건과 손실 분모는 미확인입니다.</p>}

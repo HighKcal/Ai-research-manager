@@ -627,6 +627,7 @@ export function GpuAdvisor({
                         ...limits,
                         probes: e.target.value,
                         unmeasured: false,
+                        restart: false,
                       })
                     }
                   />
@@ -668,7 +669,28 @@ export function GpuAdvisor({
                   />
                   미측정 후보 시험 허용
                 </label>
+                {profile?.spec.restart === "from_start" && (
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={limits.restart}
+                      disabled={allowed.length < 2}
+                      onChange={(e) =>
+                        editLimits({ ...limits, restart: e.target.checked })
+                      }
+                    />
+                    CUDA 메모리 부족 시 처음부터 1회 재시도
+                  </label>
+                )}
               </div>
+              {profile?.spec.restart === "from_start" && (
+                <p>
+                  두 조합 이상 허용해야 재시도를 선택할 수 있습니다. 확인된 CUDA
+                  메모리 부족으로 실패한 경우에만 더 작은 조합을 검토합니다.
+                  시험은 남은 시험 횟수에서, 본 학습은 추가 1건에서 차감합니다.
+                  저장 지점은 사용하지 않습니다.
+                </p>
+              )}
               <p>
                 시험은 최대 32건입니다. 검증한 이력이 없으면 시험 통과가
                 필요합니다. 실패하거나 시작하지 못한 시도도 발급할 때
@@ -700,13 +722,14 @@ export function GpuAdvisor({
                   <input
                     type="checkbox"
                     checked={allowed.includes(k)}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      editLimits({ ...limits, restart: false });
                       permit(
                         e.target.checked
                           ? [...allowed, k]
                           : allowed.filter((s) => s !== k),
-                      )
-                    }
+                      );
+                    }}
                   />
                   {k}
                 </label>

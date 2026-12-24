@@ -1,4 +1,5 @@
 import type { GpuSummary } from "./types";
+import type { Failure, Pressure } from "./gpu";
 
 const quality = {
   complete: "관측 기준 충족",
@@ -9,6 +10,7 @@ const quality = {
 const origins = { measured: "실측", simulated: "모의", unknown: "출처 미확인" };
 const reasons: Record<string, string> = {
   not_started: "실행을 시작하지 않았습니다.",
+  gpu_integrity: "종료 시점의 관측과 달라 측정값을 제외했습니다.",
   interval_missing: "실행 구간이 확정되지 않았습니다.",
   trace_missing: "자원 기록이 없습니다.",
   empty_trace: "자원 기록이 비어 있습니다.",
@@ -24,6 +26,76 @@ function elapsed(ms: number | null | undefined) {
   if (ms == null) return "미측정";
   return ms < 1000 ? Math.round(ms) + " ms" : (ms / 1000).toFixed(2) + "초";
 }
+const classes: Record<string, string> = {
+  cuda_oom_confirmed: "CUDA 메모리 부족 확인",
+  suspected_oom: "메모리 부족 추정 · 로그 단서만 있음",
+  host_oom: "호스트 메모리 부족",
+  numeric: "수치 오류",
+  runtime: "실행 환경 오류",
+  storage: "저장 오류",
+  data: "데이터 오류",
+  policy_stop: "설정한 제한 또는 감시 조건으로 중지",
+  unknown_failure: "실패 원인 미확인",
+};
+const stages: Record<string, string> = {
+  load: "모델 적재",
+  group: "표본 묶음 준비",
+  input: "입력 전송",
+  forward: "순전파",
+  backward: "역전파",
+  optimizer: "가중치 갱신",
+  validation: "검증",
+  save: "저장",
+};
+export function FailureInfo({ failure: f }: { failure?: Failure | null }) {
+  if (!f) return null;
+  return (
+    <div>
+      <p>
+        <strong>{classes[f.class] ?? classes.unknown_failure}</strong>
+        {f.phase && " · " + (stages[f.phase] ?? f.phase)}
+        {f.guard && " · " + f.guard}
+        {f.requested_b != null && " · 할당 요청 " + memory(f.requested_b)}
+      </p>
+      <small>
+        {f.rising
+          ? "같은 크기의 단계에서 할당량이 늘고 있습니다. 메모리 해제를 확인하세요."
+          : f.reducible
+            ? "더 작은 조합을 검토할 수 있습니다. 추가 시작에는 위임과 남은 한도가 필요합니다."
+            : "이 원인으로 자동 재시도하지 않습니다. 종료 기록과 상세 로그를 확인하세요."}
+      </small>
+    </div>
+  );
+}
+export function PressureInfo({
+  pressure: p,
+  live = false,
+}: {
+  pressure?: Pressure | null;
+  live?: boolean;
+}) {
+  if (
+    !p ||
+    (!p.episodes && !(p.external_jump_b && p.external_jump_b >= 256 * 2 ** 20))
+  )
+    return null;
+  return (
+    <p role={live && p.active ? "status" : undefined}>
+      <strong>{live ? "최근 표본" : "실행 구간"}</strong>
+      {" · "}
+      {p.episodes > 0 && (
+        <>
+          여유 {memory(p.headroom_b)} 미만 3회 연속 · {p.episodes}구간 ·{" "}
+          {p.active ? "마지막 관측 시 압박" : "회복 확인"}{" "}
+        </>
+      )}
+      {p.external_jump_b != null && (
+        <>외부 점유 증가 최대 {memory(p.external_jump_b)} </>
+      )}
+      이 경고만으로 실행을 중지하지 않습니다.
+    </p>
+  );
+}
 export function GpuObservation({ summary: s }: { summary: GpuSummary }) {
   const d = s.details;
   return (
@@ -35,6 +107,8 @@ export function GpuObservation({ summary: s }: { summary: GpuSummary }) {
           {s.legacy && " · 이전 기록 재계산"}
         </span>
       </header>
+      <FailureInfo failure={d.failure} />
+      <PressureInfo pressure={d.pressure} />
       {d.reason ? (
         <p>
           {reasons[d.reason] ??

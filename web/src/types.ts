@@ -410,6 +410,8 @@ export interface GpuSummary {
     memory_peak_b?: number | null;
     external_count_max?: number | null;
     external_peak_b?: number | null;
+    pressure?: import("./gpu").Pressure;
+    failure?: import("./gpu").Failure;
     memory_events?: Record<string, number> | null;
     attributed?: boolean;
     uuid?: string;
@@ -455,6 +457,7 @@ export type RunDetail = Read &
       version: number;
     }[];
     gpu_summary?: GpuSummary | null;
+    recent_pressure?: import("./gpu").Pressure | null;
     resource_source?: "simulated" | "measured" | "unknown" | null;
     resource_error?: string | null;
     resources: {

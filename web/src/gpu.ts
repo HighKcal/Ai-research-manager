@@ -139,6 +139,7 @@ export const initialBudget = {
   total: "300",
   valid: "28800",
   unmeasured: false,
+  restart: false,
   goal: "throughput" as "throughput" | "memory",
 };
 export type BudgetInput = typeof initialBudget;
@@ -161,6 +162,7 @@ export function planPolicy(
   if (mode === "reproduce")
     return { ...base, mode, pairs: [], allow: [], valid_for_s };
   if (
+    (limits.restart && base.pairs.length < 2) ||
     !integer(limits.probes, 0, 32) ||
     !integer(limits.timeout, 1, 86400) ||
     !integer(limits.total, 1, 86400) ||
@@ -175,7 +177,8 @@ export function planPolicy(
     probe_timeout_s: Number(limits.timeout),
     probe_total_s: Number(limits.total),
     allow_unmeasured_probe: Number(limits.probes) > 0 && limits.unmeasured,
-    max_extra_runs: 0,
+    max_extra_runs: limits.restart ? 1 : 0,
+    reuse: limits.restart ? "from_start" : "none",
     valid_for_s,
   };
 }
@@ -197,8 +200,25 @@ export type AttemptTag = {
 };
 export const isProbe = (r: { gpu_attempt?: AttemptTag }) =>
   r.gpu_attempt?.purpose === "probe";
+export type Pressure = {
+  headroom_b: number;
+  active: boolean;
+  episodes: number;
+  external_baseline_b: number | null;
+  external_jump_b: number | null;
+};
+export type Failure = {
+  class: string;
+  guard: string | null;
+  phase: string | null;
+  requested_b: number | null;
+  cuda_evidence: boolean;
+  rising: boolean;
+  reducible: boolean;
+};
 export type Attempt = AttemptTag & {
   run_id: string;
+  retry_of?: string | null;
   state: string;
   reason: string | null;
   verdict: string | null;
@@ -224,6 +244,8 @@ export type Attempt = AttemptTag & {
     unit: string | null;
     probe_status: string | null;
     report_status: string | null;
+    failure?: Failure | null;
+    pressure?: Pressure | null;
   };
 };
 export type GPUPlan = {

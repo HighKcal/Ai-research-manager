@@ -447,3 +447,147 @@ def test_t22_registration_elsewhere_never_swaps_an_open_policy(lab, services, br
         expect(pair).to_be_checked()
         with lab.store.tx() as db:
             assert not db.execute("SELECT 1 FROM gpu_plans").fetchone()
+
+
+def test_t14_t22_from_start_requires_selection_and_review(lab, services, browser, monkeypatch):
+    from tests.test_gpu_plans import enable
+
+    p, _, _ = example(lab, monkeypatch)
+    pid = p["project_id"]
+    enable(lab)
+    with (
+        TestClient(build(Boundary(lab.store, services.origin)), base_url=services.origin) as api,
+        browser.new_context(
+            viewport={"width": 320, "height": 740},
+            is_mobile=True,
+            has_touch=True,
+            service_workers="block",
+        ) as ctx,
+    ):
+        page = ctx.new_page()
+        writes = []
+        intercept_gpu(page, services.origin, api, pid, writes)
+        enter(page, services, lab.mobile_secret, pid)
+        page.get_by_role("button", name="새 묶음").click()
+        page.get_by_label("mb", exact=True).select_option("4")
+        page.get_by_label("ga", exact=True).select_option("4")
+        page.get_by_role("combobox", name="비교 기준", exact=True).select_option("")
+        page.get_by_text("GPU 설정 검토", exact=True).click()
+        mode = page.get_by_role("combobox", name="실행 방식", exact=True)
+        mode.select_option("auto")
+        repeat = page.get_by_label("CUDA 메모리 부족 시 처음부터 1회 재시도")
+        expect(repeat).not_to_be_checked()
+        repeat.check()
+        mode.select_option("reproduce")
+        expect(repeat).to_have_count(0)
+        mode.select_option("auto")
+        expect(repeat).not_to_be_checked()
+        repeat.check()
+        for pair in ("1×16", "2×8", "8×2", "16×1"):
+            page.get_by_label(pair, exact=True).uncheck()
+        expect(repeat).not_to_be_checked()
+        expect(repeat).to_be_disabled()
+        page.get_by_label("2×8", exact=True).check()
+        page.get_by_label("시험 횟수 상한").fill("2")
+        page.get_by_label("미측정 후보 시험 허용").check()
+        repeat.check()
+        page.get_by_role("button", name="계획 미리보기", exact=True).click()
+        page.get_by_role("button", name="GPU 계획 초안 만들기").click()
+        plan = page.locator(".gpu-plan")
+        plan.locator("summary").first.click()
+        expect(plan).to_contain_text("처음부터 재시도 최대 1건")
+        expect(plan).to_contain_text("발급 0 / 4건")
+        plan.screenshot(path=lab.path / "retry-consent-320.png")
+        within_viewport(page)
+        button = plan.get_by_role("button", name="GPU 계획 수락")
+        visible_center(button)
+        button.tap()
+        expect(plan).to_contain_text("배정 준비")
+        with lab.store.tx() as db:
+            planrow = db.execute("SELECT policy_json, grant_json FROM gpu_plans").fetchone()
+            assert (
+                planrow["policy"]["max_extra_runs"] == 1
+                and planrow["policy"]["reuse"] == "from_start"
+            )
+            assert planrow["grant"]["max_starts"] == 4
+            assert not db.execute("SELECT 1 FROM runs").fetchone()
+        assert sum(w.endswith("/accept") for w in writes) == 1
+
+
+def test_t14_t16_t22_both_attempts_remain_visible(lab, services, browser, monkeypatch):
+    from tests.test_gpu_recovery import advance_clock, exercised, stop_on_cooling
+
+    rig = exercised(lab, monkeypatch, jump=True)
+    rig.run(until=stop_on_cooling)
+    with monkeypatch.context() as clock:
+        advance_clock(clock, 31)
+        p = rig.run()
+    assert p["state"] == "completed"
+    for width in (1280, 390, 375, 320):
+        with browser.new_context(
+            viewport={"width": width, "height": 820},
+            has_touch=width < 600,
+            is_mobile=width < 600,
+            service_workers="block",
+        ) as ctx:
+            page = ctx.new_page()
+            errors = []
+            page.on("pageerror", lambda e, errors=errors: errors.append(str(e)))
+            enter(
+                page,
+                services,
+                lab.mobile_secret if width < 600 else lab.admin_secret,
+                p["project_id"],
+            )
+            page.locator(".gpu-plan > summary").click()
+            plan = page.locator(".gpu-plan")
+            expect(plan).to_contain_text("발급 4 / 4건")
+            expect(plan).to_contain_text("CUDA 메모리 부족 확인 · 역전파")
+            expect(plan).to_contain_text("외부 점유 증가 최대")
+            expect(plan).to_contain_text("4. 재시도 · 2 × 8")
+            expect(plan).to_contain_text("이전 실패 실행 " + rig.starts[2])
+            expect(plan).to_contain_text("성공한 본 실행 1.6초")
+            expect(plan).to_contain_text("시험 3.2초")
+            expect(plan.get_by_role("button", name="실행 상세")).to_have_count(4)
+            plan.screenshot(path=lab.path / f"retried-{width}.png")
+            within_viewport(page)
+            plan.get_by_role("button", name="실행 상세").nth(2).click()
+            summary = page.get_by_label("전체 실행 GPU 요약")
+            expect(summary).to_contain_text("역전파")
+            expect(summary).to_contain_text("512.0 MiB")
+            expect(summary).to_contain_text("모의")
+            expect(page.get_by_role("button", name="새 ID로 재실행")).to_have_count(0)
+            within_viewport(page)
+            assert not errors
+
+
+def test_t21_t22_damaged_measurement_is_local_to_one_attempt(lab, services, browser, monkeypatch):
+    rig = Rig(lab, monkeypatch)
+    p = rig.run()
+    assert p["state"] == "completed"
+    with lab.store.tx(True) as db:
+        db.execute(
+            "UPDATE gpu_observations SET details_json=json_set(details_json,'$.report.throughput','broken') WHERE run_id=?",
+            (rig.starts[0],),
+        )
+    with browser.new_context(
+        viewport={"width": 320, "height": 820},
+        is_mobile=True,
+        has_touch=True,
+        service_workers="block",
+    ) as ctx:
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        enter(page, services, lab.mobile_secret, p["project_id"])
+        page.locator(".gpu-plan > summary").click()
+        plan = page.locator(".gpu-plan")
+        expect(plan).to_contain_text("관측 기록을 확인할 수 없어 측정값을 제외했습니다.")
+        expect(plan).to_contain_text("성공한 본 실행 1.6초")
+        expect(plan.get_by_role("button", name="실행 상세")).to_have_count(4)
+        plan.get_by_role("button", name="실행 상세").first.click()
+        expect(page.get_by_label("전체 실행 GPU 요약")).to_contain_text(
+            "종료 시점의 관측과 달라 측정값을 제외했습니다."
+        )
+        within_viewport(page)
+        assert not errors
