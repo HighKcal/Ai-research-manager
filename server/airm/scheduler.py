@@ -551,6 +551,9 @@ class Scheduler:
             }:
                 raise
             hold = "service_query"
+        if delegated and (state["paused"] or hold or state["boot"] != boot_id()):
+            with self.store.tx(True) as db:
+                gpu_queue.process(db, stopped_only=True)
         if state["paused"] or state["boot"] != boot_id():
             return
         if hold:

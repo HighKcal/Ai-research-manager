@@ -828,3 +828,31 @@ def test_t11_sustained_recovery_uses_three_fresh_samples(lab, monkeypatch):
     p = rig.view()
     assert p["issued"] == 1
     assert [h["state"] for h in p["history"]][-3:] == ["waiting", "pending", "active"]
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_t10_stopped_child_cost_notifies_both_views(lab, monkeypatch, paused):
+    from airm.db import seq
+
+    rig = Rig(lab, monkeypatch)
+    for _ in range(3):
+        rig.s.gpu.advance()
+    p = rig.view()
+    decision(lab.pc, p, "stop", code=200)
+    before = rig.view()
+    with rig.store.tx(True) as db:
+        db.execute("UPDATE control SET paused=?", (paused,))
+        key = seq(db)
+    assert not before["cost"]["closed"] and not rig.starts
+    rig.s.tick()
+    with rig.store.tx() as db:
+        assert seq(db) > key
+        last = seq(db)
+    for view in (lab.pc, lab.phone):
+        status = view.view(p["project_id"])["project"]["gpu_plans"]["plans"][0]
+        assert status["cost"]["closed"] and status["attempts"][0]["verdict"] == "failed"
+        assert status["version"] == before["version"]
+    rig.s.tick()
+    with rig.store.tx() as db:
+        assert seq(db) == last
+    assert not rig.starts

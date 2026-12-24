@@ -9,7 +9,7 @@ from . import gpu_plans as plans
 from . import gpu_profiles as profiles
 from . import gpu_selection as selection
 from .common import Problem, Record, boot_id, encode, fingerprint, now, require, uid
-from .db import DB, Store, all_rows, control, expect, one
+from .db import DB, Store, all_rows, control, event, expect, one
 from .occupancy import Admission
 
 
@@ -307,7 +307,7 @@ def assess(a: Record, parent: Record) -> str:
     )
 
 
-def process(db: DB):
+def process(db: DB, *, stopped_only: bool = False):
     """Consume terminal children only after service cleanup, including stopped parents."""
     for a in all_rows(
         db,
@@ -317,6 +317,8 @@ def process(db: DB):
         "WHERE a.processed_at IS NULL AND r.state IN ('succeeded','failed','cancelled','skipped','interrupted')",
     ):
         parent = plans.get(db, a["gpu_plan_id"])
+        if stopped_only and parent["state"] != "stopped":
+            continue
         if a["unit"] and not (
             a["released_at"]
             and (
@@ -337,6 +339,9 @@ def process(db: DB):
             409,
         )
         if parent["state"] == "stopped":
+            # The parent remains immutable. Its final child still changes
+            # accounting and must wake clients watching the change sequence.
+            event(db, "gpu_attempt", a["run_id"], 1, parent["project_id"])
             continue
         require(parent["state"] == "active", "gpu_state", 409)
         reason = None
@@ -549,9 +554,9 @@ def check_attempts(db: DB, parent: Record, profile: Record, history: list[Record
         jobs.Condition.model_validate(parent["requested"]),
         planner.Policy.model_validate(parent["policy"]),
     )
-    for index, (item, event) in enumerate(zip(prior, events, strict=True), start=1):
-        ev = event["detail"]
-        follow = history[event["version"]] if event["version"] < len(history) else None
+    for index, (item, issued) in enumerate(zip(prior, events, strict=True), start=1):
+        ev = issued["detail"]
+        follow = history[issued["version"]] if issued["version"] < len(history) else None
         run = jobs.run_row(db, item["run_id"])
         picked = item["selection"]
         require(
