@@ -82,11 +82,12 @@ def test_replaced_original_and_quiescence(lab):
         d.stop()
 
 
-@pytest.mark.parametrize("previous", [5, 7, 8, 9])
+@pytest.mark.parametrize("previous", [5, 7, 8, 9, 10])
 def test_old_schema_and_transactional_migration_failure(tmp_path, monkeypatch, previous):
     store = Store(tmp_path / "previous")
     store.initialize(MIGRATIONS[:previous])
     project, root, rev, batch, run = [uid() for _ in range(5)]
+    op, epoch, chat = uid(), uid(), uid()
     stamp = now()
     data = b"example\n"
     materialize(store.root / "snapshots" / rev, {"code/file.py": data})
@@ -112,6 +113,17 @@ def test_old_schema_and_transactional_migration_failure(tmp_path, monkeypatch, p
             " VALUES(?,?,?,1,?,'saved','cpu',?,'{}','hash',?)",
             (run, project, batch, device, rev, stamp),
         )
+        receipt = encode({"kind": "batch", "batch_id": batch, "run_ids": [run]})
+        db.execute(
+            "INSERT INTO operations(op_id,device_id,project_id,digest,result_json,state,created_at) VALUES(?,?,?,?,?,'recorded',?)",
+            (op, device, project, digest(receipt.encode()), receipt, stamp),
+        )
+        if previous >= 10:
+            db.execute(
+                "INSERT INTO conversations(conversation_id,project_id,revision_id,title,state,epoch,account,cwd,scope_hash,created_at) VALUES(?,?,?,'synthetic','closed',?,'fixture','test','scope',?)",
+                (chat, project, rev, epoch, stamp),
+            )
+            db.execute("INSERT INTO account_checks VALUES(?,?,?)", (epoch, chat, stamp))
     with pytest.raises(Problem, match="provide_backup_destination"):
         archive.offline(store, None, migrate=True)
     failure = tmp_path / f"{previous + 1:03d}_failure.sql"
@@ -151,3 +163,12 @@ def test_old_schema_and_transactional_migration_failure(tmp_path, monkeypatch, p
         assert db.execute("SELECT * FROM training_permits").fetchall() == []
         assert db.execute("SELECT * FROM model_requests").fetchall() == []
         assert r["training"] is None
+        assert r["plan_hash"] == "hash"
+        saved = one(db, "SELECT * FROM operations WHERE op_id=?", op)
+        assert saved["digest"] == digest(receipt.encode()) and encode(saved["result"]) == receipt
+        if previous >= 10:
+            assert one(db, "SELECT * FROM account_checks") == {
+                "epoch": epoch,
+                "conversation_id": chat,
+                "attempted_at": stamp,
+            }

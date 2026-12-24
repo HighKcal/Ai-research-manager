@@ -251,6 +251,8 @@ def sample_to(root: Path, row: Record, trial: devices.Observer | None = None):
         and set(reading["gpu"].get("run_vram_bytes", {})) - {str(row["pid"])}
     ):
         reading["errors"].append("external_compute")
+    if row["plan"].get("research") and row["plan"]["device"] == "gpu":
+        reading.update({k: row[k] for k in ("boot", "invocation", "cgroup")})
     with (root / "resources.jsonl").open("ab") as f:
         f.write((encode(reading) + "\n").encode())
         f.flush()
@@ -520,6 +522,8 @@ def supervise(store: Store, key: str, token: str):
             "invocation": row["invocation"],
             "cgroup": row["cgroup"],
         }
+        if admission:
+            actual["memory_events_before"] = devices.memory_events(row["cgroup"])
         save(folder, "actual.json", actual)
         if admission:
             enter(store, row, props, folder, actual, admission)

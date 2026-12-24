@@ -167,12 +167,13 @@ def guard(plan: Record, reading: Record) -> str | None:
     return None
 
 
-def evidence(row: Record, folder) -> None:
+def evidence(row: Record, folder) -> tuple[int, int, int, int]:
     """Stream even a multi-day trace. A machine-wide utilization number is not attribution."""
     import os
 
     from .common import decode
     from .files import beneath, root_handle
+    from .gpu_profile import MAX_LINE, check_sample, trace_id
 
     seen = False
     previous = 0
@@ -182,10 +183,11 @@ def evidence(row: Record, folder) -> None:
             beneath(root, "resources.jsonl") as fd,
             os.fdopen(fd, "rb", closefd=False) as source,
         ):
-            for line in source:
+            before = os.fstat(fd)
+            while line := source.readline(MAX_LINE + 1):
+                require(len(line) <= MAX_LINE and line.endswith(b"\n"), "cuda_evidence")
                 item = decode(line)
-                stamp = item["mono_ns"]
-                require(item["run_id"] == row["run_id"] and stamp > previous, "cuda_evidence")
+                stamp = check_sample(item, row, previous)
                 previous = stamp
                 if row["started_ns"] <= stamp <= row["ended_ns"]:
                     require(guard(row["plan"], item) is None, "cuda_evidence")
@@ -195,6 +197,16 @@ def evidence(row: Record, folder) -> None:
                     require(gpu["uuid"] == row["plan"]["gpu_uuid"], "cuda_evidence")
                     values = gpu["run_vram_bytes"].values()
                     seen |= any(type(v) is int and 0 < v <= gpu["total_bytes"] for v in values)
+            after = os.fstat(fd)
+            with root_handle(folder) as current, beneath(current, "resources.jsonl") as again:
+                require(
+                    os.path.samestat(after, os.fstat(again))
+                    and after.st_nlink == 1
+                    and before.st_size == source.tell() == after.st_size
+                    and before.st_ctime_ns == after.st_ctime_ns,
+                    "cuda_evidence",
+                )
         require(seen, "cuda_evidence")
-    except OSError, ValueError, KeyError, TypeError:
+        return trace_id(after)
+    except OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError:
         raise Problem(409, "cuda_evidence") from None

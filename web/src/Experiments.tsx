@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { BatchEditor } from "./BatchEditor";
 import { Training } from "./Training";
+import { GpuObservation } from "./GpuObservation";
 import {
   gpuStart,
   gpuWarning,
@@ -832,6 +833,15 @@ function RunView({ w }: { w: Workspace }) {
           title="자원 사용량"
           detail={"실행 서비스 전체 · " + resourceSummary(r.resources)}
         />
+        {r.gpu_summary && <GpuObservation summary={r.gpu_summary} />}
+        {r.resource_error && (
+          <p role="alert">
+            최근 자원 기록의 형식이나 실행 ID를 확인할 수 없습니다.
+          </p>
+        )}
+        {r.plan.research && r.device === "gpu" && (
+          <h3>최근 관측 · 최대 500행</h3>
+        )}
         {r.device === "gpu" && (
           <p>
             실행 VRAM ·{" "}
@@ -839,7 +849,8 @@ function RunView({ w }: { w: Workspace }) {
               ? "표본 최대 " + Math.max(...samples).toFixed(1) + " MiB"
               : "결측"}{" "}
             · {samples.length}/{vram.length}개 관측
-            {r.metrics?.source === "simulated" && " · 모의"}
+            {(r.resource_source ?? r.metrics?.source) === "simulated" &&
+              " · 모의"}
           </p>
         )}
         {r.resources.length < 3 && (

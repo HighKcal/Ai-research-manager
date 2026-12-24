@@ -92,6 +92,13 @@ def records(db: DB, root: Path) -> tuple[dict[str, str | None], list[str]]:
                 files[loc + "actual.json"] = digest(encode(run["actual"]).encode())
             for row in all_rows(db, "SELECT * FROM artifacts WHERE run_id=?", run["run_id"]):
                 files[loc + "out/" + relative(row["name"])] = row["sha256"]
+    if db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='gpu_observations'"
+    ).fetchone():
+        for obs in all_rows(
+            db, "SELECT run_id,trace_hash FROM gpu_observations WHERE trace_hash IS NOT NULL"
+        ):
+            files["runs/" + relative(obs["run_id"]) + "/resources.jsonl"] = obs["trace_hash"]
     if version(db) >= 4:
         for e in all_rows(
             db, "SELECT edition_id,original,sha256 FROM editions WHERE original IS NOT NULL"

@@ -581,3 +581,32 @@
 .research-args .stack {
   gap: 0.5rem;
 }
+
+.gpu-observation {
+  border-block: 1px solid var(--line);
+  padding: 16px 0;
+  margin-block: 12px 18px;
+  overflow-wrap: anywhere;
+}
+.gpu-observation header span {
+  color: var(--quiet);
+  font-size: var(--small);
+}
+.gpu-values {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr));
+  gap: 12px;
+  margin: 14px 0;
+}
+.gpu-values div {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+}
+.gpu-values strong {
+  font-size: 1.24rem;
+  font-variant-numeric: tabular-nums;
+}
+.gpu-values div:first-child strong {
+  color: var(--green);
+}

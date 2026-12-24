@@ -121,7 +121,7 @@ def collect(r: Record, out: Path) -> Record:
             # Only accept a matching allocation inside the actual execution interval.
             from .occupancy import evidence
 
-            evidence(r, out.parent)
+            result["cuda_trace_id"] = evidence(r, out.parent)
         return {
             **result,
             "training": extra,

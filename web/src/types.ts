@@ -382,6 +382,36 @@ export interface TrainingResult {
   before: number[];
   after: number[];
 }
+export interface GpuSummary {
+  schema: number;
+  legacy?: boolean;
+  scope: "service_cgroup";
+  quality: "complete" | "partial" | "missing" | "invalid";
+  source: "measured" | "simulated" | "unknown";
+  trace_hash: string | null;
+  sample_count: number;
+  missing_count: number;
+  max_gap_ms: number | null;
+  run_peak_b: number | null;
+  free_min_b: number | null;
+  ram_peak_b: number | null;
+  details: {
+    reason?: string;
+    duration_ms?: number;
+    peak_offset_ms?: number | null;
+    before?: number;
+    after?: number;
+    errors?: Record<string, number>;
+    cpu_delta_usec?: number | null;
+    memory_peak_b?: number | null;
+    external_count_max?: number | null;
+    external_peak_b?: number | null;
+    memory_events?: Record<string, number> | null;
+    attributed?: boolean;
+    uuid?: string;
+    driver?: string;
+  };
+}
 export type RunDetail = Read &
   Run & {
     training: TrainingResult | null;
@@ -417,6 +447,9 @@ export type RunDetail = Read &
         | null;
       version: number;
     }[];
+    gpu_summary?: GpuSummary | null;
+    resource_source?: "simulated" | "measured" | "unknown" | null;
+    resource_error?: string | null;
     resources: {
       at: number;
       mono_ns?: number | null;

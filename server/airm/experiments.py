@@ -10,9 +10,10 @@ from fastapi import APIRouter, Query
 from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
 
+from . import gpu_profile
 from .access import Api, Write
 from .catalog import project
-from .common import Record, boot_id, decode, now, require, uid
+from .common import Problem, Record, boot_id, decode, now, require, uid
 from .db import DB, all_rows, available, control, event, expect, one
 from .evidence import for_run
 from .files import beneath, read_fd, root_handle, stream_hash
@@ -175,7 +176,7 @@ def resume(body: Resume, api: Api):
     return api.write(body, commit, admin=True)
 
 
-def recent_samples(folder: int, key: str) -> list[Record]:
+def recent_samples(folder: int, key: str, row: Record | None = None) -> list[Record]:
     # A long experiment may have millions of readings. Ignore only an incomplete
     # final line and never read the entire trace for a dashboard refresh.
     try:
@@ -187,13 +188,18 @@ def recent_samples(folder: int, key: str) -> list[Record]:
                 start = max(0, end - 65536)
                 block = os.pread(fd, end - start, start)
                 require(len(block) == end - start, "resource_mismatch", 409)
+                require(len(chunks) < 2 + lines, "resource_mismatch", 409)
                 lines += block.count(b"\n")
                 chunks.append(block)
                 end = start
             result = []
+            previous = 0
             for line in b"".join(reversed(chunks)).split(b"\n")[:-1][-500:]:
+                require(len(line) < gpu_profile.MAX_LINE, "resource_mismatch", 409)
                 value = decode(line)
                 require(value["run_id"] == key, "resource_mismatch", 409)
+                if row is not None:
+                    previous = gpu_profile.check_sample(value, row, previous)
                 result.append(value)
             return result
     except FileNotFoundError:
@@ -203,14 +209,24 @@ def recent_samples(folder: int, key: str) -> list[Record]:
 def detail_row(db: DB, root: Path, key: str, history: bool, project_id: str | None) -> Record:
     r = run_view(db, key, history, project_id)
     r.pop("token")
-    resources = []
-    folder = root / "runs" / key
-    if folder.exists():
-        with root_handle(folder) as fd:
-            resources = recent_samples(fd, key)
+    summary = None
+    if gpu_profile.eligible(r):
+        observation = gpu_profile.stored(db, key)
+        if observation is not None:
+            summary = gpu_profile.public(observation)
+        elif r["state"] in TERMINAL:
+            reason = (
+                "not_started"
+                if not r["started_at"]
+                else "interval_missing"
+                if not r["ended_at"]
+                else "legacy"
+            )
+            summary = gpu_profile.public(gpu_profile.empty(reason) | {"source": "unknown"})
     return {
         **r,
-        "resources": resources,
+        "gpu_summary": summary,
+        "resource_source": gpu_profile.origin(r) if gpu_profile.eligible(r) else None,
         "citations": for_run(db, root, key),
         "resource_window": 500,
         "history": all_rows(db, "SELECT * FROM run_history WHERE run_id=? ORDER BY version", key),
@@ -220,7 +236,39 @@ def detail_row(db: DB, root: Path, key: str, history: bool, project_id: str | No
 
 @router.get("/runs/{key}")
 def detail(key: str, api: Api, history: bool = False, project_id: str | None = None):
-    return api.read(lambda db, a: detail_row(db, api.store.root, key, history, project_id))
+    def view(db: DB, actor: Record):
+        return detail_row(db, api.store.root, key, history, project_id)
+
+    result = api.read(view)
+    folder = api.store.root / "runs" / key
+    resources = []
+    issue = None
+    if folder.exists():
+        try:
+            with root_handle(folder) as fd:
+                resources = recent_samples(
+                    fd, key, result if gpu_profile.eligible(result) else None
+                )
+        except OSError as exc:
+            if not gpu_profile.eligible(result):
+                raise Problem(503, "storage_error") from exc
+            issue = "storage_error"
+        except Problem, ValueError, TypeError, KeyError, RecursionError:
+            if not gpu_profile.eligible(result):
+                raise
+            issue = "resource_mismatch"
+    if (result["gpu_summary"] or {}).get("details", {}).get("reason") == "legacy":
+        # Reconstruct only for an explicit detail request. Never persist as measured history.
+        reconstructed = gpu_profile.observe(api.store.root / "runs" / key, result)
+        result["gpu_summary"] = gpu_profile.public(reconstructed) | {"legacy": True}
+    # The trace may outlive the session or the current version. Recheck after slow I/O.
+    current = api.read(lambda db, a: run_view(db, key, history, project_id))
+    require(current["generation"] == result["generation"], "stale", 409)
+    if current["version"] != result["version"]:
+        # A normal transition during polling should not lock the UI.
+        result = api.read(view)
+        resources = []
+    return result | {"resources": resources, "resource_error": issue}
 
 
 @router.get("/runs/{key}/log")

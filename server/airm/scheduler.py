@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from . import desktop, devices, occupancy, training, units
+from . import desktop, devices, gpu_profile, occupancy, training, units
 from .actor import ticks
 from .common import Problem, Record, boot_id, decode, encode, now, require, uid
 from .db import DB, Store, all_rows, available, control, event, expect
@@ -226,6 +226,9 @@ def read_evidence(root: Path, row: Record) -> Record:
 def finalize(store: Store, row: Record, evidence: Record):
     """One terminal order for normal operation, boot changes and prior-worker recovery."""
     key = row["run_id"]
+    # Discard stale callbacks before sealing files or rescanning a long trace.
+    with store.tx() as db:
+        expect(owned(db, key, row["token"]), row["version"])
     folder = store.root / "runs" / key
     changes = read_evidence(folder, row)
     guard = changes.pop("reason", None)
@@ -267,10 +270,22 @@ def finalize(store: Store, row: Record, evidence: Record):
                 if facts["signal"]
                 else "exit_" + str(facts["exit_code"])
             )
+    observation = None
+    if gpu_profile.eligible(facts) and facts["started_at"] and facts["ended_at"]:
+        observation = gpu_profile.observe(folder, facts, data.get("cuda_trace_id"))
+        if data.get("cuda_trace_id") and observation["details"].get("reason") in (
+            "trace_changed",
+            "trace_missing",
+            "unsafe_file",
+            "unsafe_path",
+        ):
+            data.update(collection="invalid", collection_reason="cuda_evidence", metrics=None)
     with store.tx(True) as db:
         current = owned(db, key, row["token"])
         expect(current, row["version"])
         require(current["state"] in OCCUPIED, "invalid_transition", 409)
+        if observation is not None:
+            gpu_profile.save(db, facts, observation)
         for name, entry in data["files"].items():
             db.execute(
                 "INSERT INTO artifacts VALUES(?,?,?,?,?)",

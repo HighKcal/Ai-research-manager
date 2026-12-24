@@ -182,6 +182,15 @@ def desktop_window(plan: Record, trial: Observer) -> Record:
         time.sleep(0.4)
 
 
+def memory_events(cgroup: str) -> Record | None:
+    path = Path("/sys/fs/cgroup") / cgroup.lstrip("/") / "memory.events"
+    try:
+        counters = dict(line.split() for line in path.read_text().splitlines())
+        return {k: int(counters[k]) for k in ("oom", "oom_kill")}
+    except OSError, ValueError, KeyError:
+        return None
+
+
 def sample(run_id: str, cgroup: str, plan: Record, trial: Observer | None = None) -> Record:
     top = Path("/sys/fs/cgroup") / cgroup.lstrip("/")
     result: Record = {
@@ -201,6 +210,13 @@ def sample(run_id: str, cgroup: str, plan: Record, trial: Observer | None = None
     except OSError, ValueError, KeyError:
         result["errors"].append("cgroup")
     if plan["device"] == "gpu":
+        if plan.get("research"):
+            # Service lifetime counters are distinct from memory.current.
+            result["memory_events"] = memory_events(cgroup)
+            try:
+                result["memory_peak_bytes"] = int((top / "memory.peak").read_text())
+            except OSError, ValueError, KeyError:
+                pass
         gpu = (
             probe(plan, graphics=True)
             if (
