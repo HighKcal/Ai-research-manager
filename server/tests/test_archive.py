@@ -82,7 +82,7 @@ def test_replaced_original_and_quiescence(lab):
         d.stop()
 
 
-@pytest.mark.parametrize("previous", [5, 7, 8, 9, 10, 11, 12, 13])
+@pytest.mark.parametrize("previous", [5, 7, 8, 9, 10, 11, 12, 13, 14])
 def test_old_schema_and_transactional_migration_failure(tmp_path, monkeypatch, previous):
     store = Store(tmp_path / "previous")
     store.initialize(MIGRATIONS[:previous])

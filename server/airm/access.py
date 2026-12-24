@@ -237,6 +237,10 @@ def operation(
             if kind == "gpu_control"
             else gpu_plans.receipt(db, gpu_plans.get(db, result["gpu_plan_id"]))
         )
+    if kind == "gpu_advice":
+        from . import gpu_consult
+
+        result = gpu_consult.replay(db, result.get("conversation_id", ""), actor, key)
     if kind == "gpu_profile":
         result.update(
             one(

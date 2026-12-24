@@ -15,6 +15,7 @@ from .db import (
     apply,
     available,
     control,
+    event,
     machine,
     one,
     overlaps,
@@ -127,6 +128,12 @@ def records(db: DB, root: Path) -> tuple[dict[str, str | None], list[str]]:
         from . import gpu_plans
 
         gpu_plans.check_records(db)
+    if db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='gpu_advice' AND type='table'"
+    ).fetchone():
+        from . import gpu_consult
+
+        gpu_consult.check_records(db)
     if version(db) >= 4:
         for e in all_rows(
             db, "SELECT edition_id,original,sha256 FROM editions WHERE original IS NOT NULL"
@@ -174,6 +181,16 @@ def sanitize(db: DB):
 
         stop_all(db, "archive")
         db.execute("UPDATE gpu_control SET enabled=0")
+    if db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='gpu_advice' AND type='table'"
+    ).fetchone():
+        for r in db.execute(
+            "UPDATE gpu_advice SET state=CASE state WHEN 'ready' THEN 'expired' ELSE 'unknown' END,"
+            "version=version+1,ended_at=max(?,coalesce(attempted_at,requested_at,created_at)) "
+            "WHERE state IN ('ready','requested') RETURNING conversation_id,version,project_id",
+            (stamp,),
+        ):
+            event(db, "gpu_advice", r["conversation_id"], r["version"], r["project_id"])
     db.commit()
     db.execute("VACUUM")
     integrity(db)

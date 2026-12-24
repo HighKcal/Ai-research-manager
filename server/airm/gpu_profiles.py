@@ -508,7 +508,10 @@ def preview(key: str, body: Preview, api: Api):
     result = inspect_context(api.store, initial["context"])
 
     def checked(db: DB, a: Record):
+        from . import gpu_consult
+
         current = load(db, a)["context"]
+        view = result | gpu_consult.preview(db, a, current, result)
         if current.policy.mode in ("auto", "reproduce"):
             from . import gpu_plans
 
@@ -519,9 +522,9 @@ def preview(key: str, body: Preview, api: Api):
             except Problem as exc:
                 if exc.status >= 500:
                     raise
-                return result | {"draft_blocked": exc.code}
-            return result | {"draft_blocked": None}
-        return result
+                return view | {"draft_blocked": exc.code}
+            return view | {"draft_blocked": None}
+        return view
 
     return api.read(checked)
 

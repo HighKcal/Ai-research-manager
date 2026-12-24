@@ -119,7 +119,7 @@ def test_t06_budget_uncertainty_and_history():
         assert not budget(bad, plan, 768)["admitted"]
 
 
-def project_case(lab, monkeypatch, *, template=None, source=None):
+def project_case(lab, monkeypatch, *, template=None, source=None, simulation=False):
     root = lab.path / "model"
     root.mkdir()
     (root / "train.py").write_text(
@@ -147,6 +147,7 @@ def project_case(lab, monkeypatch, *, template=None, source=None):
     spec = Specification.model_validate(
         {
             "name": "transformer",
+            "simulation": simulation,
             "root": str(root),
             "entry": "train.py",
             "files": ["train.py"],
