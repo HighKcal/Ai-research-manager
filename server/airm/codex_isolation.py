@@ -21,7 +21,7 @@ from .secrets import local_file
 
 CLI = Path("/usr/lib/chatgpt/resources/codex")
 PEER = "/usr/libexec/airm/codex"
-CLI_HASH = "a0cf6db450c63382a7b403e7a099c0e1e039d5c920462a670bd8bdcb5b0c1ea4"
+CLI_HASH = "80b151d2cfd5870be61ffc168c2b001fa34cd10ed6421e3416f9bb70e82e2ceb"
 PROBE_MODEL = "gpt-isolation-probe"
 PROBE_ID = "00000000-0000-4000-8000-000000000000"
 

@@ -9,7 +9,7 @@ import pytest
 
 from airm import codex_account, codex_isolation, live
 from airm.common import PLATFORM, Problem, decode, encode, now
-from airm.protocol import ProtocolError, Scope, Stdio
+from airm.protocol import VERSION, ProtocolError, Scope, Stdio
 from airm.secrets import create_secret
 
 from .test_live import trial
@@ -90,6 +90,7 @@ def test_pc_selection_local_only_and_draft_stays_disabled(lab, monkeypatch):
         and draft["workspace_id"] == codex_isolation.PROBE_ID
     )
     assert draft["enabled"] is draft["transmit"] is False
+    assert draft["cli_version"] == VERSION
     assert draft["max_tasks"] == 8 and draft["max_requests"] == 24
     assert not path.stat().st_mode & 0o077
     assert "test-only" not in path.read_text() and "id_token" not in path.read_text()
@@ -108,6 +109,27 @@ def test_pc_selection_local_only_and_draft_stays_disabled(lab, monkeypatch):
     with lab.store.tx() as db:
         assert not db.execute("SELECT * FROM conversations").fetchall()
         assert not db.execute("SELECT * FROM model_requests").fetchall()
+
+
+@pytest.mark.parametrize("changed", [None, "0.179.0-alpha.5.1", "unknown"])
+def test_update_never_reissues_a_permit_for_a_different_binary(lab, changed):
+    grant = trial(lab)
+    path = lab.store.root / "secrets/codex.json"
+    data = decode(path.read_bytes())
+    if changed is None:
+        data.pop("cli_version", None)
+    else:
+        data["cli_version"] = changed
+    path.write_text(encode(data))
+    with pytest.raises(Problem, match="codex_binary"):
+        live.load_permit(lab.store)
+    with lab.store.tx() as db:
+        assert live.status(lab.store, db, grant.project_id, False, grant.key) == {
+            "reason": "codex_binary"
+        }
+        assert not db.execute("SELECT * FROM account_checks").fetchall()
+        assert not db.execute("SELECT * FROM model_requests").fetchall()
+        assert not db.execute("SELECT * FROM conversations").fetchall()
 
 
 @pytest.mark.parametrize(

@@ -35,6 +35,7 @@ def trial(lab, limit=2):
     rid = lab.pc.revision(pid)
     settings = {
         "enabled": True,
+        "cli_version": live.VERSION,
         "trial": True,
         "user_id": "offline",
         "model": codex_isolation.PROBE_MODEL,

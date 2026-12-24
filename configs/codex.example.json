@@ -1,5 +1,6 @@
 {
   "enabled": false,
+  "cli_version": "0.180.0-alpha.5.1",
   "trial": true,
   "project_id": "00000000000000000000000000000000",
   "revision_id": "00000000000000000000000000000000",

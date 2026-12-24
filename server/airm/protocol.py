@@ -11,7 +11,7 @@ from typing import Literal
 
 from .common import Record, decode, encode
 
-VERSION = "0.179.0-alpha.5.1"
+VERSION = "0.180.0-alpha.5.1"
 MAX_FRAME = 2 * 1024 * 1024
 type RpcId = str | int
 

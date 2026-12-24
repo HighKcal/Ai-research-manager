@@ -17,6 +17,7 @@ from .common import Problem, Record, decode, encode, fingerprint, now, require
 from .db import Store, private_directory
 from .files import beneath, read_fd, root_handle
 from .live import Permit
+from .protocol import VERSION
 from .secrets import create_secret
 
 PLANS = {
@@ -133,6 +134,7 @@ def draft(
     require(expires_at > now(), "codex_expired", 403)
     permit = Permit(
         enabled=True,
+        cli_version=VERSION,
         transmit=True,
         trial=True,
         existing_plan_only=True,

@@ -151,7 +151,7 @@ export AIRM_CHECK="$(mktemp -d /tmp/airm.XXXXXXXX)"
 (cd server && uv run --locked pytest -p no:cacheprovider ../tests -qs --basetemp="$AIRM_CHECK/integration")
 ```
 
-**별도 선택 검사**로 설치판 Codex 0.179.0-alpha.5.1의 안정 JSON 스키마 생성을 허용한 경우에만 다음 블록을 실행한다. 기존 대조 결과와 이번 오프라인 검사 범위는 [검증 기록](docs/VALIDATION.md#설치판-오프라인-격리-수정)에 구분했다. 스키마 생성용 하위 명령만 호출한다. 실서버·계정은 열지 않는다. 다른 설치판으로 바뀌면 같은 검사를 다시 하고 메시지 계약을 검토한다.
+**별도 선택 검사**로 설치판 Codex 0.180.0-alpha.5.1의 안정 JSON 스키마 생성을 허용한 경우에만 다음 블록을 실행한다. [설치판별 확인 범위](docs/VALIDATION.md#설치판-교체와-이전-동의-차단)를 확인한다. 스키마 생성용 하위 명령만 호출한다. 실서버·계정은 열지 않는다. 다른 설치판으로 바뀌면 같은 검사를 다시 하고 메시지 계약을 검토한다.
 
 ```sh
 mkdir "$AIRM_CHECK/home"
@@ -248,6 +248,7 @@ export AIRM_DRY="$(mktemp -d /tmp/airm-dry.XXXXXXXX)"
 ### 전용 작업자와 로그인
 
 1. §2의 `AIRM_HOME`과 같은 자료 경로로 `server/`에서 실행한다. 실제 실행할 터미널에서 `uv run --locked python -m airm codex-check --user-service`가 `offline sandbox OK · paired user service OK`로 끝나야 한다. 가짜 인증 표식과 파일만 쓰며 계정·모델에 연결하지 않는다. 설치판 경로는 `/usr/lib/chatgpt/resources/codex`다. 버전·해시가 달라지면 §7의 안정 스키마와 아래 절차를 다시 검증한다.
+   - 설정의 `cli_version`이 없거나 현재 지원하는 버전과 다르면 `codex_binary`로 차단한다. 이전 동의의 버전 문자열만 바꿔 재사용하지 않는다. 기존 전송을 끄고 작업자 종료와 사본 봉인, 이미 사용한 한도를 확인한다. 새 버전에서 전송이 허용된 경우에만 새 시험 초안을 만든다.
 2. 이 PC의 일반 `systemd --user`에서 격리 공간을 직접 만들면 AppArmor가 UID 매핑을 거부했다. `--user-service`는 검사에 통과한 PC 터미널이 Codex를 격리하고, 대기열은 일시 사용자 서비스가 맡는다. 이 터미널은 열어 둔다. `codex_namespace_denied`나 도구 격리 오류가 계속되면 §3의 일반 작업자를 사용한다. 관리자 권한, AppArmor 예외, 호스트 인증서 변경은 필요하지 않다.
 3. 로그인과 외부 통신을 허용한 뒤 아래 명령으로 **전용 홈에 직접 로그인**한다. 처음 만드는 새 경로에만 적용한다. 기존 홈 또는 개인 로그인 파일을 복사하지 않는다. 작업자를 멈춘 상태에서 로그인·갱신한다.
 

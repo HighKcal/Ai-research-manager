@@ -29,6 +29,7 @@ TRIAL_STEER = "첫 줄은 유지하고 변경 후 마지막 줄의 줄바꿈을 
 # No "default model", API key, service tier, URL, executable or tool flag from the browser.
 class Permit(Input):
     enabled: Literal[True]
+    cli_version: str
     trial: bool
     project_id: str = Field(pattern=ID)
     revision_id: str = Field(pattern=ID)
@@ -46,9 +47,9 @@ class Permit(Input):
 
     @property
     def principal(self) -> str:
-        return fingerprint([VERSION, self.user_id, self.workspace, self.workspace_id, self.model])[
-            :24
-        ]
+        return fingerprint(
+            [self.cli_version, self.user_id, self.workspace, self.workspace_id, self.model]
+        )[:24]
 
     @property
     def key(self) -> str:
@@ -60,6 +61,7 @@ class Permit(Input):
         )
 
     def check(self, db: DB):
+        require(self.cli_version == VERSION, "codex_binary", 403)
         require(now() < self.expires_at, "codex_expired", 403)
         p = project(db, self.project_id)
         revision = one(
@@ -204,7 +206,10 @@ def verified(db: DB, trial: str) -> bool:
 
 def load_permit(store: Store) -> Permit:
     try:
-        permit = Permit.model_validate(setting(store, "codex", "codex_disabled"))
+        data = setting(store, "codex", "codex_disabled")
+        # Never give an older consent a fresh identity and a new budget after an upgrade.
+        require(data.get("cli_version") == VERSION, "codex_binary", 403)
+        permit = Permit.model_validate(data)
         workspace = UUID(permit.workspace_id)
         require(
             str(workspace) == permit.workspace_id

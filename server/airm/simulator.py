@@ -39,7 +39,7 @@ def thread_info() -> Message:
         "id": thread_id,
         "sessionId": thread_id,
         "projectId": None,
-        "cliVersion": "0.179.0-alpha.5.1",
+        "cliVersion": "0.180.0-alpha.5.1",
         "cwd": os.getcwd(),
         "preview": "",
         "source": "appServer",
