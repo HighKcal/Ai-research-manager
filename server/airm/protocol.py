@@ -130,8 +130,15 @@ class Stdio:
     def send(self, obj: Record) -> None:
         data = (encode(obj) + "\n").encode()
         check(len(data) <= MAX_FRAME)
-        # A short write poisons the stream. The actor closes it and marks delivery unknown.
-        check(os.write(self.writer.fileno(), data) == len(data), "partial_write")
+        # One writer and one newline per RPC. A nonblocking pipe only guarantees
+        # an atomic write up to PIPE_BUF. Never repeat any part of a failed frame.
+        fd = self.writer.fileno()
+        deadline = time.monotonic() + 10
+        for start in range(0, len(data), select.PIPE_BUF):
+            chunk = data[start : start + select.PIPE_BUF]
+            remaining = deadline - time.monotonic()
+            check(remaining > 0 and select.select([], [fd], [], remaining)[1], "write_timeout")
+            check(os.write(fd, chunk) == len(chunk), "partial_write")
 
     def _read(self, seconds: float) -> Record | None:
         if not self.ready and select.select([self.reader], [], [], seconds)[0]:

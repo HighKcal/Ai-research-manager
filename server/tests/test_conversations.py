@@ -467,6 +467,35 @@ def test_slow_approval_rechecks_a_receipt_after_the_patch(demo, monkeypatch, mod
     assert d.req()["effect"] == "matched"
 
 
+def test_long_instruction_failure_after_a_full_chunk_is_not_replayed(demo, monkeypatch):
+    import os
+    import select
+
+    d = demo
+    original = os.write
+    writer = d.actor.peer.writer.fileno()
+    sent = []
+
+    def partial(fd, data):
+        if fd == writer and (sent or b'"method":"turn/start"' in data):
+            sent.append(data)
+            if len(sent) == 2:
+                return original(fd, data[:8])
+        return original(fd, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "write", partial)
+        d.begin("한글" * 4000)
+        d.until(lambda: d.c()["state"] == "blocked")
+        d.actor.recover()
+        d.actor.tick()
+    assert len(sent) == 2 and len(sent[0]) == select.PIPE_BUF
+    assert d.c()["reason"] == "partial_write" and d.actor.peer is None
+    (begin,) = d.t()["intents"]
+    assert begin["state"] == "unknown" and begin["attempted_at"] and not begin["written_at"]
+    assert not d.t()["requests"] and d.marker() == "first\n"
+
+
 def test_short_stdio_write_poisoned_connection_is_not_reused(demo, monkeypatch):
     import os
 

@@ -43,6 +43,32 @@ else:
     assert guard.read_text() == "private marker"
 
 
+def test_large_turn_crosses_a_small_pipe_once_without_losing_utf8(tmp_path):
+    import fcntl
+    import hashlib
+
+    command = simulator_command(tmp_path, "/work")
+    assert command.pop() == "/peer.py"
+    probe = """
+import sys, json, hashlib
+for i, line in enumerate(sys.stdin.buffer):
+    obj = json.loads(line)
+    message = obj["params"]["input"][0]["text"]
+    turn = {"status": "inProgress", "id": hashlib.sha256(message.encode()).hexdigest()}
+    print(json.dumps({"id": obj["id"], "result": {"turn": turn}}), flush=True)
+assert i == 0
+"""
+    peer = Stdio([*command, "-c", probe], "one")
+    try:
+        peer.thread = "test"
+        fcntl.fcntl(peer.writer.fileno(), fcntl.F_SETPIPE_SZ, 4096)
+        message = "소스와 지시\n" * 8192
+        assert peer.begin(message) == hashlib.sha256(message.encode()).hexdigest()
+    finally:
+        status = peer.close()
+    assert status == 0
+
+
 def test_framing():
     parser = Frames()
     first = '{"method":"note","params":{"text":"ㄱ"}}\n'.encode()
