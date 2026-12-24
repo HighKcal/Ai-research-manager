@@ -412,6 +412,12 @@ export interface GpuSummary {
     external_peak_b?: number | null;
     pressure?: import("./gpu").Pressure;
     failure?: import("./gpu").Failure;
+    report?: {
+      checkpoint?: import("./gpu").Checkpoint;
+      status?: string;
+      first_update?: number;
+      updates?: number;
+    };
     memory_events?: Record<string, number> | null;
     attributed?: boolean;
     uuid?: string;

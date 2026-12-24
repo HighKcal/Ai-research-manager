@@ -26,6 +26,8 @@ const states: Record<string, string> = {
   verified: "내부 검증 완료",
   probe_next: "순차 시험",
   probe_smaller: "더 작은 조합 시험",
+  checkpoint_exit: "협력 저장 후 종료",
+  gpu_resume: "저장 지점에서 재개",
   gpu_smaller_retry: "더 작은 조합으로 처음부터",
   fixed: "원안 고정",
   throughput: "처리량 우선",
@@ -59,9 +61,38 @@ function AttemptRow({ w, a }: { w: Workspace; a: Attempt }) {
         </small>
       </div>
       {a.reason && <p>{reason(a.reason)}</p>}
-      {a.retry_of && (
+      {a.retry_of && !a.resume_from_run_id && (
         <p>
           이전 실패 실행 <code>{a.retry_of}</code>
+        </p>
+      )}
+      {a.resume_from_run_id && (
+        <details>
+          <summary>복원 원본 · {a.resume_from_run_id.slice(0, 8)}</summary>
+          <p>
+            원본 실행 <code>{a.resume_from_run_id}</code>
+          </p>
+          <p>
+            완료 목록 SHA-256 <code>{a.manifest_hash}</code>
+          </p>
+        </details>
+      )}
+      {m.checkpoint && (
+        <p>
+          갱신 {m.first_update}~{m.updates}회 · 저장{" "}
+          {m.checkpoint.bytes.toLocaleString("ko-KR")} B
+        </p>
+      )}
+      {a.purpose === "resume" && a.verdict === "completed" && !m.combined && (
+        <p>두 실행의 연결 근거를 확인할 수 없어 합산 처리량을 제외했습니다.</p>
+      )}
+      {m.combined && (
+        <p>
+          {source(m.combined.source)} · 연속 {m.combined.updates}회 갱신 · 총{" "}
+          {m.combined.tokens.toLocaleString("ko-KR")}토큰 · 첫 갱신 제외{" "}
+          {m.combined.timed_units.toLocaleString("ko-KR")}토큰 /{" "}
+          {duration(m.combined.timed_ms)} · {m.combined.throughput.toFixed(1)}{" "}
+          tokens/s
         </p>
       )}
       {m.quality === "invalid" && (
@@ -254,6 +285,17 @@ function Plan({ w, plan: p, reopen }: PlanProps & { plan: GPUPlan }) {
           : String(g.limits.vram_limit_mib) + " MiB"}{" "}
         · 시작 하한 {String(g.limits.min_vram_mib)} MiB
       </p>
+      {policy.reuse === "checkpoint" && g.checkpoint && (
+        <p>
+          <strong>저장 후 재개 최대 {policy.max_extra_runs}건</strong> · 본
+          실행은 {g.checkpoint.pause_at}회 갱신 후 종료합니다. 원본을 보존한 채
+          새 ID로 같은 조합을 {g.checkpoint.pause_at + 1}회차부터 재개합니다.
+          복원이 불가능하면 처음부터 시작하지 않습니다. 복사 상한{" "}
+          {g.checkpoint.max_copy_b.toLocaleString("ko-KR")} B · 추가 RAM{" "}
+          {memory(g.checkpoint.additional_ram_b)} · 추가 VRAM{" "}
+          {memory(g.checkpoint.additional_vram_b)}
+        </p>
+      )}
       {policy.reuse === "from_start" && (
         <p>
           <strong>처음부터 재시도 최대 {policy.max_extra_runs}건</strong> ·
@@ -353,6 +395,9 @@ function Plan({ w, plan: p, reopen }: PlanProps & { plan: GPUPlan }) {
             {duration(c.observed_ms.probe)} · 성공한 본 실행{" "}
             {duration(c.observed_ms.successful_main)} · 실패·미확인{" "}
             {duration(c.observed_ms.failed_main)}
+            {policy.reuse === "checkpoint" && (
+              <> · 저장 후 종료 {duration(c.observed_ms.checkpoint ?? null)}</>
+            )}
           </p>
           <small>
             발급 후 준비·대기 {duration(c.prepare_ms)} · 정리{" "}

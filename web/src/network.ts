@@ -20,6 +20,10 @@ const labels: Record<string, string> = {
   gpu_unverified: "검증한 후보나 실행 근거가 부족합니다.",
   gpu_new_plan: "자동 시도는 새 계획에서 다시 검토하세요.",
   gpu_reuse: "프로필의 재시작 방식과 허용할 조합, 추가 횟수를 확인하세요.",
+  gpu_resume:
+    "저장 지점을 검증하고 같은 조합으로 재개할 여유를 확인하고 있습니다.",
+  gpu_checkpoint:
+    "저장 지점의 버전·근거·파일을 확인하지 못해 재개하지 않습니다.",
   gpu_cooling:
     "이전 실행 정리 후 30초 이상 기다립니다. 다시 측정한 뒤 결정합니다.",
   gpu_external_wait: "외부 점유가 늘었습니다. 여유가 회복될 때까지 기다립니다.",

@@ -140,6 +140,7 @@ export const initialBudget = {
   valid: "28800",
   unmeasured: false,
   restart: false,
+  checkpoint: false,
   goal: "throughput" as "throughput" | "memory",
 };
 export type BudgetInput = typeof initialBudget;
@@ -162,7 +163,7 @@ export function planPolicy(
   if (mode === "reproduce")
     return { ...base, mode, pairs: [], allow: [], valid_for_s };
   if (
-    (limits.restart && base.pairs.length < 2) ||
+    (limits.restart && (limits.checkpoint || base.pairs.length < 2)) ||
     !integer(limits.probes, 0, 32) ||
     !integer(limits.timeout, 1, 86400) ||
     !integer(limits.total, 1, 86400) ||
@@ -177,8 +178,12 @@ export function planPolicy(
     probe_timeout_s: Number(limits.timeout),
     probe_total_s: Number(limits.total),
     allow_unmeasured_probe: Number(limits.probes) > 0 && limits.unmeasured,
-    max_extra_runs: limits.restart ? 1 : 0,
-    reuse: limits.restart ? "from_start" : "none",
+    max_extra_runs: limits.restart || limits.checkpoint ? 1 : 0,
+    reuse: limits.restart
+      ? "from_start"
+      : limits.checkpoint
+        ? "checkpoint"
+        : "none",
     valid_for_s,
   };
 }
@@ -216,9 +221,16 @@ export type Failure = {
   rising: boolean;
   reducible: boolean;
 };
+export type Checkpoint = {
+  next_update: number;
+  manifest_hash: string;
+  bytes: number;
+};
 export type Attempt = AttemptTag & {
   run_id: string;
   retry_of?: string | null;
+  resume_from_run_id?: string | null;
+  manifest_hash?: string | null;
   state: string;
   reason: string | null;
   verdict: string | null;
@@ -244,6 +256,17 @@ export type Attempt = AttemptTag & {
     unit: string | null;
     probe_status: string | null;
     report_status: string | null;
+    checkpoint?: Checkpoint | null;
+    first_update?: number | null;
+    updates?: number | null;
+    combined?: {
+      source: string;
+      throughput: number;
+      timed_units: number;
+      tokens: number;
+      updates: number;
+      timed_ms: number;
+    } | null;
     failure?: Failure | null;
     pressure?: Pressure | null;
   };
@@ -276,6 +299,12 @@ export type GPUPlan = {
     argv: string[];
     locked: string[];
     original_micro: number;
+    checkpoint?: {
+      pause_at: number;
+      max_copy_b: number;
+      additional_ram_b: number;
+      additional_vram_b: number;
+    };
     limits: Record<string, unknown>;
     candidates: Pick<Candidate, "pair" | "differences" | "candidate_id">[];
   };
@@ -286,6 +315,7 @@ export type GPUPlan = {
       probe: number;
       failed_main: number;
       successful_main: number;
+      checkpoint?: number;
     };
     prepare_ms: number;
     cleanup_ms: number;

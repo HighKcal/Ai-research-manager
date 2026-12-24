@@ -107,6 +107,18 @@ export function GpuObservation({ summary: s }: { summary: GpuSummary }) {
           {s.legacy && " · 이전 기록 재계산"}
         </span>
       </header>
+      {d.report?.checkpoint && (
+        <details>
+          <summary>저장 세대 · {d.report.updates}회 갱신</summary>
+          <p>
+            이 실행의 갱신 {d.report.first_update}~{d.report.updates}회 ·{" "}
+            {d.report.checkpoint.bytes.toLocaleString("ko-KR")} B
+          </p>
+          <p>
+            완료 목록 SHA-256 <code>{d.report.checkpoint.manifest_hash}</code>
+          </p>
+        </details>
+      )}
       <FailureInfo failure={d.failure} />
       <PressureInfo pressure={d.pressure} />
       {d.reason ? (

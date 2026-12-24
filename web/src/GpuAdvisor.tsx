@@ -628,6 +628,7 @@ export function GpuAdvisor({
                         probes: e.target.value,
                         unmeasured: false,
                         restart: false,
+                        checkpoint: false,
                       })
                     }
                   />
@@ -669,6 +670,22 @@ export function GpuAdvisor({
                   />
                   미측정 후보 시험 허용
                 </label>
+                {profile?.spec.level === "L3" &&
+                  profile.spec.restart === "checkpoint" && (
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={limits.checkpoint}
+                        onChange={(e) =>
+                          editLimits({
+                            ...limits,
+                            checkpoint: e.target.checked,
+                          })
+                        }
+                      />
+                      4회 갱신 후 저장하고 한 번 재개
+                    </label>
+                  )}
                 {profile?.spec.restart === "from_start" && (
                   <label>
                     <input
@@ -683,6 +700,14 @@ export function GpuAdvisor({
                   </label>
                 )}
               </div>
+              {profile?.spec.level === "L3" &&
+                profile.spec.restart === "checkpoint" && (
+                  <p>
+                    합성 예제에서만 선택할 수 있습니다. 저장 후 종료한 실행을
+                    보존하고 새 ID로 같은 조합을 5회차부터 이어갑니다. 추가
+                    시작은 한 건이며 복원할 수 없으면 중단합니다.
+                  </p>
+                )}
               {profile?.spec.restart === "from_start" && (
                 <p>
                   두 조합 이상 허용해야 재시도를 선택할 수 있습니다. 확인된 CUDA
@@ -723,7 +748,11 @@ export function GpuAdvisor({
                     type="checkbox"
                     checked={allowed.includes(k)}
                     onChange={(e) => {
-                      editLimits({ ...limits, restart: false });
+                      editLimits({
+                        ...limits,
+                        restart: false,
+                        checkpoint: false,
+                      });
                       permit(
                         e.target.checked
                           ? [...allowed, k]

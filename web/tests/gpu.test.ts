@@ -169,3 +169,28 @@ test("a fresh start requires an explicit choice and two allowed pairs", async ()
     expect(planPolicy(mode, base, opted)).not.toHaveProperty("max_extra_runs");
   }
 });
+
+test("a checkpoint allowance is explicit, single-use and incompatible with from_start", async () => {
+  const { initialBudget, planPolicy } = await import("../src/gpu");
+  const base = {
+    allow: ["micro_accum_pair"] as "micro_accum_pair"[],
+    pairs: [
+      [4, 4],
+      [2, 8],
+    ] as [number, number][],
+    headroom_mib: 768,
+    independent: ["lr"],
+  };
+  const chosen = { ...initialBudget, checkpoint: true };
+  expect(planPolicy("auto", base, initialBudget)?.reuse).toBe("none");
+  expect(planPolicy("auto", base, chosen)).toMatchObject({
+    reuse: "checkpoint",
+    max_extra_runs: 1,
+  });
+  expect(
+    planPolicy("auto", base, { ...chosen, restart: true }),
+  ).toBeUndefined();
+  for (const mode of ["recommend", "reproduce"] as const) {
+    expect(planPolicy(mode, base, chosen)).not.toHaveProperty("reuse");
+  }
+});
