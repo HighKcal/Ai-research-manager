@@ -267,3 +267,43 @@ def check(row: Record, out: Path, files: Record) -> Record:
         "report_hash": files["airm-report.json"]["sha256"],
         "steps_hash": files["airm-steps.jsonl"]["sha256"],
     }
+
+
+def collect(row: Record, folder: Path, data: Record) -> Record:
+    """Independent of metrics.json; useful also for an abnormal, metric-less exit."""
+    from .occupancy import evidence
+
+    tag = row["plan"]["gpu"]
+    probe = tag["purpose"] == "probe"
+    try:
+        require(data.get("collection_reason") != "output_replaced", "output_replaced")
+        if not data.get("cuda_trace_id"):
+            data["cuda_trace_id"] = evidence(row, folder)
+        require(tag["level"] != "L1", "internal_unverified")
+        if probe:
+            require("metrics.json" not in data["files"], "gpu_probe_result")
+        result = check(row, folder / "out", data["files"])
+    except INVALID as exc:
+        result = {
+            "status": "unverified",
+            "reason": exc.code if isinstance(exc, Problem) else "gpu_report",
+        }
+    if probe:
+        data.update(collection=None, metrics=None, collection_reason=None)
+    return result
+
+
+def attach(row: Record, observation: Record, report: Record):
+    tag = row["plan"]["gpu"]
+    details = observation["details"]
+    if observation["quality"] != "complete" and report["status"] == "verified":
+        report.update(status="unverified", reason="gpu_samples")
+    details["report"] = report
+    if tag["purpose"] == "probe":
+        details["probe_status"] = (
+            "failed"
+            if row["exit_code"] != 0
+            else "passed"
+            if report["status"] == "verified"
+            else "unverified"
+        )

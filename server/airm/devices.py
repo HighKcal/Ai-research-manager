@@ -260,10 +260,11 @@ def require_gpu_scope(store: Store, row: Record, manifest: Record):
     plan = row["plan"]
     if plan.get("research"):
         from .catalog import project
+        from .gpu_queue import binding
         from .jobs import verify_research
 
         with store.tx() as db:
-            verify_research(project(db, row["project_id"]), row, manifest)
+            verify_research(project(db, row["project_id"]), row, manifest, binding(db, row))
         return
     if plan.get("training") == "cuda":
         with store.tx() as db:

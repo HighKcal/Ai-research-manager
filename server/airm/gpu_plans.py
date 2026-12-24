@@ -562,6 +562,7 @@ def halt(key: str, body: Decision, api: Api):
 def display(db: DB, plan: Record, *, full: bool = False) -> Record:
     data = receipt(db, plan)
     data["attempts"] = attempts(db, plan["gpu_plan_id"])
+    data["cost"] = accounting(db, plan, data["attempts"])
     if full:
         data["history"] = all_rows(
             db,
@@ -641,6 +642,8 @@ def checked_receipt(db: DB, plan: Record, h: Record):
 
 
 def check_records(db: DB):
+    from .gpu_queue import check_attempts
+
     archived = control(db)["host"] == "archive"
     require(not archived or not setting(db)["enabled"], "archive_gpu_control", 409)
     for plan in db.execute("SELECT * FROM gpu_plans"):
@@ -662,6 +665,7 @@ def check_records(db: DB):
             "archive_gpu_consent",
             409,
         )
+        check_attempts(db, plan, profile, history)
         accepted = len(history) > 1 and history[1]["state"] == "pending"
         require(
             accepted == (plan["accepted_at"] is not None)
@@ -696,3 +700,84 @@ def check_records(db: DB):
                 "archive_gpu_history",
                 409,
             )
+
+
+def accounting(db: DB, plan: Record, rows: list[Record]) -> Record:
+    """Show failed work, preparation, pauses and cleanup in addition to train duration."""
+    from .gpu_selection import remaining_ms
+
+    duration = {"probe": 0.0, "failed_main": 0.0, "successful_main": 0.0}
+    unknown = 0
+    phases = {"prepare_ms": 0, "cleanup_ms": 0}
+    missing = {"prepare_ms": 0, "cleanup_ms": 0}
+    for row in rows:
+        measure = db.execute(
+            "SELECT source,quality,run_peak_b,details_json FROM gpu_observations WHERE run_id=?",
+            (row["run_id"],),
+        ).fetchone()
+        d = measure["details"] if measure else {}
+        report = d.get("report") or {}
+        upper = row["selection"]["prediction"]["upper_b"]
+        actual = (
+            max(measure["run_peak_b"] or 0, report["reserved_b"])
+            if measure and measure["quality"] == "complete" and report.get("reserved_b")
+            else None
+        )
+        row["measurement"] = {
+            "duration_ms": d.get("duration_ms"),
+            "source": measure["source"] if measure else None,
+            "quality": measure["quality"] if measure else None,
+            "peak_b": actual,
+            "error_b": actual - upper if actual is not None and upper is not None else None,
+            "unit": report.get("unit"),
+            "throughput": report.get("throughput"),
+            "probe_status": d.get("probe_status"),
+            "report_status": report.get("status"),
+        }
+        if row["started_at"] and d.get("duration_ms") is not None:
+            category = (
+                "probe"
+                if row["purpose"] == "probe"
+                else "successful_main"
+                if row["verdict"] == "completed"
+                else "failed_main"
+            )
+            duration[category] += d["duration_ms"]
+        elif row["consumed_at"]:
+            unknown += 1
+        for phase, start, end in (
+            ("prepare_ms", "issued_at", "started_at"),
+            ("cleanup_ms", "ended_at", "cleaned_at"),
+        ):
+            if row[start] is not None and row[end] is not None and row[start] <= row[end]:
+                phases[phase] += row[end] - row[start]
+            else:
+                missing[phase] += 1
+    policy = plan["policy"]
+    issued = sum(r["purpose"] == "probe" for r in rows)
+    anchor = plan["accepted_at"]
+    latest = one(
+        db,
+        "SELECT time FROM gpu_plan_history WHERE gpu_plan_id=? AND version=?",
+        plan["gpu_plan_id"],
+        plan["version"],
+    )["time"]
+    closed = plan["state"] not in STATES and all(r["processed_at"] for r in rows)
+    end = (
+        max([latest] + [r["processed_at"] for r in rows if r["processed_at"]]) if closed else now()
+    )
+    return {
+        "observed_ms": duration,
+        "unmeasured_runs": unknown,
+        **phases,
+        "missing_phases": missing,
+        "elapsed_ms": end - anchor if anchor and end >= anchor else None,
+        "closed": closed,
+        "probes_issued": issued,
+        "probes_left": policy["max_probes"] - issued,
+        "extra_left": policy["max_extra_runs"]
+        - sum(r["purpose"] in ("retry", "resume") for r in rows),
+        "probe_time_left_ms": remaining_ms(policy, rows)
+        if not closed and all(r["purpose"] == "probe" for r in rows)
+        else None,
+    }

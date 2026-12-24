@@ -362,6 +362,29 @@ def describe(
     }
 
 
+def historical(row: Record) -> Record:
+    report = row["details"].get("report") or {}
+    return {
+        "run_id": row["run_id"],
+        "purpose": row["purpose"],
+        "peak_b": row["run_peak_b"],
+        "source": row["source"],
+        "reserved_b": report.get("reserved_b"),
+        "allocated_b": report.get("allocated_b"),
+        "throughput": report.get("throughput"),
+        "upper_b": row["selection"]["prediction"]["upper_b"],
+        "valid": (
+            row["state"] == "succeeded"
+            and row["verdict"] == "completed"
+            and row["quality"] == "complete"
+            and row["collection"] == "valid"
+            and report.get("status") == "verified"
+            and (row.get("metrics") or {}).get("source") == "measured"
+            and not report.get("segments")
+        ),
+    }
+
+
 def observations(db: DB, ctx: Context, gpu: Record, keys: set[str]) -> dict[str, list[Record]]:
     """A manual run can prove only a lower bound. Recompute the key from the executed plan."""
     if (
@@ -372,6 +395,46 @@ def observations(db: DB, ctx: Context, gpu: Record, keys: set[str]) -> dict[str,
     ):
         return {}
     result: dict[str, list[Record]] = {}
+    for row in db.execute(
+        "SELECT r.run_id,r.plan_json,r.plan_hash,r.actual_json,r.state,r.collection,r.metrics_json,o.details_json,"
+        "o.run_peak_b,o.quality,o.source,a.selection_json,a.prediction_hash,a.purpose,a.verdict "
+        "FROM gpu_attempts a JOIN gpu_plans p USING(gpu_plan_id,project_id) JOIN runs r USING(run_id,project_id) "
+        "LEFT JOIN gpu_observations o USING(run_id,project_id) WHERE p.project_id=? AND p.profile_id=? "
+        "AND a.processed_at IS NOT NULL AND a.purpose='train' AND r.started_at IS NOT NULL "
+        "AND r.actual_revision_id=r.revision_id ORDER BY a.issued_at DESC,a.rowid DESC",
+        (ctx.project["project_id"], ctx.profile["profile_id"]),
+    ):
+        # A started child can lose its entire trace or exit record. Its
+        # independent launch receipt still excludes automatic history reuse.
+        actual = (row["actual"] or {}).get("device") or {}
+        if (
+            actual.get("source", "measured") != "measured"
+            or actual.get("driver") != gpu["driver"]
+            or actual.get("uuid") != ctx.project["spec"]["gpu_uuid"]
+            or row["source"] == "simulated"
+        ):
+            continue
+        if row["source"] != "measured" or row["quality"] != "complete":
+            row = row | {
+                "source": "measured",
+                "details": actual,
+                "run_peak_b": None,
+                "quality": "missing",
+            }
+        key = history_key(row["plan"], ctx.profile["profile_hash"], gpu["driver"])
+        if (
+            key not in keys
+            or row["details"].get("driver") != gpu["driver"]
+            or row["details"].get("uuid") != ctx.project["spec"]["gpu_uuid"]
+            or row["selection"].get("history_key") != key
+            or row["prediction_hash"] != fingerprint(row["selection"])
+            or row["plan"].get("gpu", {}).get("prediction_hash") != row["prediction_hash"]
+            or fingerprint(row["plan"]) != row["plan_hash"]
+        ):
+            continue
+        bucket = result.setdefault(key, [])
+        if len(bucket) < 20:
+            bucket.append(historical(row))
     for row in db.execute(
         "SELECT r.run_id,r.plan_json,r.plan_hash,o.details_json,o.run_peak_b,o.source "
         "FROM gpu_choices c JOIN runs r USING(run_id) JOIN gpu_observations o USING(run_id) "

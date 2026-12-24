@@ -1,0 +1,618 @@
+"""The ordinary scheduler owns issuance and cleanup. No secondary launcher or slot."""
+
+import time
+from collections.abc import Callable
+
+from . import desktop, devices, jobs, research
+from . import gpu_planner as planner
+from . import gpu_plans as plans
+from . import gpu_profiles as profiles
+from . import gpu_selection as selection
+from .common import Problem, Record, boot_id, encode, fingerprint, now, require, uid
+from .db import DB, Store, all_rows, control, expect, one
+from .occupancy import Admission
+
+
+def active(db: DB) -> bool:
+    return bool(
+        db.execute("SELECT 1 FROM gpu_plans WHERE " + plans.OPEN + " LIMIT 1").fetchone()
+        or db.execute("SELECT 1 FROM gpu_attempts WHERE processed_at IS NULL LIMIT 1").fetchone()
+    )
+
+
+def attempt(db: DB, row: Record) -> Record | None:
+    a = db.execute("SELECT * FROM gpu_attempts WHERE run_id=?", (row["run_id"],)).fetchone()
+    require(("gpu" in row["plan"]) == bool(a), "gpu_attempt", 409)
+    return a
+
+
+def check_cost(plan: Record, prior: list[Record], picked: Record):
+    p = plan["policy"]
+    purpose = picked["purpose"]
+    require(
+        len(prior) < plan["grant"]["max_starts"] and all(a["processed_at"] for a in prior),
+        "gpu_exhausted",
+        409,
+    )
+    require(
+        all(a["purpose"] == "probe" and a["verdict"] == "passed" for a in prior),
+        "gpu_exhausted",
+        409,
+    )
+    if purpose == "probe":
+        require(
+            p["mode"] == "auto"
+            and len(prior) < p["max_probes"]
+            and all(a["candidate_hash"] != picked["candidate_id"] for a in prior)
+            and 0 < picked["timeout_s"] <= p["probe_timeout_s"]
+            and picked["timeout_s"] * 1000 <= selection.remaining_ms(p, prior),
+            "gpu_probe_time",
+            409,
+        )
+        require(
+            picked["prediction"]["upper_b"] or p["allow_unmeasured_probe"], "gpu_unverified", 409
+        )
+    else:
+        require(
+            purpose == "train"
+            and (
+                p["mode"] == "reproduce"
+                or picked["prediction"]["reusable"]
+                or any(
+                    a["candidate_hash"] == picked["candidate_id"]
+                    and a["run_id"] == picked["prediction"].get("probe_id")
+                    for a in prior
+                )
+            ),
+            "gpu_unverified",
+            409,
+        )
+
+
+def build(
+    ctx: profiles.Context, parent: Record, picked: Record, ordinal: int, env: Record
+) -> Record:
+    """Reassemble a single allowed condition; never trust stored argv or candidate parameters."""
+    assert ctx.profile
+    grant = parent["grant"]
+    require(fingerprint(env) == grant["environment_hash"], "environment_changed", 409)
+    profile = planner.Profile.model_validate(ctx.profile["spec"])
+    original = jobs.plan_for(ctx.project, ctx.rev, ctx.condition, env)
+    variants, _ = planner.variants(
+        ctx.project["spec"], profile, ctx.policy, ctx.condition.model_dump(), original
+    )
+    candidate = next((v for v in variants if v["candidate_id"] == picked["candidate_id"]), None)
+    require(
+        candidate
+        and candidate["pair"] == picked["pair"]
+        and any(
+            v["candidate_id"] == picked["candidate_id"] and v["pair"] == picked["pair"]
+            for v in grant["candidates"]
+        ),
+        "gpu_candidates",
+        409,
+    )
+    assert candidate
+    body = candidate["condition"]
+    purpose = picked["purpose"]
+    if purpose == "probe":
+        name = profile.bindings.purpose
+        ceiling = grant["limits"]["timeout_s"]
+        require(name and (not ceiling or picked["timeout_s"] <= ceiling), "gpu_probe_time", 409)
+        body = body | {
+            "baseline": None,
+            "hypothesis": None,
+            "parameters": body["parameters"] | {name: profile.probe_value},
+            "research": (body.get("research") or {}) | {"timeout_s": picked["timeout_s"]},
+        }
+    c = jobs.Condition.model_validate(body)
+    plan = jobs.plan_for(ctx.project, ctx.rev, c, env)
+    tag = {
+        "schema": 1,
+        "gpu_plan_id": parent["gpu_plan_id"],
+        "ordinal": ordinal,
+        "purpose": purpose,
+        "profile_hash": grant["profile_hash"],
+        "consent_hash": parent["consent_hash"],
+        "candidate_hash": picked["candidate_id"],
+        "prediction_hash": fingerprint(picked),
+        "level": profile.level,
+    }
+    return {"plan": plan | {"gpu": tag}, "baseline_id": c.baseline, "retry_of": None}
+
+
+def binding(db: DB, row: Record) -> Record | None:
+    a = attempt(db, row)
+    if not a:
+        return None
+    parent = plans.get(db, a["gpu_plan_id"])
+    ctx = plans.validate(db, parent)
+    require(
+        parent["state"] == "active"
+        and not control(db)["paused"]
+        and row["project_id"] == a["project_id"] == parent["project_id"]
+        and parent["accepted_by"] == row["device_id"]
+        and not row["blocked_at"]
+        and not row["consumed_at"]
+        and a["processed_at"] is None
+        and row["position"] == 1
+        and row["dependency_id"] is None,
+        "gpu_consent",
+        409,
+    )
+    prior = plans.attempts(db, a["gpu_plan_id"])
+    require(len(prior) == a["ordinal"] and prior[-1]["run_id"] == row["run_id"], "gpu_attempt", 409)
+    picked = a["selection"]
+    check_cost(parent, prior[:-1], picked)
+    if a["purpose"] == "probe":
+        require(
+            picked["timeout_s"] * 1000 <= selection.remaining_ms(parent["policy"], prior),
+            "gpu_probe_time",
+            409,
+        )
+    rebuilt = build(ctx, parent, picked, a["ordinal"], row["plan"]["environment"])
+    tag = rebuilt["plan"]["gpu"]
+    history = one(
+        db,
+        "SELECT detail_json FROM gpu_plan_history WHERE gpu_plan_id=? AND version=? AND state='active'",
+        parent["gpu_plan_id"],
+        parent["version"],
+        code="gpu_attempt",
+        status=409,
+    )["detail"]
+    require(
+        history["run_id"] == row["run_id"]
+        and history["prediction_hash"] == tag["prediction_hash"]
+        and all(a[k] == tag[k] for k in ("purpose", "candidate_hash", "prediction_hash"))
+        and row["baseline_id"] == rebuilt["baseline_id"]
+        and row["retry_of"] == rebuilt["retry_of"]
+        and fingerprint(rebuilt["plan"]) == row["plan_hash"] == fingerprint(row["plan"]),
+        "gpu_attempt",
+        409,
+    )
+    return tag
+
+
+def check_start(db: DB, row: Record, reading: Record | None):
+    tag = binding(db, row)
+    if not tag:
+        return
+    require(reading is not None, "gpu_unverified", 409)
+    assert reading is not None
+    parent = plans.get(db, tag["gpu_plan_id"])
+    grant = parent["grant"]
+    picked = one(db, "SELECT selection_json FROM gpu_attempts WHERE run_id=?", row["run_id"])[
+        "selection"
+    ]
+    require(
+        0 <= time.monotonic_ns() - reading["observed_ns"] <= desktop.MAX_GAP * 10**9
+        and reading["uuid"] == grant["gpu_uuid"]
+        and reading["driver"] == picked["driver"]
+        and reading.get("source", "measured") == picked["budget"]["source"],
+        "gpu_unverified",
+        409,
+    )
+    if "window" in reading:
+        low = reading["window"]["min_free_bytes"]
+        require(type(low) is int and 0 <= low <= reading["free_bytes"], "gpu_unverified", 409)
+        reading = reading | {"free_bytes": low}
+    selection.capacity(
+        planner.budget(reading, row["plan"], parent["policy"]["headroom_mib"]), picked["required_b"]
+    )
+    check_host(picked["host"], reading["host"])
+
+
+def check_host(requirements: Record, host: Record):
+    for key, reason in (("ram_b", "ram_capacity"), ("disk_b", "disk_capacity")):
+        need = requirements.get("required_" + key)
+        if need:
+            require(host[key] is not None and host[key] >= need, reason, 409)
+
+
+def issue(db: DB, plan: Record, picked: Record, env: Record):
+    current = plans.get(db, plan["gpu_plan_id"])
+    expect(current, plan["version"])
+    require(
+        current["state"] == "pending" and not control(db)["paused"] and not jobs.slot(db)["run_id"],
+        "gpu_state",
+        409,
+    )
+    ctx = plans.validate(db, current)
+    prior = plans.attempts(db, current["gpu_plan_id"])
+    check_cost(current, prior, picked)
+    ordinal = len(prior) + 1
+    entry = build(ctx, current, picked, ordinal, env)
+    rid = uid()
+    jobs.add_batch(
+        db,
+        ctx.project,
+        {"device_id": current["accepted_by"]},
+        ctx.condition.name,
+        [entry | {"run_id": rid}],
+    )
+    prediction_hash = fingerprint(picked)
+    db.execute(
+        "INSERT INTO gpu_attempts(gpu_plan_id,ordinal,project_id,run_id,purpose,candidate_hash,"
+        "prediction_hash,selection_json,issued_at,issued_mono_ns) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (
+            current["gpu_plan_id"],
+            ordinal,
+            current["project_id"],
+            rid,
+            picked["purpose"],
+            picked["candidate_id"],
+            prediction_hash,
+            encode(picked),
+            now(),
+            time.monotonic_ns(),
+        ),
+    )
+    plans.change(
+        db,
+        current,
+        "active",
+        detail={
+            "run_id": rid,
+            "purpose": picked["purpose"],
+            "ordinal": ordinal,
+            "prediction_hash": prediction_hash,
+            "remaining": current["grant"]["max_starts"] - ordinal,
+        },
+    )
+    return rid
+
+
+def outcomes(db: DB, key: str) -> list[Record]:
+    rows = plans.attempts(db, key)
+    for a in rows:
+        if a["processed_at"] is None:
+            continue
+        obs = db.execute(
+            "SELECT run_peak_b,details_json,source FROM gpu_observations WHERE run_id=?",
+            (a["run_id"],),
+        ).fetchone()
+        if obs:
+            info = obs["details"].get("report") or {}
+            a["outcome"] = {
+                "source": obs["source"],
+                "peak_b": obs["run_peak_b"],
+                "reserved_b": info.get("reserved_b"),
+                "throughput": info.get("throughput"),
+                "overhead_ms": info.get("validation_save_ms"),
+            }
+    return rows
+
+
+def assess(a: Record, parent: Record) -> str:
+    details = a["details"] or {}
+    probe = a["purpose"] == "probe"
+    l1 = parent["grant"]["level"] == "L1"
+    verified = (
+        a["quality"] == "complete" and (details.get("report") or {}).get("status") == "verified"
+    )
+    return (
+        "passed"
+        if probe
+        and a["state"] == "succeeded"
+        and details.get("probe_status") == "passed"
+        and verified
+        else "completed"
+        if not probe
+        and a["state"] == "succeeded"
+        and a["collection"] == "valid"
+        and (l1 or verified)
+        else "failed"
+        if a["state"] != "succeeded"
+        else "unverified"
+    )
+
+
+def process(db: DB):
+    """Consume terminal children only after service cleanup, including stopped parents."""
+    for a in all_rows(
+        db,
+        "SELECT a.*,r.state,r.collection,r.reason,r.unit,r.released_at,r.cleaned_at,"
+        "r.unit_result_json,r.boot,r.consumed_at,o.details_json,o.quality FROM gpu_attempts a "
+        "JOIN runs r USING(run_id,project_id) LEFT JOIN gpu_observations o USING(run_id) "
+        "WHERE a.processed_at IS NULL AND r.state IN ('succeeded','failed','cancelled','skipped','interrupted')",
+    ):
+        parent = plans.get(db, a["gpu_plan_id"])
+        if a["unit"] and not (
+            a["released_at"]
+            and (
+                a["cleaned_at"]
+                or a["boot"] != boot_id()
+                or (a["unit_result"] or {}).get("confirmed") == "service_not_created"
+            )
+        ):
+            continue
+        verdict = assess(a, parent)
+        require(
+            db.execute(
+                "UPDATE gpu_attempts SET processed_at=?,verdict=? WHERE run_id=? AND processed_at IS NULL",
+                (now(), verdict, a["run_id"]),
+            ).rowcount
+            == 1,
+            "stale",
+            409,
+        )
+        if parent["state"] == "stopped":
+            continue
+        require(parent["state"] == "active", "gpu_state", 409)
+        reason = None
+        if verdict == "passed":
+            next_state = "pending"
+        elif verdict == "completed":
+            next_state = "completed"
+        else:
+            next_state = "review"
+            reason = (
+                a["reason"]
+                or ((a.get("details") or {}).get("report") or {}).get("reason")
+                or "gpu_unverified"
+            )
+        plans.change(
+            db, parent, next_state, reason, detail={"run_id": a["run_id"], "verdict": verdict}
+        )
+
+
+def verified_context(store: Store, ctx: profiles.Context, plan: Record) -> Record:
+    profiles.verify(store, ctx.project, ctx.rev)
+    env = research.runtime(jobs.runtime(), ctx.project["spec"]["research_environment"])
+    require(fingerprint(env) == plan["grant"]["environment_hash"], "environment_changed", 409)
+    return env
+
+
+def view_for(db: DB, ctx: profiles.Context, env: Record, gpu: Record, host: Record) -> Record:
+    hints = {"source": "unknown"}
+    v = profiles.describe(ctx, env, gpu, host, hints)
+    keys = {c["history_key"] for c in v["candidates"]}
+    past = profiles.observations(db, ctx, gpu, keys)
+    return profiles.describe(ctx, env, gpu, host, hints, past) if past else v
+
+
+def drift(db: DB, plan: Record, code: str):
+    current = plans.get(db, plan["gpu_plan_id"])
+    if current["version"] != plan["version"]:
+        return
+    if plans.expired(current):
+        plans.stop(db, current, "gpu_expired")
+    elif code in selection.WAITING:
+        if current["state"] != "waiting" or current["reason"] != code:
+            plans.change(db, current, "waiting", code, next_check_at=now() + 1500)
+        else:
+            db.execute(
+                "UPDATE gpu_plans SET next_check_at=? WHERE gpu_plan_id=? AND version=?",
+                (now() + 1500, current["gpu_plan_id"], current["version"]),
+            )
+    else:
+        plans.change(db, current, "review", code)
+
+
+class Dispatch:
+    """A sample window lives only in this worker and is never reused after reload."""
+
+    def __init__(self, store: Store, stopping: Callable[[], bool] | None):
+        self.store = store
+        self.stopping = stopping or (lambda: False)
+        self.windows: dict[str, list[Record]] = {}
+
+    def sample(self, key: str, plan: Record) -> Record | None:
+        try:
+            gpu = (
+                devices.probe(plan, graphics=True)
+                if plan["research"]["sharing"] != "available"
+                else devices.probe(plan)
+            )
+            require(gpu["state"] not in ("absent", "probe_error"), gpu["state"], 409)
+            Admission(plan).review(gpu)
+            require(
+                gpu.get("driver") and gpu.get("source", "measured") in ("measured", "simulated"),
+                "probe_error",
+                409,
+            )
+        except (Problem, ValueError, IndexError, KeyError, TypeError, OSError) as exc:
+            self.windows.pop(key, None)
+            raise Problem(409, exc.code if isinstance(exc, Problem) else "probe_error") from None
+        stamp = time.monotonic_ns()
+        new = {
+            "stamp": stamp,
+            "boot": boot_id(),
+            "uuid": gpu["uuid"],
+            "source": gpu.get("source", "measured"),
+            "driver": gpu["driver"],
+            "total": gpu["total_bytes"],
+            "free": gpu["free_bytes"],
+        }
+        window = [
+            r
+            for r in self.windows.get(key, [])
+            if 0 < stamp - r["stamp"] <= 3 * 10**9
+            and all(r[k] == new[k] for k in ("boot", "uuid", "source", "driver", "total"))
+        ]
+        # Never roll a campaign forward if an earlier sample expired or
+        # the identity changed during the device call. Yield to later plans.
+        require(len(window) == len(self.windows.get(key, [])), "gpu_sampling", 409)
+        window = window[-2:] + [new]
+        self.windows[key] = window
+        if len(window) < 3:
+            return None
+        return gpu | {
+            "free_bytes": min(r["free"] for r in window),
+            "observed_ns": stamp,
+            "first_ns": window[0]["stamp"],
+        }
+
+    def advance(self):
+        if self.stopping():
+            return
+        with self.store.tx(True) as db:
+            if jobs.slot(db)["run_id"] or control(db)["paused"] or control(db)["boot"] != boot_id():
+                return
+            process(db)
+            queue = all_rows(
+                db,
+                "SELECT p.* FROM gpu_plans p WHERE state IN ('pending','waiting') "
+                "AND (next_check_at IS NULL OR next_check_at<=?) "
+                "ORDER BY coalesce(next_check_at,0),coalesce((SELECT max(issued_at) FROM gpu_attempts a "
+                "WHERE a.gpu_plan_id=p.gpu_plan_id),created_at),gpu_plan_id",
+                now(),
+            )
+        live = {p["gpu_plan_id"] for p in queue}
+        self.windows = {k: v for k, v in self.windows.items() if k in live}
+        for plan in queue:
+            if self.stopping():
+                return
+            key = plan["gpu_plan_id"]
+            try:
+                with self.store.tx() as db:
+                    ctx = plans.validate(db, plan)
+                    previous = outcomes(db, key)
+                # Long reads must precede the short device window. A fresh
+                # plan/context is loaded every tick, and reserve + consume
+                # still rehash the actual inputs outside the writer lock.
+                window = self.windows.get(key)
+                if window and not 0 <= time.monotonic_ns() - window[0]["stamp"] <= 3 * 10**9:
+                    raise Problem(409, "gpu_sampling")
+                env = (
+                    verified_context(self.store, ctx, plan)
+                    if key not in self.windows
+                    else research.runtime(
+                        jobs.runtime(), ctx.project["spec"]["research_environment"]
+                    )
+                )
+                if self.stopping():
+                    return
+                recipe = jobs.plan_for(ctx.project, ctx.rev, ctx.condition, env)
+                gpu = self.sample(key, recipe)
+                if gpu is None:
+                    # Don't interleave another project's expensive verification
+                    # with this window. The ordinary CPU queue can still run.
+                    return
+                assert ctx.profile
+                spec = ctx.profile["spec"]
+                host = profiles.host_budget(self.store.root, recipe) | {
+                    "required_ram_b": spec.get("ram_b"),
+                    "required_disk_b": spec.get("output_b"),
+                }
+                check_host(host, host)
+                with self.store.tx() as db:
+                    view = view_for(db, ctx, env, gpu, host)
+                picked = selection.select(plan, view, previous, gpu)
+                with self.store.tx(True) as db:
+                    if self.stopping() or control(db)["paused"] or jobs.slot(db)["run_id"]:
+                        return
+                    current = plans.get(db, key)
+                    if current["version"] != plan["version"]:
+                        continue
+                    stamp = time.monotonic_ns()
+                    require(
+                        stamp - gpu["observed_ns"] <= desktop.MAX_GAP * 10**9
+                        and stamp - gpu["first_ns"] <= 3 * 10**9,
+                        "gpu_sampling",
+                        409,
+                    )
+                    if self.stopping():
+                        return
+                    if current["state"] == "waiting":
+                        current = plans.change(db, current, "pending")
+                    issue(db, current, picked, env)
+                    self.windows.pop(key, None)
+                    return
+            except (Problem, OSError, ValueError, KeyError, TypeError, ArithmeticError) as exc:
+                if isinstance(exc, Problem) and exc.status == 503 and exc.code == "busy":
+                    raise
+                self.windows.pop(key, None)
+                with self.store.tx(True) as db:
+                    drift(db, plan, exc.code if isinstance(exc, Problem) else "gpu_plan_invalid")
+
+
+def check_attempts(db: DB, parent: Record, profile: Record, history: list[Record]):
+    """Use the recorded registration, even after archival or profile retirement."""
+    from .catalog import project
+
+    prior = plans.attempts(db, parent["gpu_plan_id"])
+    events = [h for h in history if h["state"] == "active"]
+    require(
+        len(prior) == len(events) and len(events) <= parent["grant"]["max_starts"],
+        "archive_gpu_attempt",
+        409,
+    )
+    if not prior:
+        return
+    p = project(db, parent["project_id"], history=True, inspect=False)
+    rev = profiles.revision(db, p, parent["revision_id"])
+    ctx = profiles.Context(
+        p,
+        rev,
+        profile,
+        jobs.Condition.model_validate(parent["requested"]),
+        planner.Policy.model_validate(parent["policy"]),
+    )
+    for index, (item, event) in enumerate(zip(prior, events, strict=True), start=1):
+        ev = event["detail"]
+        follow = history[event["version"]] if event["version"] < len(history) else None
+        run = jobs.run_row(db, item["run_id"])
+        picked = item["selection"]
+        require(
+            item["ordinal"] == index == ev.get("ordinal")
+            and run["run_id"] == ev.get("run_id")
+            and item["prediction_hash"] == ev.get("prediction_hash") == fingerprint(picked)
+            and item["candidate_hash"] == picked["candidate_id"]
+            and item["purpose"] == ev.get("purpose") == picked["purpose"]
+            and run["device_id"] == parent["accepted_by"]
+            and run["project_id"] == parent["project_id"]
+            and run["revision_id"] == parent["revision_id"],
+            "archive_gpu_attempt",
+            409,
+        )
+        entry = build(ctx, parent, picked, index, run["plan"]["environment"])
+        require(
+            fingerprint(entry["plan"]) == run["plan_hash"] == fingerprint(run["plan"])
+            and run["baseline_id"] == entry["baseline_id"]
+            and run["retry_of"] == entry["retry_of"]
+            and (
+                item["purpose"] != "probe" or (run["metrics"] is None and run["collection"] is None)
+            ),
+            "archive_gpu_attempt",
+            409,
+        )
+        obs = db.execute(
+            "SELECT details_json,quality FROM gpu_observations WHERE run_id=?", (run["run_id"],)
+        ).fetchone()
+        if item["processed_at"] is not None:
+            verdict = assess(item | (obs or {"quality": None, "details": {}}), parent)
+            expected = {"passed": "pending", "completed": "completed"}.get(verdict, "review")
+            require(
+                run["state"] in jobs.TERMINAL
+                and item["verdict"] == verdict
+                and follow
+                and (
+                    follow["state"] == "stopped"
+                    or (
+                        follow["state"] == expected
+                        and follow["detail"].get("run_id") == item["run_id"]
+                        and follow["detail"].get("verdict") == verdict
+                    )
+                ),
+                "archive_gpu_attempt",
+                409,
+            )
+        else:
+            require(not follow or follow["state"] == "stopped", "archive_gpu_attempt", 409)
+        report = (obs["details"].get("report") or {}) if obs else {}
+        for k, name in (
+            ("report_hash", "airm-report.json"),
+            ("model_hash", "model.json"),
+            ("steps_hash", "airm-steps.jsonl"),
+        ):
+            if report.get("status") == "verified" or k in report:
+                require(
+                    k in report
+                    and db.execute(
+                        "SELECT 1 FROM artifacts WHERE run_id=? AND name=? AND sha256=?",
+                        (run["run_id"], name, report[k]),
+                    ).fetchone(),
+                    "archive_gpu_report",
+                    409,
+                )

@@ -80,10 +80,34 @@ def consume(
 ) -> Record:
     row = owned(db, key, token)
     eligible(db, row, props)
+    from . import gpu_queue, gpu_reports
+
+    tag = gpu_queue.binding(db, row)
     shared = False
     if row["plan"].get("research"):
         plan = row["plan"]
-        verify_research(project(db, row["project_id"]), row, actual["revision"])
+        verify_research(project(db, row["project_id"]), row, actual["revision"], tag)
+        if tag:
+            gpu_queue.check_start(
+                db,
+                row,
+                actual["device"]
+                | {
+                    "host": actual["gpu_host"],
+                    "observed_ns": actual["device"].get("observed_ns")
+                    or actual["device"].get("window", {}).get("ended_ns", 0),
+                },
+            )
+            require(
+                actual["env"].get("AIRM_GPU_SPEC")
+                == (None if tag["level"] == "L1" else encode(gpu_reports.spec(row)))
+                and actual["env"].get("CUDA_VISIBLE_DEVICES") == plan["gpu_uuid"]
+                and actual["env"].get("AIRM_BACKEND") == "cuda"
+                and actual["env"].get("AIRM_SEED") == str(plan["seed"])
+                and all(actual[k] == row[k] for k in ("boot", "invocation", "cgroup")),
+                "gpu_spec",
+                409,
+            )
         require(
             actual["argv"] == plan["argv"]
             and actual["environment"] == plan["environment"]
@@ -479,6 +503,10 @@ def supervise(store: Store, key: str, token: str):
         }
         if plan.get("research"):
             env.update(research.variables(plan))
+            if plan.get("gpu") and plan["gpu"]["level"] != "L1":
+                from .gpu_reports import spec
+
+                env["AIRM_GPU_SPEC"] = encode(spec(row))
         elif plan.get("training"):
             env.update(
                 AIRM_BACKEND=plan["training"],
@@ -522,6 +550,10 @@ def supervise(store: Store, key: str, token: str):
             "invocation": row["invocation"],
             "cgroup": row["cgroup"],
         }
+        if plan.get("gpu"):
+            from .gpu_profiles import host_budget
+
+            actual["gpu_host"] = host_budget(store.root, plan)
         if admission:
             actual["memory_events_before"] = devices.memory_events(row["cgroup"])
         save(folder, "actual.json", actual)

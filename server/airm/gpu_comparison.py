@@ -1,7 +1,7 @@
 """Keep a numeric evaluation separate from an intervention and its total cost."""
 
 from . import gpu_profile, gpu_profiles
-from .common import Record
+from .common import Record, fingerprint
 from .db import DB, one
 
 QUALIFIED = {
@@ -49,7 +49,7 @@ REQUIRED = {
 def context(db: DB, r: Record) -> Record | None:
     choice = gpu_profiles.choice_for(db, r["run_id"])
     if not choice:
-        return None
+        return delegated(db, r)
     basis = choice["basis"]
     spec = one(db, "SELECT spec_json FROM gpu_profiles WHERE profile_id=?", choice["profile_id"])[
         "spec"
@@ -194,4 +194,79 @@ def evaluate(result: Record, base: Record, run: Record) -> Record:
         else None,
         "excluded_cost": [left.get("cost"), right.get("cost")],
         "performance_warning": "external_load",
+    }
+
+
+def delegated(db: DB, r: Record) -> Record | None:
+    from . import gpu_plans, gpu_reports
+
+    a = db.execute(
+        "SELECT * FROM gpu_attempts WHERE project_id=? AND run_id=?", (r["project_id"], r["run_id"])
+    ).fetchone()
+    if not a:
+        return None
+    parent = gpu_plans.get(db, a["gpu_plan_id"])
+    obs = gpu_profile.stored(db, r["run_id"])
+    details = obs["details"] if obs else {}
+    report = details.get("report") or {}
+    verified = report.get("status") == "verified"
+    picked = a["selection"]
+    prediction = picked["prediction"]
+    evidence = [
+        parent["profile_id"],
+        a["gpu_plan_id"],
+        *prediction["ids"],
+        *prediction["observation_ids"],
+    ]
+    if prediction.get("probe_id"):
+        evidence.append(prediction["probe_id"])
+    controls = {}
+    if verified:
+        config = report["actual_config"]
+        order = gpu_reports.groups(config["seed"])[: report["updates"]]
+        controls = {
+            "optimizer": config["optimizer"],
+            "model": config["model"],
+            "dtype": config["dtype"],
+            "micro": config["pair"][0],
+            "accum": config["pair"][1],
+            "effective_batch": config["effective_batch"],
+            "denominator": config["reduction"],
+            "clip": config["clip"],
+            "batch_norm": False,
+            "successful_updates": report["updates"],
+            "scheduler_steps": report["updates"],
+            "scaler_skipped": 0,
+            "partial_batch": False,
+            "shape_bucket": config["shape"],
+            "order_hash": fingerprint(order),
+            "sample_hash": fingerprint(sorted(i for group in order for i in group)),
+            "unit": report["unit"],
+            "token_count": report["tokens"],
+            "resume": a["resume_from_run_id"],
+            "kernel": report["framework"],
+            "segments": report.get("segments"),
+        }
+        # Without a sealed RNG digest the grade remains qualified.
+        if "rng_hash" in report:
+            controls["rng_hash"] = report["rng_hash"]
+    return {
+        "purpose": a["purpose"],
+        "requested": parent["requested"],
+        "profile_hash": parent["grant"]["profile_hash"],
+        "independent": parent["policy"]["independent"],
+        "binding": ["mb", "ga"],
+        "verified": verified,
+        "controls": controls,
+        "config_mismatch": report.get("reason") == "config_mismatch",
+        "resources": {
+            "unit": report.get("unit"),
+            "shape_bucket": controls.get("shape_bucket"),
+            "interval": "post_warmup" if verified else None,
+            "throughput": report.get("throughput") if verified else None,
+            "run_peak_b": obs["run_peak_b"] if obs and obs["quality"] == "complete" else None,
+            "duration_ms": details.get("duration_ms"),
+        },
+        "evidence_ids": evidence,
+        "cost": gpu_plans.accounting(db, parent, gpu_plans.attempts(db, a["gpu_plan_id"])),
     }

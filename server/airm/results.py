@@ -172,6 +172,11 @@ def summary(row: Record) -> Record:
         )
     } | {
         **({"research": plan["research"]} if plan.get("research") else {}),
+        **(
+            {"gpu_attempt": {k: plan["gpu"][k] for k in ("gpu_plan_id", "ordinal", "purpose")}}
+            if plan.get("gpu")
+            else {}
+        ),
         "parameters": plan["parameters"],
         "seed": plan["seed"],
         "evaluation": evaluation(plan, (row.get("actual") or {}).get("device", {})),
@@ -183,7 +188,10 @@ def summary(row: Record) -> Record:
 def compare(base: Record, run: Record) -> Record:
     from .gpu_comparison import evaluate
 
-    return evaluate(_metrics(base, run), base, run)
+    result = _metrics(base, run)
+    if any(r["plan"].get("gpu", {}).get("purpose") == "probe" for r in (base, run)):
+        result.update(delta=None, reason="probe", direction=None, hypothesis="unjudged")
+    return evaluate(result, base, run)
 
 
 def _metrics(base: Record, run: Record) -> Record:

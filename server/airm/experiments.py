@@ -118,6 +118,12 @@ def cancel(key: str, body: Write, api: Api):
         row = run_view(db, key)
         expect(row, body.version)
         require(row["state"] in ("held", "queued") and not row["token"], "already_reserved", 409)
+        from . import gpu_plans, gpu_queue
+
+        attempt = gpu_queue.attempt(db, row)
+        if attempt:
+            gpu_plans.stop(db, gpu_plans.get(db, attempt["gpu_plan_id"]), "user_cancelled")
+            return updated(run_row(db, key))
         return updated(update(db, row, "cancelled", reason="user_cancelled"))
 
     return api.write(body, commit)
@@ -132,6 +138,12 @@ def retry(key: str, body: Retry, api: Api):
         expect(p, body.project_version)
         require(r["state"] in TERMINAL and r["plan_hash"] == body.plan_hash, "not_final", 409)
         require(r["plan"].get("training") != "cuda", "new_pair_required", 409)
+        require(
+            "gpu" not in r["plan"]
+            and not db.execute("SELECT 1 FROM gpu_attempts WHERE run_id=?", (key,)).fetchone(),
+            "gpu_new_plan",
+            409,
+        )
         if r["state"] == "cancelled":
             require(a["role"] == "admin", "admin_only", 403)
         return add_batch(
@@ -234,6 +246,7 @@ def detail_row(db: DB, root: Path, key: str, history: bool, project_id: str | No
         **r,
         "gpu_summary": summary,
         "gpu_choice": gpu_profiles.choice_for(db, key),
+        "probe_status": ((summary or {}).get("details") or {}).get("probe_status"),
         "resource_source": gpu_profile.origin(r) if gpu_profile.eligible(r) else None,
         "citations": for_run(db, root, key),
         "resource_window": 500,

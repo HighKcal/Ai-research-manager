@@ -456,6 +456,35 @@ def unambiguous(args: list[str], profile: Profile) -> bool:
     return names == bound
 
 
+def regular_purpose(template: list[str], plan: Record, profile: Record):
+    """Reserve only the registered probe binding, including overrides in edited argv."""
+    if profile["level"] == "L1":
+        return
+    name = profile["bindings"]["purpose"]
+    placeholder = "{" + name + "}"
+    flag = next(
+        (
+            template[i - 1] if token == placeholder else token.split("=", 1)[0]
+            for i, token in enumerate(template)
+            if token == placeholder or token.endswith("=" + placeholder)
+        ),
+        None,
+    )
+    require(flag, "gpu_arguments")
+    args = plan["argv"][3:]
+    values = [
+        word.split("=", 1)[1] if "=" in word else (args[i + 1] if i + 1 < len(args) else None)
+        for i, word in enumerate(args)
+        if word.split("=", 1)[0] == flag
+    ]
+    require(
+        plan["parameters"].get(name) != profile["probe_value"]
+        and len(values) <= 1
+        and profile["probe_value"] not in values,
+        "gpu_probe_reserved",
+    )
+
+
 def variants(
     spec: Record, profile: Profile, policy: Policy, original: Record, plan: Record
 ) -> tuple[list[Record], list[str]]:

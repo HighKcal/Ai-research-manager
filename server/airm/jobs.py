@@ -15,7 +15,7 @@ from .catalog import Input, capture, project
 from .common import Problem, Record, boot_id, digest, encode, fingerprint, now, require, uid
 from .db import DB, Store, all_rows, control, event, expect, one
 from .files import hash_tree
-from .gpu_planner import Policy
+from .gpu_planner import Policy, regular_purpose
 from .isolate import PYTHON
 from .results import summary
 
@@ -30,6 +30,8 @@ DEVICE_HOLDS = {
     "training_held",
     "training_expired",
     "gpu_load",
+    "ram_capacity",
+    "disk_capacity",
 }
 
 
@@ -147,7 +149,7 @@ def plan_for(p: Record, revision: Record, c: Condition, env: Record) -> Record:
     }
 
 
-def verify_research(p: Record, row: Record, manifest: Record):
+def verify_research(p: Record, row: Record, manifest: Record, tag: Record | None = None):
     """Rebuild from the registered form. A changed argv plus a new hash is not a grant."""
     plan = row["plan"]
     require(
@@ -179,6 +181,8 @@ def verify_research(p: Record, row: Record, manifest: Record):
     )
     revision = {"manifest": manifest, "content_hash": fingerprint(manifest)}
     rebuilt = plan_for(p, revision, condition, plan["environment"])
+    if tag is not None:
+        rebuilt["gpu"] = tag
     require(fingerprint(rebuilt) == row["plan_hash"], "research_form", 409)
 
 
@@ -289,6 +293,14 @@ def add_batch(db: DB, p: Record, actor: Record, title: str, entries: list[Record
     }
 
 
+def is_probe(db: DB, key: str) -> bool:
+    return bool(
+        db.execute(
+            "SELECT 1 FROM gpu_attempts WHERE run_id=? AND purpose='probe'", (key,)
+        ).fetchone()
+    )
+
+
 def submit(
     db: DB,
     project_id: str,
@@ -310,11 +322,21 @@ def submit(
             c.revision_id,
             project_id,
         )
+        plan = plan_for(p, revision, c, env)
+        if p["spec"].get("research"):
+            for profile in all_rows(
+                db,
+                "SELECT spec_json FROM gpu_profiles WHERE project_id=? AND revision_id=?",
+                project_id,
+                c.revision_id,
+            ):
+                regular_purpose(p["spec"]["research"]["arguments"], plan, profile["spec"])
         if isinstance(c.baseline, int):
             require(1 <= c.baseline <= len(ids), "invalid_baseline")
             baseline = ids[c.baseline - 1]
         elif c.baseline:
             one(db, "SELECT 1 FROM runs WHERE run_id=? AND project_id=?", c.baseline, project_id)
+            require(not is_probe(db, c.baseline), "invalid_baseline")
             baseline = c.baseline
         else:
             baseline = None
@@ -326,7 +348,7 @@ def submit(
                 "run_id": ids[i - 1],
                 "baseline_id": baseline,
                 "dependency_id": ids[c.depends_on - 1] if c.depends_on else None,
-                "plan": plan_for(p, revision, c, env),
+                "plan": plan,
             }
         )
     receipt = add_batch(db, p, actor, body.title, entries)
@@ -364,8 +386,11 @@ def input_evidence(manifest: Record) -> Record:
 
 
 def verify_sources(store: Store, row: Record) -> Record:
+    from .gpu_queue import binding
+
     with store.tx() as db:
         p = project(db, row["project_id"])
+        tag = binding(db, row)
         version = one(
             db,
             "SELECT * FROM revisions WHERE revision_id=? AND project_id=?",
@@ -389,7 +414,7 @@ def verify_sources(store: Store, row: Record) -> Record:
     if current != manifest["files"]:
         raise InputDrift("snapshot_changed", manifest["files"], current)
     if p["spec"].get("research") or plan.get("research"):
-        verify_research(p, row, manifest)
+        verify_research(p, row, manifest, tag)
         expected = p["spec"]["research_environment"]
         observed = programs.environment(p["spec"])
         if observed != expected:
@@ -472,7 +497,9 @@ def dependency_state(db: DB, r: Record) -> str:
     return "ready" if parent["state"] == "succeeded" and parent["collection"] == "valid" else "skip"
 
 
-def reserve(db: DB, r: Record, *, cuda_batch: str | None = None) -> Record:
+def reserve(
+    db: DB, r: Record, *, cuda_batch: str | None = None, gpu_reading: Record | None = None
+) -> Record:
     current = run_row(db, r["run_id"])
     expect(current, r["version"])
     require(
@@ -490,6 +517,9 @@ def reserve(db: DB, r: Record, *, cuda_batch: str | None = None) -> Record:
     )
     p = project(db, r["project_id"])
     require(p["scope_hash"] == current["plan"]["scope_hash"], "scope_changed", 409)
+    from .gpu_queue import check_start
+
+    check_start(db, current, gpu_reading)
     if current["plan"].get("training") == "cuda":
         require(cuda_batch == current["batch_id"], "training_held", 403)
         training.permission(db, current)
