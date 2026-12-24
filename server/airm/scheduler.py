@@ -82,6 +82,9 @@ def boot_check(store: Store):
             return
     with store.tx(True) as db:
         if control(db)["boot"] != current:
+            from .gpu_plans import stop_all
+
+            stop_all(db, "boot_changed")
             db.execute(
                 "UPDATE control SET boot=?,paused=1,queue_version=queue_version+1,generation=?",
                 (current, uid()),

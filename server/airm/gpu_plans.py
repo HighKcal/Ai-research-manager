@@ -1,0 +1,698 @@
+"""Versioned, expiring GPU grants. Only the existing worker may issue children."""
+
+import time
+from typing import Annotated
+
+from fastapi import APIRouter, Query
+from pydantic import Field
+
+from . import gpu_planner as planner
+from . import gpu_profiles as profiles
+from . import gpu_reports as reports
+from . import jobs, research
+from .access import Api, Id, Write
+from .catalog import project
+from .common import Record, boot_id, encode, fingerprint, now, require, uid
+from .db import DB, all_rows, control, event, expect, one
+
+router = APIRouter()
+OPEN = "state IN ('draft','pending','waiting','active')"
+STATES = {
+    "draft": {"pending", "stopped"},
+    "pending": {"waiting", "active", "review", "stopped"},
+    "waiting": {"pending", "review", "stopped", "waiting"},
+    "active": {"pending", "completed", "review", "stopped"},
+}
+type Hash = Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
+
+
+class Deployment(Write):
+    enabled: bool
+
+
+class Draft(Write):
+    scope_hash: Hash
+    condition: jobs.Condition
+    profile_id: Id
+    policy: planner.Policy
+    preview_hash: Hash
+    prior_plan_id: Id | None = None
+
+
+class Decision(Write):
+    consent_hash: Hash
+
+
+def setting(db: DB) -> Record:
+    row = one(db, "SELECT * FROM gpu_control WHERE singleton=1")
+    return {"enabled": bool(row["enabled"]), "version": row["version"], "kind": "gpu_control"}
+
+
+@router.get("/gpu-control")
+def deployment(api: Api):
+    return api.read(lambda db, a: setting(db))
+
+
+@router.post("/gpu-control")
+def deploy(body: Deployment, api: Api):
+    def commit(db: DB, actor: Record):
+        expect(setting(db), body.version)
+        db.execute("UPDATE gpu_control SET enabled=?,version=version+1", (body.enabled,))
+        if not body.enabled:
+            stop_all(db, "gpu_disabled")
+        event(db, "gpu_control", "deployment", body.version + 1)
+        return setting(db)
+
+    return api.write(body, commit, admin=True)
+
+
+def get(db: DB, key: str) -> Record:
+    return one(db, "SELECT * FROM gpu_plans WHERE gpu_plan_id=?", key)
+
+
+def attempts(db: DB, key: str) -> list[Record]:
+    return all_rows(
+        db,
+        "SELECT a.*,r.state,r.reason,r.batch_id,r.started_at,r.ended_at,"
+        "r.cleaned_at,r.consumed_at,r.collection,r.exit_code,r.released_at,r.retry_of "
+        "FROM gpu_attempts a JOIN runs r USING(project_id,run_id) WHERE a.gpu_plan_id=? ORDER BY ordinal",
+        key,
+    )
+
+
+def record(
+    db: DB,
+    plan: Record,
+    *,
+    actor: str = "worker",
+    device: str | None = None,
+    op: str | None = None,
+    detail: Record | None = None,
+):
+    db.execute(
+        "INSERT INTO gpu_plan_history(gpu_plan_id,version,time,state,reason,actor_kind,device_id,op_id,detail_json)"
+        " VALUES(?,?,?,?,?,?,?,?,?)",
+        (
+            plan["gpu_plan_id"],
+            plan["version"],
+            now(),
+            plan["state"],
+            plan["reason"],
+            actor,
+            device,
+            op,
+            encode(detail or {}),
+        ),
+    )
+    event(db, "gpu_plan", plan["gpu_plan_id"], plan["version"], plan["project_id"])
+
+
+def change(
+    db: DB,
+    plan: Record,
+    state: str,
+    reason: str | None = None,
+    *,
+    actor: str = "worker",
+    device: str | None = None,
+    op: str | None = None,
+    detail: Record | None = None,
+    next_check_at: int | None = None,
+) -> Record:
+    require(state in STATES.get(plan["state"], set()), "gpu_state", 409)
+    accept = plan["state"] == "draft" and state == "pending"
+    stamp, mono = now(), time.monotonic_ns()
+    if accept:
+        require(device and actor == "user" and not expired(plan, stamp, mono), "gpu_expired", 409)
+    row = one(
+        db,
+        "UPDATE gpu_plans SET state=?,reason=?,version=version+1,next_check_at=?,"
+        "accepted_by=?,accepted_at=?,accepted_boot=?,accepted_mono_ns=? "
+        "WHERE gpu_plan_id=? AND version=? AND state=? RETURNING *",
+        state,
+        reason,
+        next_check_at,
+        device if accept else plan["accepted_by"],
+        stamp if accept else plan["accepted_at"],
+        boot_id() if accept else plan["accepted_boot"],
+        mono if accept else plan["accepted_mono_ns"],
+        plan["gpu_plan_id"],
+        plan["version"],
+        plan["state"],
+        code="stale",
+        status=409,
+    )
+    record(db, row, actor=actor, device=device, op=op, detail=detail)
+    return row
+
+
+def stop(
+    db: DB, plan: Record, reason: str, *, device: str | None = None, op: str | None = None
+) -> Record:
+    """Revoke an unconsumed start, never free a reservation or kill an active payload."""
+    child = db.execute(
+        "SELECT r.* FROM gpu_attempts a JOIN runs r USING(project_id,run_id) "
+        "WHERE a.gpu_plan_id=? AND a.processed_at IS NULL",
+        (plan["gpu_plan_id"],),
+    ).fetchone()
+    if child and child["consumed_at"] is None and child["state"] not in jobs.TERMINAL:
+        if child["token"]:
+            jobs.block(db, child, reason)
+        else:
+            jobs.update(db, child, "cancelled", reason=reason)
+    return change(
+        db, plan, "stopped", reason, actor="user" if device else "system", device=device, op=op
+    )
+
+
+def stop_all(db: DB, reason: str, *, profile: str | None = None, device: str | None = None):
+    for plan in all_rows(
+        db,
+        "SELECT * FROM gpu_plans WHERE "
+        + OPEN
+        + " AND (? IS NULL OR profile_id=?) AND (? IS NULL OR coalesce(accepted_by,created_by)=?)",
+        profile,
+        profile,
+        device,
+        device,
+    ):
+        stop(db, plan, reason)
+
+
+def expired(plan: Record, stamp: int | None = None, mono: int | None = None) -> bool:
+    stamp = now() if stamp is None else stamp
+    mono = time.monotonic_ns() if mono is None else mono
+    return (
+        plan["created_boot"] != boot_id()
+        or stamp < (plan["accepted_at"] or plan["created_at"])
+        or mono < (plan["accepted_mono_ns"] or plan["created_mono_ns"])
+        or stamp >= plan["expires_at"]
+        or mono - plan["created_mono_ns"] >= plan["policy"]["valid_for_s"] * 10**9
+    )
+
+
+def expire(db: DB):
+    stamp, mono = now(), time.monotonic_ns()
+    for plan in all_rows(db, "SELECT * FROM gpu_plans WHERE " + OPEN):
+        if expired(plan, stamp, mono):
+            stop(db, plan, "gpu_expired")
+
+
+def consent(plan: Record) -> str:
+    return fingerprint(
+        {
+            k: plan[k]
+            for k in (
+                "gpu_plan_id",
+                "project_id",
+                "revision_id",
+                "profile_id",
+                "prior_plan_id",
+                "scope_hash",
+                "requested",
+                "policy",
+                "grant",
+                "created_at",
+                "created_by",
+                "created_boot",
+                "created_mono_ns",
+                "expires_at",
+            )
+        }
+    )
+
+
+def baseline(db: DB, pid: str, c: jobs.Condition):
+    require(c.depends_on is None and not isinstance(c.baseline, int), "gpu_independent")
+    require(not c.hypothesis or c.baseline, "missing_baseline")
+    if c.baseline:
+        one(
+            db,
+            "SELECT 1 FROM runs r WHERE r.project_id=? AND r.run_id=? "
+            "AND r.state IN ('succeeded','failed','cancelled','interrupted','skipped') AND "
+            "NOT EXISTS(SELECT 1 FROM gpu_attempts a WHERE a.run_id=r.run_id AND purpose='probe')",
+            pid,
+            c.baseline,
+            code="invalid_baseline",
+            status=422,
+        )
+
+
+def instrumented(ctx: profiles.Context, profile: planner.Profile):
+    """This version has a verified execution contract only for the separate example."""
+    spec = ctx.project["spec"]
+    versions = spec["research_environment"]["versions"]
+    require(
+        profile.adapter == reports.ADAPTER
+        and profile.level == "L2"
+        and profile.report == reports.REPORT
+        and ctx.rev["manifest"]["files"].get("code/adapter.py") == reports.ENTRY_HASH
+        and spec["entry"] == "adapter.py"
+        and spec["files"] == ["adapter.py"]
+        and spec["cwd"] == "."
+        and not spec["data"]
+        and not spec["research"]["inputs"]
+        and spec["research"]["arguments"] == ["--mb", "{mb}", "--ga", "{ga}", "--phase", "{phase}"]
+        and spec["dataset"] == reports.ADAPTER
+        and spec["split"] == "validation"
+        and spec["evaluation"]
+        == {
+            "metric": "mse",
+            "definition": reports.ADAPTER,
+            "unit": "MSE",
+            "denominator": 256,
+            "aggregation": "mean",
+            "interval": "last",
+            "direction": "lower",
+            "source": "measured",
+        }
+        and set(spec["required_outputs"]) == {"model.json", "airm-steps.jsonl", "airm-report.json"}
+        and reports.supported(versions.get("torch", ""))
+        and versions.get("numpy")
+        and profile.bindings.model_dump() == {"micro": "mb", "accum": "ga", "purpose": "phase"}
+        and profile.probe_value == "probe"
+        and profile.train_value == "train"
+        and profile.model.identity == reports.ADAPTER
+        and profile.model.total == profile.model.trainable == 4
+        and profile.model.optimizer == "sgd_momentum_fp32"
+        and profile.model.autocast == "none"
+        and profile.model.weights == profile.model.grads == "fp32"
+        and profile.model.master == "none"
+        and not profile.model.storage
+        and profile.model.load_peak_b
+        and profile.shape.unit == "tokens"
+        and profile.shape.fixed_groups
+        and profile.shape.tokens_max == 16
+        and profile.shape.valid_tokens == "loss_mask"
+        and profile.shape.bucket == "variable_8_16"
+        and profile.effective_batch == 16
+        and profile.loss_reduction == "sum_over_valid_tokens"
+        and profile.ram_b
+        and profile.output_b
+        and not {"phase", "purpose"} & set(profile.fixed + ctx.policy.independent),
+        "gpu_adapter",
+    )
+
+
+def grant(ctx: profiles.Context, view: Record) -> Record:
+    pol = ctx.policy
+    require(
+        pol.mode in ("auto", "reproduce")
+        and not pol.max_extra_runs
+        and not pol.online_change
+        and pol.advice == "off",
+        "gpu_mode",
+    )
+    require(ctx.profile and view["candidates"], "gpu_candidates")
+    assert ctx.profile
+    profile = planner.Profile.model_validate(ctx.profile["spec"])
+    if profile.level != "L1" or pol.mode == "auto":
+        instrumented(ctx, profile)
+    if pol.mode == "reproduce":
+        require(
+            view["limits"]["min_vram_mib"] or view["candidates"][0]["prediction"]["reusable"],
+            "gpu_minimum",
+        )
+    else:
+        require(sorted(view["pairs"]) == sorted(pol.pairs), "gpu_candidates")
+    return {
+        **{
+            k: view[k]
+            for k in (
+                "project_version",
+                "preview_hash",
+                "content_hash",
+                "environment_hash",
+                "profile_hash",
+                "pairs",
+                "level",
+                "locked",
+                "argv",
+                "limits",
+                "algorithm",
+            )
+        },
+        "gpu_uuid": ctx.project["spec"]["gpu_uuid"],
+        "original_micro": int(ctx.condition.parameters[profile.bindings.micro]),
+        "candidates": [
+            {"pair": c["pair"], "candidate_id": c["candidate_id"], "differences": c["differences"]}
+            for c in view["candidates"]
+        ],
+        "evaluation": ctx.project["spec"]["evaluation"],
+        "max_starts": pol.max_probes + 1 + pol.max_extra_runs,
+    }
+
+
+def validate(db: DB, plan: Record, *, draft: bool = False) -> profiles.Context:
+    require(setting(db)["enabled"], "gpu_disabled", 403)
+    require(consent(plan) == plan["consent_hash"] and not expired(plan), "gpu_expired", 409)
+    require(
+        control(db)["boot"] == boot_id()
+        and jobs.device_ok(db, plan["accepted_by"] or plan["created_by"]),
+        "gpu_revoked",
+        409,
+    )
+    p = project(db, plan["project_id"], inspect=False)
+    require(p["scope_hash"] == plan["scope_hash"], "scope_changed", 409)
+    ctx = profiles.context(
+        db,
+        p,
+        jobs.Condition.model_validate(plan["requested"]),
+        plan["profile_id"],
+        planner.Policy.model_validate(plan["policy"]),
+    )
+    require(
+        ctx.profile
+        and ctx.profile["profile_hash"] == plan["grant"]["profile_hash"]
+        and ctx.rev["content_hash"] == plan["grant"]["content_hash"]
+        and ctx.rev["revision_id"] == plan["revision_id"],
+        "profile_changed",
+        409,
+    )
+    require(plan["grant"]["algorithm"] == planner.ALGORITHM, "stale_preview", 409)
+    assert ctx.profile
+    profile = planner.Profile.model_validate(ctx.profile["spec"])
+    if profile.level != "L1" or ctx.policy.mode == "auto":
+        require(
+            ctx.rev["manifest"]["files"].get("code/adapter.py") == reports.ENTRY_HASH,
+            "profile_changed",
+            409,
+        )
+        instrumented(ctx, profile)
+    if draft:
+        expect(p, plan["grant"]["project_version"])
+    else:
+        first = one(
+            db,
+            "SELECT * FROM gpu_plan_history WHERE gpu_plan_id=? AND version=2 AND state='pending' AND actor_kind='user'",
+            plan["gpu_plan_id"],
+            code="gpu_consent",
+            status=409,
+        )
+        checked_receipt(db, plan, first)
+        require(
+            first["device_id"] == plan["accepted_by"]
+            and first["detail"]["consent_hash"] == plan["consent_hash"],
+            "gpu_consent",
+            409,
+        )
+    baseline(db, plan["project_id"], ctx.condition)
+    return ctx
+
+
+def receipt(db: DB, plan: Record) -> Record:
+    rows = attempts(db, plan["gpu_plan_id"])
+    return {
+        k: plan[k]
+        for k in (
+            "gpu_plan_id",
+            "project_id",
+            "version",
+            "state",
+            "reason",
+            "expires_at",
+            "consent_hash",
+            "next_check_at",
+            "profile_id",
+            "revision_id",
+            "prior_plan_id",
+            "created_at",
+            "accepted_at",
+            "requested",
+            "policy",
+            "grant",
+            "scope_hash",
+        )
+    } | {
+        "kind": "gpu_plan",
+        "max_starts": plan["grant"]["max_starts"],
+        "pairs": plan["grant"]["pairs"],
+        "issued": len(rows),
+        "remaining": plan["grant"]["max_starts"] - len(rows),
+        "current_run_id": next((r["run_id"] for r in rows if r["processed_at"] is None), None),
+    }
+
+
+@router.post("/projects/{key}/gpu-plans")
+def create(key: str, body: Draft, api: Api):
+    result: Record = {}
+
+    def checked(db: DB):
+        require(setting(db)["enabled"], "gpu_disabled", 403)
+        p = project(db, key)
+        expect(p, body.version)
+        require(p["scope_hash"] == body.scope_hash, "scope_changed", 409)
+        baseline(db, key, body.condition)
+        if body.prior_plan_id:
+            prior = get(db, body.prior_plan_id)
+            require(prior["project_id"] == key and prior["state"] not in STATES, "gpu_prior", 409)
+        return profiles.context(db, p, body.condition, body.profile_id, body.policy)
+
+    def prepare(db: DB, a: Record):
+        ctx = checked(db)
+
+        def inspect():
+            view = profiles.inspect_context(api.store, ctx)
+            require(view["preview_hash"] == body.preview_hash, "stale_preview", 409)
+            result.update(grant(ctx, view))
+
+        return inspect
+
+    def commit(db: DB, a: Record):
+        ctx = checked(db)
+        require(
+            ctx.profile and result["profile_hash"] == ctx.profile["profile_hash"],
+            "profile_changed",
+            409,
+        )
+        stamp = now()
+        row = {
+            "gpu_plan_id": uid(),
+            "project_id": key,
+            "revision_id": body.condition.revision_id,
+            "profile_id": body.profile_id,
+            "prior_plan_id": body.prior_plan_id,
+            "scope_hash": body.scope_hash,
+            "created_at": stamp,
+            "created_boot": boot_id(),
+            "created_mono_ns": time.monotonic_ns(),
+            "created_by": a["device_id"],
+            "expires_at": stamp + body.policy.valid_for_s * 1000,
+            "requested": body.condition.model_dump(),
+            "policy": body.policy.model_dump(),
+            "grant": result,
+        }
+        columns = {
+            k + "_json" if isinstance(v, dict) else k: encode(v) if isinstance(v, dict) else v
+            for k, v in row.items()
+        }
+        columns.update(state="draft", consent_hash=consent(row))
+        plan = one(
+            db,
+            "INSERT INTO gpu_plans("
+            + ",".join(columns)
+            + ") VALUES("
+            + ",".join("?" for k in columns)
+            + ") RETURNING *",
+            *columns.values(),
+        )
+        record(db, plan, actor="user", device=a["device_id"], op=body.op_id)
+        return receipt(db, plan)
+
+    return api.write(body, commit, status=201, prepare=prepare)
+
+
+@router.post("/gpu-plans/{key}/accept")
+def accept(key: str, body: Decision, api: Api):
+    def checked(db: DB):
+        plan = get(db, key)
+        expect(plan, body.version)
+        require(
+            plan["state"] == "draft" and plan["consent_hash"] == body.consent_hash,
+            "gpu_consent",
+            409,
+        )
+        return plan, validate(db, plan, draft=True)
+
+    def prepare(db: DB, a: Record):
+        plan, ctx = checked(db)
+
+        def inspect():
+            profiles.verify(api.store, ctx.project, ctx.rev)
+            env = research.runtime(jobs.runtime(), ctx.project["spec"]["research_environment"])
+            require(
+                fingerprint(env) == plan["grant"]["environment_hash"], "environment_changed", 409
+            )
+
+        return inspect
+
+    def commit(db: DB, a: Record):
+        plan, _ = checked(db)
+        return receipt(
+            db,
+            change(
+                db,
+                plan,
+                "pending",
+                actor="user",
+                device=a["device_id"],
+                op=body.op_id,
+                detail={"consent_hash": body.consent_hash},
+            ),
+        )
+
+    return api.write(body, commit, prepare=prepare, status=202)
+
+
+@router.post("/gpu-plans/{key}/stop")
+def halt(key: str, body: Decision, api: Api):
+    def commit(db: DB, a: Record):
+        plan = get(db, key)
+        expect(plan, body.version)
+        require(
+            plan["state"] in STATES and plan["consent_hash"] == body.consent_hash,
+            "gpu_consent",
+            409,
+        )
+        return receipt(db, stop(db, plan, "gpu_user_stop", device=a["device_id"], op=body.op_id))
+
+    return api.write(body, commit)
+
+
+def display(db: DB, plan: Record, *, full: bool = False) -> Record:
+    data = receipt(db, plan)
+    data["attempts"] = attempts(db, plan["gpu_plan_id"])
+    if full:
+        data["history"] = all_rows(
+            db,
+            "SELECT version,time,state,reason,actor_kind,detail_json "
+            "FROM gpu_plan_history WHERE gpu_plan_id=? ORDER BY version",
+            plan["gpu_plan_id"],
+        )
+    return data
+
+
+@router.get("/gpu-plans/{key}")
+def single(key: str, api: Api):
+    def view(db: DB, a: Record):
+        plan = get(db, key)
+        project(db, plan["project_id"], history=True, inspect=False)
+        return display(db, plan, full=True)
+
+    return api.read(view)
+
+
+def listing(db: DB, pid: str, cursor: str | None = None, limit: int = 10) -> Record:
+    offset = ""
+    args: list[object] = [pid]
+    if cursor:
+        anchor = one(
+            db, "SELECT created_at FROM gpu_plans WHERE project_id=? AND gpu_plan_id=?", pid, cursor
+        )
+        offset = " AND (created_at,gpu_plan_id)<(?,?)"
+        args.extend([anchor["created_at"], cursor])
+    rows = all_rows(
+        db,
+        "SELECT * FROM gpu_plans WHERE project_id=?"
+        + offset
+        + " ORDER BY created_at DESC,gpu_plan_id DESC LIMIT ?",
+        *args,
+        limit + 1,
+    )
+    return {
+        "plans": [display(db, row) for row in rows[:limit]],
+        "next_cursor": rows[limit - 1]["gpu_plan_id"] if len(rows) > limit else None,
+    }
+
+
+@router.get("/projects/{key}/gpu-plans")
+def list_plans(
+    key: str, api: Api, cursor: Id | None = None, limit: Annotated[int, Query(ge=1, le=50)] = 10
+):
+    def view(db: DB, a: Record):
+        project(db, key, history=True, inspect=False)
+        return listing(db, key, cursor, limit)
+
+    return api.read(view)
+
+
+def checked_receipt(db: DB, plan: Record, h: Record):
+    op = one(
+        db,
+        "SELECT * FROM operations WHERE op_id=? AND state='recorded' AND project_id=? AND device_id=?",
+        h["op_id"],
+        plan["project_id"],
+        h["device_id"],
+        code="archive_gpu_history",
+        status=409,
+    )
+    original = op["result"]
+    require(
+        original.get("kind") == "gpu_plan"
+        and all(original.get(k) == h[k] for k in ("gpu_plan_id", "state", "reason", "version"))
+        and all(
+            encode(original.get(k)) == encode(plan[k])
+            for k in ("consent_hash", "grant", "requested", "policy")
+        )
+        and (h["version"] == 1 or original["accepted_at"] == plan["accepted_at"]),
+        "archive_gpu_history",
+        409,
+    )
+
+
+def check_records(db: DB):
+    archived = control(db)["host"] == "archive"
+    require(not archived or not setting(db)["enabled"], "archive_gpu_control", 409)
+    for plan in db.execute("SELECT * FROM gpu_plans"):
+        history = all_rows(
+            db,
+            "SELECT * FROM gpu_plan_history WHERE gpu_plan_id=? ORDER BY version",
+            plan["gpu_plan_id"],
+        )
+        profile = one(db, "SELECT * FROM gpu_profiles WHERE profile_id=?", plan["profile_id"])
+        require(
+            consent(plan) == plan["consent_hash"]
+            and len(history) == plan["version"]
+            and history[0]["state"] == "draft"
+            and history[-1]["state"] == plan["state"]
+            and profile["profile_hash"] == plan["grant"]["profile_hash"]
+            and profile["revision_id"] == plan["revision_id"]
+            and profile["scope_hash"] == plan["scope_hash"]
+            and (not archived or plan["state"] not in STATES),
+            "archive_gpu_consent",
+            409,
+        )
+        accepted = len(history) > 1 and history[1]["state"] == "pending"
+        require(
+            accepted == (plan["accepted_at"] is not None)
+            and history[-1]["reason"] == plan["reason"]
+            and history[0]["device_id"] == plan["created_by"],
+            "archive_gpu_history",
+            409,
+        )
+        for i, h in enumerate(history):
+            user = not i or i == 1 and accepted or h["reason"] == "gpu_user_stop"
+            require(
+                user == (h["actor_kind"] == "user")
+                and user == bool(h["device_id"])
+                and user == bool(h["op_id"]),
+                "archive_gpu_history",
+                409,
+            )
+            if user:
+                checked_receipt(db, plan, h)
+            require(
+                h["version"] == i + 1
+                and (not i or h["state"] in STATES.get(history[i - 1]["state"], set())),
+                "archive_gpu_history",
+                409,
+            )
+        if plan["accepted_at"] is not None:
+            require(
+                len(history) >= 2
+                and history[1]["state"] == "pending"
+                and history[1]["device_id"] == plan["accepted_by"]
+                and history[1]["detail"].get("consent_hash") == plan["consent_hash"],
+                "archive_gpu_history",
+                409,
+            )

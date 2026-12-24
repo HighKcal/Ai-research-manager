@@ -142,6 +142,9 @@ def retire(key: str, body: Write, api: Api):
         project(db, row["project_id"])
         expect(row, body.version)
         require(row["retired_at"] is None, "profile_changed", 409)
+        from .gpu_plans import stop_all
+
+        stop_all(db, "profile_changed", profile=key)
         row = one(
             db,
             "UPDATE gpu_profiles SET retired_at=?, version=version+1 WHERE profile_id=? AND version=? RETURNING *",

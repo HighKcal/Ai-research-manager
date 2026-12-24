@@ -229,6 +229,14 @@ def operation(
         result.update(
             one(db, f"SELECT version,state FROM {table} WHERE {column}=?", result[column])
         )
+    if kind in ("gpu_plan", "gpu_control"):
+        from . import gpu_plans
+
+        result.update(
+            gpu_plans.setting(db)
+            if kind == "gpu_control"
+            else gpu_plans.receipt(db, gpu_plans.get(db, result["gpu_plan_id"]))
+        )
     if kind == "gpu_profile":
         result.update(
             one(

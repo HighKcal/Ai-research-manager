@@ -105,6 +105,10 @@ def records(db: DB, root: Path) -> tuple[dict[str, str | None], list[str]]:
         from .gpu_profiles import check_records
 
         check_records(db)
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='gpu_plans' AND type='table'").fetchone():
+        from . import gpu_plans
+
+        gpu_plans.check_records(db)
     if version(db) >= 4:
         for e in all_rows(
             db, "SELECT edition_id,original,sha256 FROM editions WHERE original IS NOT NULL"
@@ -147,6 +151,11 @@ def sanitize(db: DB):
         )
     if version(db) >= 9:
         db.execute("DELETE FROM training_permits")
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='gpu_plans' AND type='table'").fetchone():
+        from .gpu_plans import stop_all
+
+        stop_all(db, "archive")
+        db.execute("UPDATE gpu_control SET enabled=0")
     db.commit()
     db.execute("VACUUM")
     integrity(db)
