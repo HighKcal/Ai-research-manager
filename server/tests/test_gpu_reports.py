@@ -46,14 +46,14 @@ def simulated_generation(out, key, spec, config, order, update, tokens, versions
     return fingerprint(manifest)
 
 
-def simulated_report(row, out, *, peak=1000, elapsed=1000):
+def simulated_report(row, out, *, peak=1000, elapsed=1000, stop=False, shrink_after=None):
     """Emit only synthetic adapter output. Independent simulated NVML is still required."""
     spec = reports.spec(row)
     key = {"schema": 1, "run_id": row["run_id"], "plan_hash": row["plan_hash"]}
     config = reports.expected_config(row)
     order = reports.groups(config["seed"])
     cp = spec.get("checkpoint")
-    pause_at = cp["pause_at"] if cp else None
+    pause_at = 4 if stop else cp["pause_at"] if cp else None
     count = 3 if spec["purpose"] == "probe" else pause_at or 10
     update = 4 if spec["purpose"] == "resume" else 0
     tokens = 0
@@ -131,6 +131,23 @@ def simulated_report(row, out, *, peak=1000, elapsed=1000):
         "failure": None,
         "checkpoint_manifest": manifest,
     }
+    if stop:
+        steps[-1]["control"] = {"seq": 1, "after_update": 4, "applied_update": 4, "reason": None}
+    if shrink_after is not None:
+        pair = spec["online"]["pair"]
+        index = shrink_after + 1
+        steps[index]["control"] = {
+            "seq": 1,
+            "after_update": shrink_after,
+            "applied_update": index,
+            "reason": None,
+        }
+        for step in steps[index:]:
+            step.update(micro=pair[0], accum=pair[1])
+        report["segments"] = [
+            {"start": 1, "end": shrink_after, "pair": spec["pair"]},
+            {"start": index, "end": 10, "pair": pair},
+        ]
     if not pause_at:
         (out / "model.json").write_text(encode(model))
     (out / "airm-steps.jsonl").write_text("".join(encode(step) + "\n" for step in steps))

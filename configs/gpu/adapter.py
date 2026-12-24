@@ -87,6 +87,40 @@ def checkpoint_contract(spec):
         raise ValueError("invalid restore contract")
 
 
+def online_contract(spec):
+    if "online" not in spec:
+        return
+    policy = spec["online"]
+    mb, ga = policy["pair"]
+    save = policy["action"] == "save_and_exit"
+    if (
+        spec.get("level") != "L3"
+        or spec["purpose"] != "train"
+        or os.environ.get("AIRM_BACKEND") != "cpu"
+        or spec["checkpoint"]["pause_at"] is not None
+        or policy["source"] != "simulated"
+        or set(policy)
+        != {"source", "headroom_b", "action", "candidate_id", "pair", "valid_until_update"}
+        or type(policy["headroom_b"]) is not int
+        or not 0 < policy["headroom_b"] <= 2**51
+        or type(policy["valid_until_update"]) is not int
+        or policy["valid_until_update"] != (4 if save else 9)
+        or not re.fullmatch(r"[0-9a-f]{64}", policy["candidate_id"])
+        or not re.fullmatch(r"[0-9a-f]{64}", spec["plan_hash"])
+        or not re.fullmatch(r"[0-9a-f]{32}", os.environ["AIRM_RUN_ID"])
+        or type(mb) is not int
+        or type(ga) is not int
+        or mb * ga != 16
+        or not (
+            policy["pair"] == spec["pair"]
+            if save
+            else policy["action"] == "shrink_next" and 0 < mb < spec["pair"][0]
+        )
+        or not Path("/control").is_dir()
+    ):
+        raise ValueError("invalid boundary control contract")
+
+
 def arguments():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--mb", type=int, required=True)
@@ -117,6 +151,7 @@ def arguments():
     if os.path.lexists("/resume") != (spec["purpose"] == "resume"):
         parser.error("restore path and delegated purpose must match")
     checkpoint_contract(spec)
+    online_contract(spec)
     return spec
 
 
@@ -185,6 +220,9 @@ class Journal:
         }
         self.plan = spec
         self.checkpoint = spec.get("checkpoint")
+        self.online = spec.get("online")
+        self.changed_after = self.ack = None
+        self.received = False
         self.manifest = None
         self.saved = None
         self.stage = "load"
@@ -230,8 +268,64 @@ class Journal:
             "sample_hash": digest(samples) if samples else None,
             "loss": loss,
         }
+        if self.ack is not None:
+            row["control"] = self.ack
+            self.ack = None
         with (self.out / "airm-steps.jsonl").open("a") as f:
             f.write(encode(row) + "\n")
+
+    def segments(self, update):
+        split = self.changed_after
+        if split is None:
+            return [{"start": 1, "end": update, "pair": self.config["pair"]}]
+        return [
+            {"start": 1, "end": split, "pair": self.config["pair"]},
+            {"start": split + 1, "end": update, "pair": [self.micro, self.accum]},
+        ]
+
+    def boundary(self, w):
+        """Poll exactly between complete logical batches. One command per run, no retries."""
+        save = self.online["action"] == "save_and_exit"
+        if self.received or (save and self.update < 4):
+            return False
+        if w.grad is not None or self.stage != "optimizer":
+            raise ValueError("not an update boundary")
+        try:
+            fd = os.open("/control/request.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as f:
+                raw = f.read(1025)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            raw = b""
+        # Never parse an instruction, a path, or even a number from the file.
+        # The only accepted bytes are reconstructed from the sealed contract.
+        expected = {
+            "run_id": self.key["run_id"],
+            "plan_hash": self.key["plan_hash"],
+            "seq": 1,
+            "action": self.online["action"],
+            "candidate_id": self.online["candidate_id"],
+            "valid_until_update": self.online["valid_until_update"],
+        }
+        self.received = True
+        matches = raw == encode(expected).encode()
+        expired = self.update > expected["valid_until_update"]
+        self.ack = {
+            "seq": 1 if matches else None,
+            "after_update": self.update,
+            "applied_update": None,
+            "reason": "mismatch" if not matches else "expired" if expired else None,
+        }
+        if not matches:
+            self.ack["request_hash"] = hashlib.sha256(raw).hexdigest()
+        if not matches or expired:
+            return False
+        self.ack["applied_update"] = self.update if save else self.update + 1
+        if not save:
+            self.changed_after = self.update
+            self.micro, self.accum = self.online["pair"]
+        return save
 
     def fail(self, error):
         # An OOM exception class can be shared by CPU and CUDA allocators.
@@ -313,6 +407,8 @@ class Journal:
             "failure": failure,
             "checkpoint_manifest": self.manifest,
         }
+        if self.changed_after is not None and self.update > self.changed_after:
+            report["segments"] = self.segments(self.update)
         publish(self.out / "airm-report.json", report)
 
 
@@ -353,7 +449,7 @@ def progress(j, order, update, units):
         "tokens": units,
         "scaler": None,
         "pending_gradients": 0,
-        "segments": [{"start": 1, "end": update, "pair": j.config["pair"]}],
+        "segments": j.segments(update),
     }
 
 
@@ -513,9 +609,12 @@ def train(journal, torch, np):
             ema.mul_(0.99).add_(w, alpha=0.01)
         w.grad = None
         j.emit("warmup" if step == 0 else "update", count, width, samples, value)
-        if j.checkpoint and j.update in (total, j.checkpoint["pause_at"]):
+        pause = bool(j.checkpoint and j.checkpoint["pause_at"] == j.update)
+        if j.online and j.update < total:
+            pause = j.boundary(w)
+        if j.checkpoint and (j.update == total or pause):
             save_checkpoint(j, order, w, velocity, ema, rng, numpy, np)
-            if j.checkpoint["pause_at"] == j.update:
+            if pause:
                 j.finish(None, status="checkpoint_exit")
                 sync_directory(j.out)
                 raise SystemExit(75)

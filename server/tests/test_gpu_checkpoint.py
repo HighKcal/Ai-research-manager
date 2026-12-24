@@ -7,7 +7,7 @@ from airm.common import Problem, decode, digest, encode, fingerprint, uid
 from tests.test_gpu_reports import example_row, simulated_report
 
 
-def paused(out):
+def checkpoint_row():
     r = example_row()
     p = r["plan"]
     p["parameters"]["phase"] = "train"
@@ -30,6 +30,11 @@ def paused(out):
         },
     )
     r.update(plan_hash=fingerprint(p), exit_code=75, signal=None)
+    return r
+
+
+def paused(out):
+    r = checkpoint_row()
     simulated_report(r, out)
     return r
 

@@ -13,12 +13,12 @@ import struct
 from collections import Counter
 from pathlib import Path
 
-from . import gpu_checkpoint, gpu_failures
+from . import gpu_boundary, gpu_checkpoint, gpu_failures
 from .common import Problem, Record, decode, digest, encode, fingerprint, require
 from .files import beneath, read_fd, root_handle
 
 ADAPTER = "masked-linear-v1"
-ENTRY_HASH = "289e9a97ea59eb1e7ee62228b2c15f6293b575619152640253014a85bfe43fde"
+ENTRY_HASH = "d824146710ccf42201d65411ff85d1fb8f9d50464ff0699996b33d32d9fe07ef"
 REPORT = "airm-training-v1"
 MAX_REPORT = 256 * 1024
 MAX_ROW = 16 * 1024
@@ -55,6 +55,7 @@ def spec(row: Record) -> Record:
         "pair": [values["mb"], values["ga"]],
         "report": REPORT,
         **gpu_checkpoint.spec(tag, row["run_id"]),
+        **gpu_boundary.spec(row),
     }
 
 
@@ -212,7 +213,7 @@ def check(row: Record, out: Path, files: Record) -> Record:
     source = cp["restore"] if cp else None
     offset = source["next_update"] - 1 if source else 0
     pause_at = cp["pause_at"] if cp else None
-    count = 3 if purpose == "probe" else (pause_at or 10)
+    receipt = gpu_boundary.Receipt(row, out.parent, params) if "online" in params else None
     require(
         pair[0] * pair[1] == 16
         and pair[0] > 0
@@ -224,6 +225,9 @@ def check(row: Record, out: Path, files: Record) -> Record:
         raw = sealed(root, files, "airm-steps.jsonl", MAX_STEPS * MAX_ROW)
         failed = report["status"] == "failed"
         paused = report["status"] == "checkpoint_exit"
+        if paused and receipt and receipt.save:
+            pause_at = gpu_checkpoint.PAUSE
+        count = 3 if purpose == "probe" else (pause_at or 10)
         require(
             (failed or paused == bool(pause_at))
             and (not paused or row["exit_code"] == gpu_checkpoint.EXIT and row["signal"] is None),
@@ -294,6 +298,9 @@ def check(row: Record, out: Path, files: Record) -> Record:
     for seq, (line, phase) in enumerate(zip(rows, phases, strict=True), start=1):
         require(0 < len(line) < MAX_ROW, "gpu_line")
         step = decode(line)
+        control = receipt.step(step, phase, update, paused) if receipt else {}
+        if receipt and receipt.split is not None:
+            pair = receipt.target["pair"]
         a, r = allocation(step, cuda)
         if a is not None and r is not None:
             allocated = max(allocated or 0, a)
@@ -323,6 +330,7 @@ def check(row: Record, out: Path, files: Record) -> Record:
             if phase == "validation":
                 width, units = 16, 256
         expected = identity | {
+            **control,
             "seq": seq,
             "phase": phase,
             "update": update,
@@ -364,7 +372,10 @@ def check(row: Record, out: Path, files: Record) -> Record:
             saved=saved,
             metrics=not (failed or paused or purpose == "probe"),
         )
+    outcome = receipt.finish(paused) if receipt else None
+    segments = receipt.segments(update) if receipt else {}
     expected = identity | {
+        **segments,
         "model_hash": fingerprint(model) if saved else None,
         "purpose": purpose,
         "actual_config": config,
@@ -397,6 +408,8 @@ def check(row: Record, out: Path, files: Record) -> Record:
         "report_hash": files["airm-report.json"]["sha256"],
         "steps_hash": files["airm-steps.jsonl"]["sha256"],
     }
+    if outcome:
+        result.update(control=outcome, **segments)
     if checkpoint:
         result.update(checkpoint=checkpoint, first_update=offset + 1)
     if failed:
@@ -428,12 +441,21 @@ def collect(row: Record, folder: Path, data: Record) -> Record:
         require(tag["level"] != "L1", "internal_unverified")
         if probe:
             require("metrics.json" not in data["files"], "gpu_probe_result")
-        result = check(row, folder / "out", data["files"])
+        result: Record = check(row, folder / "out", data["files"])
     except INVALID as exc:
         result = {
             "status": "unverified",
             "reason": exc.code if isinstance(exc, Problem) else "gpu_report",
         }
+        if "online" in tag:
+            try:
+                raw = gpu_boundary.read(folder)
+                result["control"] = {
+                    "state": "unknown",
+                    "request_hash": digest(raw) if raw is not None else None,
+                }
+            except INVALID:
+                result["control"] = {"state": "unknown"}
     if probe:
         data.update(collection=None, metrics=None, collection_reason=None)
     return result
@@ -444,6 +466,8 @@ def attach(row: Record, observation: Record, report: Record):
     details = observation["details"]
     if observation["quality"] != "complete" and report["status"] in ("verified", "checkpoint_exit"):
         report.update(status="unverified", reason="gpu_samples")
+    if "online" in tag:
+        gpu_boundary.qualify(row, observation, report)
     details["report"] = report
     if tag["purpose"] == "probe":
         details["probe_status"] = (
