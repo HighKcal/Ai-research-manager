@@ -7,6 +7,7 @@ from . import desktop, devices, jobs, research
 from . import gpu_planner as planner
 from . import gpu_plans as plans
 from . import gpu_profiles as profiles
+from . import gpu_recovery as recovery
 from . import gpu_selection as selection
 from .common import Problem, Record, boot_id, encode, fingerprint, now, require, uid
 from .db import DB, Store, all_rows, control, event, expect, one
@@ -34,8 +35,24 @@ def check_cost(plan: Record, prior: list[Record], picked: Record):
         "gpu_exhausted",
         409,
     )
+    retry = purpose == "retry"
+    recovery.check_link(prior, picked)
+    if retry:
+        require(
+            prior
+            and prior[-1]["purpose"] == "train"
+            and prior[-1]["verdict"] == "failed"
+            and p["mode"] == "auto"
+            and p["max_extra_runs"] == 1
+            and p["reuse"] == "from_start",
+            "gpu_exhausted",
+            409,
+        )
     require(
-        all(a["purpose"] == "probe" and a["verdict"] == "passed" for a in prior),
+        all(
+            a["purpose"] == "probe" and (a["verdict"] == "passed" or a.get("recovery"))
+            for a in (prior[:-1] if retry else prior)
+        ),
         "gpu_exhausted",
         409,
     )
@@ -54,12 +71,15 @@ def check_cost(plan: Record, prior: list[Record], picked: Record):
         )
     else:
         require(
-            purpose == "train"
+            purpose in ("train", "retry")
             and (
                 p["mode"] == "reproduce"
                 or picked["prediction"]["reusable"]
                 or any(
-                    a["candidate_hash"] == picked["candidate_id"]
+                    a["purpose"] == "probe"
+                    and a["verdict"] == "passed"
+                    and a["candidate_hash"] == picked["candidate_id"]
+                    and a["selection"]["history_key"] == picked["history_key"]
                     and a["run_id"] == picked["prediction"].get("probe_id")
                     for a in prior
                 )
@@ -118,7 +138,9 @@ def build(
         "prediction_hash": fingerprint(picked),
         "level": profile.level,
     }
-    return {"plan": plan | {"gpu": tag}, "baseline_id": c.baseline, "retry_of": None}
+    predecessor = picked.get("recovery", {}).get("failures")
+    retry_of = predecessor[-1] if predecessor and purpose in ("probe", "retry") else None
+    return {"plan": plan | {"gpu": tag}, "baseline_id": c.baseline, "retry_of": retry_of}
 
 
 def binding(db: DB, row: Record) -> Record | None:
@@ -140,10 +162,12 @@ def binding(db: DB, row: Record) -> Record | None:
         "gpu_consent",
         409,
     )
-    prior = plans.attempts(db, a["gpu_plan_id"])
+    prior = outcomes(db, a["gpu_plan_id"])
     require(len(prior) == a["ordinal"] and prior[-1]["run_id"] == row["run_id"], "gpu_attempt", 409)
     picked = a["selection"]
     check_cost(parent, prior[:-1], picked)
+    recovery.verify_stamp(db, prior[:-1], picked)
+    recovery.check_link(prior[:-1], picked, issued_ms=a["issued_at"], issued_ns=a["issued_mono_ns"])
     if a["purpose"] == "probe":
         require(
             picked["timeout_s"] * 1000 <= selection.remaining_ms(parent["policy"], prior),
@@ -187,6 +211,7 @@ def check_start(db: DB, row: Record, reading: Record | None):
     require(
         0 <= time.monotonic_ns() - reading["observed_ns"] <= desktop.MAX_GAP * 10**9
         and reading["uuid"] == grant["gpu_uuid"]
+        and reading.get("total_bytes") == picked["budget"]["total_b"]
         and reading["driver"] == picked["driver"]
         and reading.get("source", "measured") == picked["budget"]["source"],
         "gpu_unverified",
@@ -196,6 +221,11 @@ def check_start(db: DB, row: Record, reading: Record | None):
         low = reading["window"]["min_free_bytes"]
         require(type(low) is int and 0 <= low <= reading["free_bytes"], "gpu_unverified", 409)
         reading = reading | {"free_bytes": low}
+    require(
+        reading["free_bytes"] >= picked.get("recovery", {}).get("free_required_b", 0),
+        "gpu_external_wait",
+        409,
+    )
     selection.capacity(
         planner.budget(reading, row["plan"], parent["policy"]["headroom_mib"]), picked["required_b"]
     )
@@ -218,8 +248,9 @@ def issue(db: DB, plan: Record, picked: Record, env: Record):
         409,
     )
     ctx = plans.validate(db, current)
-    prior = plans.attempts(db, current["gpu_plan_id"])
+    prior = outcomes(db, current["gpu_plan_id"])
     check_cost(current, prior, picked)
+    recovery.verify_stamp(db, prior, picked)
     ordinal = len(prior) + 1
     entry = build(ctx, current, picked, ordinal, env)
     rid = uid()
@@ -231,6 +262,9 @@ def issue(db: DB, plan: Record, picked: Record, env: Record):
         [entry | {"run_id": rid}],
     )
     prediction_hash = fingerprint(picked)
+    issued_ms, issued_ns = now(), time.monotonic_ns()
+    require(not plans.expired(current, issued_ms, issued_ns), "gpu_expired", 409)
+    recovery.check_link(prior, picked, issued_ms=issued_ms, issued_ns=issued_ns)
     db.execute(
         "INSERT INTO gpu_attempts(gpu_plan_id,ordinal,project_id,run_id,purpose,candidate_hash,"
         "prediction_hash,selection_json,issued_at,issued_mono_ns) VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -243,8 +277,8 @@ def issue(db: DB, plan: Record, picked: Record, env: Record):
             picked["candidate_id"],
             prediction_hash,
             encode(picked),
-            now(),
-            time.monotonic_ns(),
+            issued_ms,
+            issued_ns,
         ),
     )
     plans.change(
@@ -262,15 +296,45 @@ def issue(db: DB, plan: Record, picked: Record, env: Record):
     return rid
 
 
+def intact(parent: Record, a: Record, obs: Record | None) -> bool:
+    if a.get("result_hash") is not None:
+        return bool(obs and fingerprint(obs) == a["result_hash"])
+    return not (
+        parent["grant"].get("seal_observation")
+        and (obs is not None or (a["started_at"] and a["ended_at"]))
+    )
+
+
 def outcomes(db: DB, key: str) -> list[Record]:
     rows = plans.attempts(db, key)
+    parent = plans.get(db, key)
     for a in rows:
         if a["processed_at"] is None:
             continue
         obs = db.execute(
-            "SELECT run_peak_b,details_json,source FROM gpu_observations WHERE run_id=?",
+            "SELECT * FROM gpu_observations WHERE run_id=?",
             (a["run_id"],),
         ).fetchone()
+        require(intact(parent, a, obs), "gpu_recovery_proof", 409)
+        if a["verdict"] == "failed":
+            a["recovery"] = recovery.recorded(db, parent, a)
+        elif a["verdict"] == "passed":
+            require(obs, "gpu_probe_changed", 409)
+            a["support"] = recovery.probe_proof(a, obs)
+            if parent["policy"]["reuse"] != "none":
+                detail = one(
+                    db,
+                    "SELECT detail_json FROM gpu_plan_history WHERE gpu_plan_id=? AND state='pending' AND json_extract(detail_json,'$.run_id')=? AND json_extract(detail_json,'$.verdict')='passed'",
+                    key,
+                    a["run_id"],
+                    code="gpu_probe_changed",
+                    status=409,
+                )["detail"]
+                require(
+                    detail.get("support_hash") == fingerprint(a["support"]),
+                    "gpu_probe_changed",
+                    409,
+                )
         if obs:
             info = obs["details"].get("report") or {}
             a["outcome"] = {
@@ -312,7 +376,7 @@ def process(db: DB, *, stopped_only: bool = False):
     for a in all_rows(
         db,
         "SELECT a.*,r.state,r.collection,r.reason,r.unit,r.released_at,r.cleaned_at,"
-        "r.unit_result_json,r.boot,r.consumed_at,o.details_json,o.quality FROM gpu_attempts a "
+        "r.unit_result_json,r.boot,r.consumed_at,r.started_at,r.ended_at,o.details_json,o.quality FROM gpu_attempts a "
         "JOIN runs r USING(run_id,project_id) LEFT JOIN gpu_observations o USING(run_id) "
         "WHERE a.processed_at IS NULL AND r.state IN ('succeeded','failed','cancelled','skipped','interrupted')",
     ):
@@ -328,11 +392,14 @@ def process(db: DB, *, stopped_only: bool = False):
             )
         ):
             continue
-        verdict = assess(a, parent)
+        obs = db.execute("SELECT * FROM gpu_observations WHERE run_id=?", (a["run_id"],)).fetchone()
+        valid = intact(parent, a, obs)
+        verdict = assess(a, parent) if valid else "unverified"
+        a["processed_at"] = now()
         require(
             db.execute(
                 "UPDATE gpu_attempts SET processed_at=?,verdict=? WHERE run_id=? AND processed_at IS NULL",
-                (now(), verdict, a["run_id"]),
+                (a["processed_at"], verdict, a["run_id"]),
             ).rowcount
             == 1,
             "stale",
@@ -345,8 +412,17 @@ def process(db: DB, *, stopped_only: bool = False):
             continue
         require(parent["state"] == "active", "gpu_state", 409)
         reason = None
-        if verdict == "passed":
+        detail: Record = {"run_id": a["run_id"], "verdict": verdict}
+        if not valid:
+            next_state = "review"
+            reason = "gpu_recovery_proof"
+        elif verdict == "passed":
             next_state = "pending"
+            if parent["policy"]["reuse"] != "none":
+                assert obs is not None
+                detail["support_hash"] = fingerprint(
+                    recovery.probe_proof(a | {"verdict": verdict}, obs)
+                )
         elif verdict == "completed":
             next_state = "completed"
         else:
@@ -356,9 +432,15 @@ def process(db: DB, *, stopped_only: bool = False):
                 or ((a.get("details") or {}).get("report") or {}).get("reason")
                 or "gpu_unverified"
             )
-        plans.change(
-            db, parent, next_state, reason, detail={"run_id": a["run_id"], "verdict": verdict}
-        )
+            if verdict == "failed" and recovery.eligible(parent, a, a.get("details") or {}):
+                try:
+                    detail["recovery"] = recovery.receipt(db, parent, a, time.monotonic_ns())
+                except Problem, KeyError, ValueError, TypeError:
+                    reason = "gpu_recovery_proof"
+                else:
+                    next_state = "pending"
+                    reason = "gpu_cooling"
+        plans.change(db, parent, next_state, reason, detail=detail)
 
 
 def verified_context(store: Store, ctx: profiles.Context, plan: Record) -> Record:
@@ -401,6 +483,7 @@ class Dispatch:
         self.store = store
         self.stopping = stopping or (lambda: False)
         self.windows: dict[str, list[Record]] = {}
+        self.proofs: dict[str, str | None] = {}
 
     def sample(self, key: str, plan: Record) -> Record | None:
         try:
@@ -465,6 +548,7 @@ class Dispatch:
             )
         live = {p["gpu_plan_id"] for p in queue}
         self.windows = {k: v for k, v in self.windows.items() if k in live}
+        self.proofs = {k: v for k, v in self.proofs.items() if k in self.windows}
         for plan in queue:
             if self.stopping():
                 return
@@ -476,7 +560,10 @@ class Dispatch:
                 # Long reads must precede the short device window. A fresh
                 # plan/context is loaded every tick, and reserve + consume
                 # still rehash the actual inputs outside the writer lock.
+                recovery.enforce_delay(previous)
                 window = self.windows.get(key)
+                if not window and recovery.recovered(previous):
+                    self.proofs[key] = recovery.verify_files(self.store, previous)
                 if window and not 0 <= time.monotonic_ns() - window[0]["stamp"] <= 3 * 10**9:
                     raise Problem(409, "gpu_sampling")
                 env = (
@@ -504,6 +591,8 @@ class Dispatch:
                 with self.store.tx() as db:
                     view = view_for(db, ctx, env, gpu, host)
                 picked = selection.select(plan, view, previous, gpu)
+                if recovery.recovered(previous):
+                    picked["recovery_stamp"] = self.proofs.get(key)
                 with self.store.tx(True) as db:
                     if self.stopping() or control(db)["paused"] or jobs.slot(db)["run_id"]:
                         return
@@ -561,6 +650,7 @@ def check_attempts(db: DB, parent: Record, profile: Record, history: list[Record
         picked = item["selection"]
         require(
             item["ordinal"] == index == ev.get("ordinal")
+            and plans.within_term(parent, item["issued_at"], item["issued_mono_ns"])
             and run["run_id"] == ev.get("run_id")
             and item["prediction_hash"] == ev.get("prediction_hash") == fingerprint(picked)
             and item["candidate_hash"] == picked["candidate_id"]
@@ -570,6 +660,12 @@ def check_attempts(db: DB, parent: Record, profile: Record, history: list[Record
             and run["revision_id"] == parent["revision_id"],
             "archive_gpu_attempt",
             409,
+        )
+        recovery.check_link(
+            prior[: index - 1],
+            picked,
+            issued_ms=item["issued_at"],
+            issued_ns=item["issued_mono_ns"],
         )
         entry = build(ctx, parent, picked, index, run["plan"]["environment"])
         require(
@@ -583,11 +679,20 @@ def check_attempts(db: DB, parent: Record, profile: Record, history: list[Record
             409,
         )
         obs = db.execute(
-            "SELECT details_json,quality FROM gpu_observations WHERE run_id=?", (run["run_id"],)
+            "SELECT * FROM gpu_observations WHERE run_id=?", (run["run_id"],)
         ).fetchone()
+        require(intact(parent, item, obs), "archive_gpu_report", 409)
         if item["processed_at"] is not None:
             verdict = assess(item | (obs or {"quality": None, "details": {}}), parent)
             expected = {"passed": "pending", "completed": "completed"}.get(verdict, "review")
+            if follow and "recovery" in follow["detail"]:
+                require(
+                    verdict == "failed" and follow["state"] == "pending", "archive_gpu_attempt", 409
+                )
+                proof = follow["detail"]["recovery"]
+                recovery.check_receipt(db, parent, item, proof)
+                item["recovery"] = proof
+                expected = "pending"
             require(
                 run["state"] in jobs.TERMINAL
                 and item["verdict"] == verdict
@@ -623,5 +728,13 @@ def check_attempts(db: DB, parent: Record, profile: Record, history: list[Record
                         (run["run_id"], name, report[k]),
                     ).fetchone(),
                     "archive_gpu_report",
+                    409,
+                )
+        if item["verdict"] == "passed":
+            item["support"] = recovery.probe_proof(item, obs)
+            if parent["policy"]["reuse"] != "none" and follow and follow["state"] != "stopped":
+                require(
+                    follow["detail"].get("support_hash") == fingerprint(item["support"]),
+                    "archive_gpu_attempt",
                     409,
                 )

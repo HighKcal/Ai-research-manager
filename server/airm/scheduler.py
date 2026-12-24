@@ -246,8 +246,7 @@ def finalize(store: Store, row: Record, evidence: Record):
     # Discard stale callbacks before sealing files or rescanning a long trace.
     with store.tx() as db:
         expect(owned(db, key, row["token"]), row["version"])
-        tag = row["plan"].get("gpu")
-        headroom = gpu_plans.get(db, tag["gpu_plan_id"])["policy"]["headroom_mib"] if tag else 768
+        headroom = gpu_profile.margin(db, row)
     folder = store.root / "runs" / key
     changes = read_evidence(folder, row)
     guard = changes.pop("reason", None)
@@ -610,6 +609,8 @@ class Scheduler:
                     "profile_changed",
                     "gpu_limit",
                     "gpu_consent",
+                    "gpu_recovery_proof",
+                    "gpu_probe_changed",
                 ):
                     with self.store.tx(True) as db:
                         current = run_row(db, r["run_id"])

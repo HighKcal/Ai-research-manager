@@ -245,6 +245,7 @@ def detail_row(db: DB, root: Path, key: str, history: bool, project_id: str | No
     return {
         **r,
         "gpu_summary": summary,
+        "gpu_headroom_mib": gpu_profile.margin(db, r) if gpu_profile.eligible(r) else None,
         "gpu_choice": gpu_profiles.choice_for(db, key),
         "probe_status": ((summary or {}).get("details") or {}).get("probe_status"),
         "resource_source": gpu_profile.origin(r) if gpu_profile.eligible(r) else None,
@@ -289,7 +290,14 @@ def detail(key: str, api: Api, history: bool = False, project_id: str | None = N
         # A normal transition during polling should not lock the UI.
         result = api.read(view)
         resources = []
-    return result | {"resources": resources, "resource_error": issue}
+    pressure = None
+    headroom = result.pop("gpu_headroom_mib", None)
+    if headroom is not None and resources and result["state"] == "running":
+        try:
+            pressure = gpu_profile.recent_pressure(resources, headroom)
+        except Problem, KeyError, TypeError, ValueError:
+            issue = "resource_mismatch"
+    return result | {"resources": resources, "resource_error": issue, "recent_pressure": pressure}
 
 
 @router.get("/runs/{key}/log")

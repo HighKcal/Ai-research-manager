@@ -6,7 +6,7 @@ from collections import Counter
 from pathlib import Path
 from typing import BinaryIO
 
-from .common import Problem, Record, decode, encode, now, require
+from .common import Problem, Record, decode, encode, fingerprint, now, require
 from .db import DB
 from .files import beneath, root_handle
 from .gpu_failures import MIB, Pressure
@@ -314,6 +314,28 @@ def eligible(row: Record) -> bool:
     return bool(row["device"] == "gpu" and row["plan"].get("research"))
 
 
+def margin(db: DB, row: Record) -> int:
+    from . import gpu_plans
+
+    tag = row["plan"].get("gpu")
+    return gpu_plans.get(db, tag["gpu_plan_id"])["policy"]["headroom_mib"] if tag else 768
+
+
+def recent_pressure(samples: list[Record], headroom_mib: int) -> Record:
+    """A display hint for a live run, based on the checked tail only."""
+    trend = Pressure(headroom_mib * MIB)
+    for item in samples:
+        gpu = item["gpu"]
+        amount = _amount(item)
+        valid = amount is not None and not item["errors"]
+        external = gpu.get("external_vram_bytes")
+        trend.feed(
+            gpu.get("free_bytes") if valid else None,
+            number(external, gpu["total_bytes"]) if valid and external is not None else None,
+        )
+    return trend.summary()
+
+
 def observe(folder: Path, row: Record, expected=None, *, headroom_mib: int = 768) -> Record:
     actual = row.get("actual") or {}
     device = actual.get("device", {})
@@ -395,9 +417,46 @@ def save(db: DB, row: Record, result: Record):
         ),
     )
 
+    if row["plan"].get("gpu"):
+        require(
+            db.execute(
+                "UPDATE gpu_attempts SET result_hash=? WHERE run_id=? AND result_hash IS NULL AND processed_at IS NULL",
+                (fingerprint(raw_observation(db, row["run_id"])), row["run_id"]),
+            ).rowcount
+            == 1,
+            "gpu_attempt",
+            409,
+        )
+
+
+def raw_observation(db: DB, key: str) -> Record | None:
+    return db.execute("SELECT * FROM gpu_observations WHERE run_id=?", (key,)).fetchone()
+
 
 def stored(db: DB, key: str) -> Record | None:
-    return db.execute("SELECT * FROM gpu_observations WHERE run_id=?", (key,)).fetchone()
+    """A damaged attempt must not poison a whole screen or become observed history."""
+    obs = raw_observation(db, key)
+    seal = db.execute(
+        "SELECT a.result_hash,p.grant_json,r.started_at,r.ended_at,r.released_at FROM gpu_attempts a "
+        "JOIN gpu_plans p USING(gpu_plan_id,project_id) JOIN runs r USING(run_id,project_id) "
+        "WHERE a.run_id=?",
+        (key,),
+    ).fetchone()
+    if (
+        seal
+        and (
+            seal["result_hash"] is not None
+            or (
+                seal["grant"].get("seal_observation")
+                and seal["released_at"]
+                and seal["started_at"]
+                and seal["ended_at"]
+            )
+        )
+        and (not obs or fingerprint(obs) != seal["result_hash"])
+    ):
+        return empty("gpu_integrity", "invalid") | {"source": "unknown"}
+    return obs
 
 
 def public(result: Record) -> Record:

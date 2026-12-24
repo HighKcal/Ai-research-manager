@@ -382,3 +382,27 @@ runpy.run_path(sys.argv[0],run_name='__main__')
     assert fault["phase"] == "load" and fault["seq"] == 1 and report["status"] == "failed"
     assert (fault["code"] == "cuda_out_of_memory") == confirmed
     assert payload not in encode(report)
+
+
+def test_t16_running_warning_uses_the_accepted_margin_without_stopping(lab, monkeypatch):
+    rig = Rig(lab, monkeypatch, {"mode": "reproduce", "headroom_mib": 1152})
+    observed = []
+
+    def inspect(row, out, end, samples):
+        path = out.parent / "resources.jsonl"
+        with path.open("x") as f:
+            for i, sample in enumerate(samples):
+                sample["gpu"].update(free_bytes=(1100 if i < 3 else 1410) * MIB)
+                f.write(encode(sample) + "\n")
+                f.flush()
+                value = lab.pc.get("/runs/" + row["run_id"])
+                assert value["state"] == "running"
+                observed.append(value["recent_pressure"])
+        path.unlink()
+
+    rig.damage = inspect
+    assert rig.run()["state"] == "completed"
+    assert [p["active"] for p in observed] == [False, False, True, True, True, False]
+    final = lab.pc.get("/runs/" + rig.starts[0])
+    assert not final.get("recent_pressure")
+    assert final["gpu_summary"]["details"]["pressure"]["episodes"] == 1

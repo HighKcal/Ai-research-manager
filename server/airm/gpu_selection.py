@@ -3,6 +3,7 @@
 import time
 
 from . import gpu_planner as planner
+from . import gpu_recovery as recovery
 from .common import Problem, Record, now, require
 
 WAITING = {
@@ -14,6 +15,7 @@ WAITING = {
     "ram_capacity",
     "disk_capacity",
     "gpu_cooling",
+    "gpu_external_wait",
     "gpu_sampling",
     "low_space",
 }
@@ -82,8 +84,13 @@ def select(plan: Record, view: Record, attempts: list[Record], gpu: Record) -> R
     waiting = False
     prev_peak = largest = 0
     growing = True
+    bad = recovery.recovered(attempts)
+    limit = min((a["selection"]["pair"][0] for a in bad), default=None)
+    retry = bool(attempts and attempts[-1]["purpose"] == "train")
     tried = {a["candidate_hash"]: a for a in attempts if a["purpose"] == "probe"}
     for c in candidates:
+        if limit is not None and c["pair"][0] >= limit:
+            continue
         c = c.copy()
         pred = c["prediction"]
         if policy["mode"] == "reproduce" and not pred["reusable"]:
@@ -129,9 +136,13 @@ def select(plan: Record, view: Record, attempts: list[Record], gpu: Record) -> R
         if options:
             # Start with an observed candidate when one exists, then expand one step.
             known = [c for c in options if c["prediction"]["ids"]]
-            best = (known if not tried and known else options)[0]
+            best = (
+                options[(len(options) - 1) // 2]
+                if limit is not None
+                else (known if not tried and known else options)[0]
+            )
             timeout = remaining
-    purpose = "probe" if best else "train"
+    purpose = "probe" if best else "retry" if retry else "train"
     if best is None:
         micro = next(
             (c["pair"][0] for c in candidates if not c["differences"]), grant["original_micro"]
@@ -158,6 +169,7 @@ def select(plan: Record, view: Record, attempts: list[Record], gpu: Record) -> R
     speed = best["prediction"]["throughput"]
     return {
         "purpose": purpose,
+        **recovery.link(attempts, gpu),
         "candidate_id": best["candidate_id"],
         "pair": best["pair"],
         "history_key": best["history_key"],
@@ -173,7 +185,11 @@ def select(plan: Record, view: Record, attempts: list[Record], gpu: Record) -> R
         "monotone": growing,
         "estimated_s": estimate_time(plan, best, attempts),
         "reason": (
-            "probe_next"
+            "gpu_smaller_retry"
+            if retry
+            else "probe_smaller"
+            if purpose == "probe" and bad
+            else "probe_next"
             if purpose == "probe"
             else "fixed"
             if policy["mode"] == "reproduce"

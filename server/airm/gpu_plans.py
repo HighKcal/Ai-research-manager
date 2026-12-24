@@ -179,16 +179,18 @@ def stop_all(db: DB, reason: str, *, profile: str | None = None, device: str | N
         stop(db, plan, reason)
 
 
+def within_term(plan: Record, stamp: int, mono: int) -> bool:
+    return (
+        (plan["accepted_at"] or plan["created_at"]) <= stamp < plan["expires_at"]
+        and mono >= (plan["accepted_mono_ns"] or plan["created_mono_ns"])
+        and mono - plan["created_mono_ns"] < plan["policy"]["valid_for_s"] * 10**9
+    )
+
+
 def expired(plan: Record, stamp: int | None = None, mono: int | None = None) -> bool:
     stamp = now() if stamp is None else stamp
     mono = time.monotonic_ns() if mono is None else mono
-    return (
-        plan["created_boot"] != boot_id()
-        or stamp < (plan["accepted_at"] or plan["created_at"])
-        or mono < (plan["accepted_mono_ns"] or plan["created_mono_ns"])
-        or stamp >= plan["expires_at"]
-        or mono - plan["created_mono_ns"] >= plan["policy"]["valid_for_s"] * 10**9
-    )
+    return plan["created_boot"] != boot_id() or not within_term(plan, stamp, mono)
 
 
 def expire(db: DB):
@@ -297,10 +299,7 @@ def instrumented(ctx: profiles.Context, profile: planner.Profile):
 def grant(ctx: profiles.Context, view: Record) -> Record:
     pol = ctx.policy
     require(
-        pol.mode in ("auto", "reproduce")
-        and not pol.max_extra_runs
-        and not pol.online_change
-        and pol.advice == "off",
+        pol.mode in ("auto", "reproduce") and not pol.online_change and pol.advice == "off",
         "gpu_mode",
     )
     require(ctx.profile and view["candidates"], "gpu_candidates")
@@ -308,6 +307,15 @@ def grant(ctx: profiles.Context, view: Record) -> Record:
     profile = planner.Profile.model_validate(ctx.profile["spec"])
     if profile.level != "L1" or pol.mode == "auto":
         instrumented(ctx, profile)
+    if pol.max_extra_runs:
+        require(
+            pol.mode == "auto"
+            and pol.max_extra_runs == 1
+            and pol.reuse == "from_start"
+            and profile.restart == "from_start"
+            and len(view["pairs"]) > 1,
+            "gpu_reuse",
+        )
     if pol.mode == "reproduce":
         require(
             view["limits"]["min_vram_mib"] or view["candidates"][0]["prediction"]["reusable"],
@@ -340,6 +348,7 @@ def grant(ctx: profiles.Context, view: Record) -> Record:
         ],
         "evaluation": ctx.project["spec"]["evaluation"],
         "max_starts": pol.max_probes + 1 + pol.max_extra_runs,
+        "seal_observation": True,
     }
 
 
@@ -704,6 +713,7 @@ def check_records(db: DB):
 
 def accounting(db: DB, plan: Record, rows: list[Record]) -> Record:
     """Show failed work, preparation, pauses and cleanup in addition to train duration."""
+    from . import gpu_profile
     from .gpu_selection import remaining_ms
 
     duration = {"probe": 0.0, "failed_main": 0.0, "successful_main": 0.0}
@@ -711,12 +721,9 @@ def accounting(db: DB, plan: Record, rows: list[Record]) -> Record:
     phases = {"prepare_ms": 0, "cleanup_ms": 0}
     missing = {"prepare_ms": 0, "cleanup_ms": 0}
     for row in rows:
-        measure = db.execute(
-            "SELECT source,quality,run_peak_b,details_json FROM gpu_observations WHERE run_id=?",
-            (row["run_id"],),
-        ).fetchone()
-        d = measure["details"] if measure else {}
-        report = d.get("report") or {}
+        measure = gpu_profile.stored(db, row["run_id"])
+        d = measure["details"] if measure and isinstance(measure["details"], dict) else {}
+        report = d["report"] if isinstance(d.get("report"), dict) else {}
         upper = row["selection"]["prediction"]["upper_b"]
         actual = (
             max(measure["run_peak_b"] or 0, report["reserved_b"])
@@ -733,6 +740,8 @@ def accounting(db: DB, plan: Record, rows: list[Record]) -> Record:
             "throughput": report.get("throughput"),
             "probe_status": d.get("probe_status"),
             "report_status": report.get("status"),
+            "failure": d.get("failure"),
+            "pressure": d.get("pressure"),
         }
         if row["started_at"] and d.get("duration_ms") is not None:
             category = (

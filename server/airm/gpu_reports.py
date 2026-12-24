@@ -18,7 +18,7 @@ from .common import Problem, Record, decode, digest, encode, fingerprint, requir
 from .files import beneath, read_fd, root_handle
 
 ADAPTER = "masked-linear-v1"
-ENTRY_HASH = "fcf2f5f01037c5ce7cde68d07f63183ad61f4276676124eac0b6a7e56bd507fa"
+ENTRY_HASH = "056b2629ed9ceb755fa8c83113c94a95e1d5120fa20fa70d894dc664f5956a33"
 REPORT = "airm-training-v1"
 MAX_REPORT = 256 * 1024
 MAX_ROW = 16 * 1024
@@ -40,7 +40,7 @@ def spec(row: Record) -> Record:
     values = plan["parameters"]
     tag = plan["gpu"]
     require(
-        tag["purpose"] in ("probe", "train")
+        tag["purpose"] in ("probe", "train", "retry")
         and type(tag["ordinal"]) is int
         and tag["ordinal"] >= 1
         and all(type(values[k]) is int and values[k] >= 1 for k in ("mb", "ga"))

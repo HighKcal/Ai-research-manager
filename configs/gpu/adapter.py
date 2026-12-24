@@ -53,7 +53,7 @@ def arguments():
         or spec["pair"] != [opt.mb, opt.ga]
         or not (opt.mb > 0 and opt.mb * opt.ga == 16)
         or (spec["purpose"] == "probe") != (opt.phase == "probe")
-        or spec["purpose"] not in {"probe", "train"}
+        or spec["purpose"] not in {"probe", "train", "retry"}
     ):
         parser.error("attempt does not match the registered recipe")
     return spec

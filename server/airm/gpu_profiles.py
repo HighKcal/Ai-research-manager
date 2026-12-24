@@ -8,7 +8,7 @@ from pathlib import Path
 from fastapi import APIRouter
 from pydantic import Field
 
-from . import devices, jobs, research
+from . import devices, gpu_profile, jobs, research
 from . import gpu_planner as planner
 from .access import Api, Id, Write
 from .catalog import Input, capture, project
@@ -414,7 +414,11 @@ def observations(db: DB, ctx: Context, gpu: Record, keys: set[str]) -> dict[str,
             or row["source"] == "simulated"
         ):
             continue
-        if row["source"] != "measured" or row["quality"] != "complete":
+        if (
+            row["source"] != "measured"
+            or row["quality"] != "complete"
+            or (gpu_profile.stored(db, row["run_id"]) or {}).get("quality") != "complete"
+        ):
             row = row | {
                 "source": "measured",
                 "details": actual,

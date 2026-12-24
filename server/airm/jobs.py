@@ -31,6 +31,7 @@ DEVICE_HOLDS = {
     "training_expired",
     "gpu_load",
     "ram_capacity",
+    "gpu_external_wait",
     "disk_capacity",
 }
 
@@ -386,17 +387,20 @@ def input_evidence(manifest: Record) -> Record:
 
 
 def verify_sources(store: Store, row: Record) -> Record:
-    from .gpu_queue import binding
+    from .gpu_queue import binding, outcomes
+    from .gpu_recovery import verify_files
 
     with store.tx() as db:
         p = project(db, row["project_id"])
         tag = binding(db, row)
+        prior = outcomes(db, tag["gpu_plan_id"])[:-1] if tag and tag["ordinal"] > 1 else []
         version = one(
             db,
             "SELECT * FROM revisions WHERE revision_id=? AND project_id=?",
             row["revision_id"],
             row["project_id"],
         )
+    verify_files(store, prior)
     plan = row["plan"]
     require(
         fingerprint(plan) == row["plan_hash"] and p["scope_hash"] == plan["scope_hash"],
