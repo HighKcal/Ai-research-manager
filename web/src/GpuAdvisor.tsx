@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { memory } from "./GpuObservation";
+import { AdviceRecord, GpuConsultation } from "./GpuConsultation";
 import {
+  adviceLink,
   permittedPairs,
   grade,
   initialBudget,
@@ -264,6 +266,9 @@ export function Applied({
   return (
     <div className="gpu-applied">
       <b>추천 적용됨</b>
+      {selected.advice_hash && (
+        <p>모의 조언 근거 · {short(selected.advice_hash)}</p>
+      )}
       <Differences values={values} />
       <small>
         프로필 {short(selected.profile_id)} · 조건 편집 시 추천 연결 해제
@@ -276,6 +281,10 @@ export function ChoiceRecord({ choice: c }: { choice: Choice }) {
   return (
     <section className="panel gpu-panel">
       <h3>추천 선택 근거</h3>
+      <AdviceRecord
+        link={c.basis.advice}
+        unavailable={c.basis.advice_unavailable}
+      />
       <p>
         {s.pair.join(" × ")} · {message(s.reason)} · {time(c.basis.observed_at)}
       </p>
@@ -372,12 +381,21 @@ export function GpuAdvisor({
   const allowed = subset ?? pairs.map((x) => x.join("×"));
   const [pending, setPending] = useState(false);
   const [error, issue] = useState("");
-  const [result, show] = useState<{ data: Preview; stamp: string }>();
+  const [result, show] = useState<{
+    data: Preview;
+    stamp: string;
+    serial: number;
+  }>();
+  const previewNumber = useRef(0);
   const running = useRef<AbortController | undefined>(undefined);
   const [limits, editLimits] = useState(initialBudget);
   const planning = mode !== "recommend";
   const available = !!(single && p.gpu_control?.enabled && profile);
-  const policy = planPolicy(
+  const [consult, optIn] = useState(false);
+  const [attachment, attach] = useState<string>();
+  const optional = p.spec.simulation && mode !== "reproduce";
+  const advice = optional && consult;
+  const local = planPolicy(
     mode,
     {
       allow: ["micro_accum_pair"],
@@ -387,6 +405,8 @@ export function GpuAdvisor({
     },
     limits,
   );
+  const policy: Policy | undefined =
+    local && advice ? { ...local, advice: "agent" } : local;
   const independentRow = canDraft(
     row,
     w.snap.batches.flatMap((b) => b.runs),
@@ -418,6 +438,7 @@ export function GpuAdvisor({
   );
   useEffect(() => {
     setPending(false);
+    attach(undefined);
     show(undefined);
     issue("");
   }, [stamp]);
@@ -426,6 +447,7 @@ export function GpuAdvisor({
     currentRead(result.data, w.snap, w.snap.as_of_seq)
       ? result.data
       : undefined;
+  const linked = adviceLink(preview, attachment);
   const canAdjust =
     preview?.budget.source === "simulated" &&
     preview.level === "L3" &&
@@ -442,6 +464,7 @@ export function GpuAdvisor({
     const controller = new AbortController();
     running.current = controller;
     setPending(true);
+    attach(undefined);
     show(undefined);
     issue("");
     try {
@@ -457,7 +480,7 @@ export function GpuAdvisor({
         data.profile_hash !== (profile?.profile_hash ?? null)
       )
         throw new Fault(409, "stale");
-      show({ data, stamp });
+      show({ data, stamp, serial: ++previewNumber.current });
     } catch (e) {
       if (!controller.signal.aborted) {
         issue((e as Error).message);
@@ -492,6 +515,7 @@ export function GpuAdvisor({
         profile_id: profile.profile_id,
         policy,
         preview_hash: preview.preview_hash,
+        ...linked,
         scope_hash: p.scope_hash,
         ...(prior ? { prior_plan_id: prior.gpu_plan_id } : {}),
       },
@@ -534,6 +558,7 @@ export function GpuAdvisor({
             <select
               value={profile?.profile_id ?? ""}
               onChange={(e) => {
+                optIn(false);
                 choose(e.target.value);
                 permit(undefined);
                 editLimits(initialBudget);
@@ -569,6 +594,7 @@ export function GpuAdvisor({
           <select
             value={mode}
             onChange={(e) => {
+              optIn(false);
               changeMode(e.target.value as Policy["mode"]);
               editLimits(initialBudget);
             }}
@@ -850,6 +876,23 @@ export function GpuAdvisor({
           </details>
         </>
       )}
+      {optional && (
+        <div className="gpu-options">
+          <label>
+            <input
+              type="checkbox"
+              checked={advice}
+              onChange={(e) => optIn(e.target.checked)}
+            />
+            모의 조언 검토
+          </label>
+        </div>
+      )}
+      {advice && (
+        <small>
+          계산으로 전달할 요약을 미리 봅니다. 요청은 별도로 동의해야 합니다.
+        </small>
+      )}
       <button
         type="button"
         disabled={
@@ -864,6 +907,18 @@ export function GpuAdvisor({
         {pending ? "확인 중…" : planning ? "계획 미리보기" : "추천 계산"}
       </button>
       {error && <p role="alert">{error}</p>}
+      {/* Each calculation owns its conversation, including lookup errors. A
+          newer snapshot may hide candidates while the same ticket is polled. */}
+      {advice && result?.stamp === stamp && (
+        <GpuConsultation
+          key={result.serial}
+          w={w}
+          view={preview}
+          profile={profile?.profile_id}
+          selected={attachment}
+          select={attach}
+        />
+      )}
       {preview && (
         <div aria-label="GPU 후보와 예산" role="region" className="stack">
           <Budget data={preview} />
@@ -906,6 +961,7 @@ export function GpuAdvisor({
                         original_condition: row,
                         selected_candidate_id: c.candidate_id,
                         preview_hash: preview.preview_hash,
+                        ...linked,
                         policy,
                       });
                   }}

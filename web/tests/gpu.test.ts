@@ -241,3 +241,51 @@ test("a boundary command needs opt-in and a compatible automatic plan", async ()
     expect(planPolicy(mode, base, opts)).not.toHaveProperty("online_change");
   }
 });
+
+test("an opt-in reference is bound to a verified result on the current preview", async () => {
+  const { adviceLink } = await import("../src/gpu");
+  const hash = "c".repeat(64);
+  const data = {
+    state: "verified",
+    project_id: "p",
+    result_hash: hash,
+    input_hash: "i",
+    summary: { preview_hash: "view", revision_id: "rev" },
+    result: { revision_id: "rev", input_hash: "i" },
+  };
+  const view = {
+    preview_hash: "view",
+    requested: { revision_id: "rev" },
+    policy: { mode: "recommend", advice: "agent" },
+    advisory: data,
+  } as unknown as import("../src/gpu").Preview;
+  expect(adviceLink(view)).toEqual({});
+  expect(adviceLink(view, hash)).toEqual({ advice_hash: hash });
+  expect(adviceLink(view, "a".repeat(64))).toEqual({});
+  expect(adviceLink({ ...view, preview_hash: "other" }, hash)).toEqual({});
+  expect(
+    adviceLink({ ...view, policy: { ...view.policy, advice: "off" } }, hash),
+  ).toEqual({});
+  for (const changed of [
+    { state: "unknown" },
+    { input_hash: "stale" },
+    { result: undefined },
+    { summary: { preview_hash: "view", revision_id: "stale" } },
+  ]) {
+    expect(
+      adviceLink(
+        {
+          ...view,
+          advisory: { ...data, ...changed },
+        } as unknown as import("../src/gpu").Preview,
+        hash,
+      ),
+    ).toEqual({});
+  }
+  expect(
+    choicePayload(
+      [changed],
+      new Map([[changed, { ...picked, ...adviceLink(view, hash) }]]),
+    ),
+  ).toMatchObject({ gpu_choices: [{ advice_hash: hash }] });
+});

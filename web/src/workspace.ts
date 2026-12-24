@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { label } from "./ui";
 import { matchesPair } from "./comparison";
+import { adviceStatus } from "./gpu";
 import {
   api,
   currentRead,
@@ -55,12 +56,16 @@ export function useWorkspace() {
     route: Route;
   }>();
   const [busy, setBusy] = useState(false);
+  const [checkingReceipt, setCheckingReceipt] = useState(false);
   const [message, setMessage] = useState("");
   const [uncertain, setUncertain] = useState<string>();
   const [last, setLast] = useState<number>();
   const lastView = useRef<Snapshot | undefined>(undefined);
   const reading = useRef<AbortController | undefined>(undefined);
   const sending = useRef(false);
+  // Remember only the in-memory operation ID for this editor. Never persist
+  // the form, proposed action or consent when a reply is missing.
+  const pendingAdvice = useRef<string | undefined>(undefined);
   const session = useRef("");
   const [runFilters, setRunFilters] = useState<Record<string, string>>({});
   const filterScope = useRef("");
@@ -69,6 +74,8 @@ export function useWorkspace() {
     reading.current?.abort();
     reading.current = undefined;
     lastView.current = undefined;
+    pendingAdvice.current = undefined;
+    setCheckingReceipt(false);
     setMode(why);
     setState(undefined);
     if (why !== "locked") setRunFilters({});
@@ -99,7 +106,7 @@ export function useWorkspace() {
   );
 
   const load = useCallback(
-    async (poll = false) => {
+    async (poll = false): Promise<void> => {
       if (poll && (reading.current || sending.current || !lastView.current))
         return;
       if (!poll) lock();
@@ -114,6 +121,7 @@ export function useWorkspace() {
       const read = <T>(path: string) => api<T>(path, { signal: token.signal });
       const route = parseRoute(location.hash);
       try {
+        if (pending()) setCheckingReceipt(true);
         let floor = 0;
         const old = lastView.current;
         const me = await read<Session>("/me");
@@ -306,20 +314,23 @@ export function useWorkspace() {
               setMessage(
                 result.operation === "closed"
                   ? "미접수로 종결되었습니다."
-                  : result.kind === "request"
-                    ? "결정 기록 · " +
-                      label(result.state) +
-                      " / 전송 · " +
-                      label(result.delivery) +
-                      " / 사본 · " +
-                      label(result.effect)
-                    : "기존 요청이 처리되었습니다" +
-                      (result.state ? " · " + label(result.state) : ""),
+                  : result.kind === "gpu_advice"
+                    ? "조언 요청 기록 · " + adviceStatus(result.state)
+                    : result.kind === "request"
+                      ? "결정 기록 · " +
+                        label(result.state) +
+                        " / 전송 · " +
+                        label(result.delivery) +
+                        " / 사본 · " +
+                        label(result.effect)
+                      : "기존 요청이 처리되었습니다" +
+                        (result.state ? " · " + label(result.state) : ""),
               );
               if (gpu && result.as_of_seq > snap.as_of_seq) {
                 // The response can be lost before commit. Do not render an
                 // actionable draft older than the receipt we just recovered.
-                void load();
+                reading.current = undefined;
+                await load(result.kind === "gpu_advice" && poll);
                 return;
               }
             }
@@ -353,7 +364,10 @@ export function useWorkspace() {
         setMessage((e as Error).message);
         lock(e instanceof Fault && e.status === 401 ? "login" : "failed");
       } finally {
-        if (reading.current === token) reading.current = undefined;
+        if (reading.current === token) {
+          reading.current = undefined;
+          setCheckingReceipt(false);
+        }
       }
     },
     [lock],
@@ -429,7 +443,14 @@ export function useWorkspace() {
     else location.hash = dest;
   };
   const refresh = () => {
-    if (leaveCitation()) void load();
+    if (
+      busy ||
+      checkingReceipt ||
+      sending.current ||
+      (uncertain && reading.current)
+    )
+      return;
+    if (leaveCitation()) void load(pending() === pendingAdvice.current);
   };
   const login = async (secret: string) => {
     if (sending.current) return;
@@ -464,18 +485,41 @@ export function useWorkspace() {
       return;
     const key = operationKey();
     const closing = path.startsWith("/operations/") ? pending() : null;
-    if (closing && path !== "/operations/" + closing + "/close") return;
+    if (
+      path.startsWith("/operations/") &&
+      (!closing ||
+        reading.current ||
+        path !== "/operations/" + closing + "/close")
+    )
+      return;
+    const advisory = closing
+      ? closing === pendingAdvice.current
+      : data.mode === "gpu_simulation" &&
+        (path.endsWith("/conversations") || path.endsWith("/tasks"));
+    if (advisory && !closing) pendingAdvice.current = key;
     sending.current = true;
     setBusy(true);
     setMessage("");
     reading.current?.abort();
+    reading.current = undefined;
     try {
       if (!closing) sessionStorage.setItem(pendingKey, key);
       const result = await api<Receipt>(path, {
         body: { ...data, version, op_id: key },
         csrf: state.me.csrf,
       });
+      if (closing && advisory && lastView.current === state.snap) {
+        // Keep the original key until its terminal receipt is read. A late
+        // commit can win the race with an explicit close.
+        sending.current = false;
+        await load(true);
+        return result;
+      }
       clear(closing ?? key);
+      // An advisory write changes neither the editor nor the project version.
+      // Preserve unsaved conditions. The panel reads the committed ID and the
+      // ordinary event poll still invalidates old previews on both devices.
+      if (result.kind === "gpu_advice") return result;
       if (path === "/logout") {
         lock("login");
         setMessage("");
@@ -487,7 +531,15 @@ export function useWorkspace() {
       if (e instanceof Fault && e.status > 0 && e.status < 500) clear(key);
       setMessage((e as Error).message);
       sending.current = false;
-      await load();
+      // Reconcile the receipt as a poll when the same editor is still active.
+      // Authentication, navigation and generation resets still clear the view.
+      const reconcile =
+        advisory &&
+        lastView.current === state.snap &&
+        !document.hidden &&
+        navigator.onLine &&
+        !(e instanceof Fault && (e.status === 401 || e.status === 403));
+      await load(reconcile);
     } finally {
       sending.current = false;
       setBusy(false);
@@ -508,7 +560,7 @@ export function useWorkspace() {
     workspace,
     mode,
     message,
-    busy,
+    busy: busy || checkingReceipt,
     last,
     login,
     uncertain,

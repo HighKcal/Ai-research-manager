@@ -16,6 +16,7 @@ import {
   ControlInfo,
 } from "./GpuObservation";
 import { reasonText, source } from "./comparison";
+import { AdviceRecord } from "./GpuConsultation";
 
 const states: Record<string, string> = {
   draft: "수락 대기",
@@ -211,6 +212,7 @@ function Plan({ w, plan: p, reopen }: PlanProps & { plan: GPUPlan }) {
   const draft = p.state === "draft";
   const open = ["draft", "pending", "waiting", "active"].includes(p.state);
   const valid =
+    !p.advice_unavailable &&
     w.snap.project?.state === "active" &&
     w.snap.project.gpu_control?.enabled &&
     w.snap.project.scope_hash === p.scope_hash &&
@@ -301,6 +303,7 @@ function Plan({ w, plan: p, reopen }: PlanProps & { plan: GPUPlan }) {
           : String(g.limits.vram_limit_mib) + " MiB"}{" "}
         · 시작 하한 {String(g.limits.min_vram_mib)} MiB
       </p>
+      <AdviceRecord link={g.advice} unavailable={p.advice_unavailable} />
       {g.online && (
         <p>
           <strong>모의 도중 조절 최대 1회</strong> · 여유{" "}

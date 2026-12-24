@@ -692,3 +692,65 @@
   scroll-margin-block: calc(12px + var(--safe-top))
     calc(78px + var(--safe-bottom));
 }
+
+.gpu-consult {
+  min-width: 0;
+  margin: 6px 0 18px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(99, 149, 122, 0.055);
+}
+.gpu-consult p,
+.gpu-reference p {
+  margin: 8px 0;
+}
+.gpu-consult button {
+  display: block;
+  margin-top: 12px;
+  max-width: 100%;
+  min-height: 44px;
+}
+.gpu-consult summary,
+.gpu-reference summary {
+  min-height: 44px;
+  cursor: pointer;
+}
+.gpu-consult pre {
+  max-height: 18rem;
+  overflow: auto;
+}
+.gpu-consult ul {
+  padding-inline-start: 1.3em;
+}
+.gpu-consult [role="status"] {
+  font-weight: 650;
+  color: var(--green);
+}
+.gpu-prior {
+  border-left: 2px solid var(--line);
+  padding-left: 12px;
+}
+.gpu-reference,
+.gpu-consult {
+  overflow-wrap: anywhere;
+}
+.gpu-reference code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.gpu-reference summary {
+  padding-block: 12px;
+}
+.gpu-panel > small {
+  display: block;
+}
+@media (max-width: 389px) {
+  .gpu-consult {
+    padding: 10px;
+  }
+  .gpu-consult button {
+    width: 100%;
+    padding-inline: 6px;
+  }
+}

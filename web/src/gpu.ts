@@ -55,7 +55,113 @@ export type Candidate = {
     range: [number, number] | null;
   };
 };
+const adviceLabels: Record<string, string> = {
+  available: "요약 준비 완료",
+  ready: "요청 전 확인",
+  requested: "모의 조언 처리 중",
+  verified: "모의 조언 검증 완료",
+  unknown: "응답 확인 불가 · 다시 보내지 않습니다",
+  limited: "요청 한도 도달",
+  invalid: "검증하지 못한 답변을 제외했습니다",
+  expired: "동의 기한 또는 조건 만료",
+  stale: "분석 대상 변경으로 제외",
+};
+export const adviceStatus = (state: string) =>
+  adviceLabels[state] ?? "조언 상태 미확인";
+export type AdviceRef = {
+  conversation_id: string;
+  task_id: string;
+  input_hash: string;
+  result_hash: string;
+  source_run_id: string | null;
+  candidate_ids: string[];
+  evidence_ids: string[];
+};
+type Projection = {
+  limits: {
+    account: "simulation";
+    model: "airm-gpu-mock-v1";
+    max_tasks: 1;
+    max_requests: 1;
+    valid_for_s: 300;
+  };
+  input_hash: string;
+  bytes: number;
+  source_run_id: string | null;
+  summary: {
+    revision_id: string;
+    preview_hash: string;
+    candidates: Pick<Candidate, "candidate_id" | "pair" | "eligible">[];
+    locations: { lines: Pair; kind: string; evidence_id: string }[];
+    truncated: boolean;
+    observation: null | {
+      source: "measured" | "simulated" | "unknown";
+      quality: string;
+      peak_b: number | null;
+      free_min_b: number | null;
+      missing: number;
+      samples: number;
+      gap_ns: number | null;
+      failure: string | null;
+      pressure_episodes: number | null;
+    };
+  };
+};
+export type Consultation = Projection & {
+  state:
+    | "ready"
+    | "requested"
+    | "verified"
+    | "unknown"
+    | "invalid"
+    | "limited"
+    | "expired"
+    | "stale";
+  project_id: string;
+  conversation_id: string;
+  epoch: string;
+  version: number;
+  expires_at: number;
+  requests_left: number;
+  consent_hash?: string;
+  requested_at: number | null;
+  result_hash?: string;
+  result?: {
+    revision_id: string;
+    input_hash: string;
+    expected_effect: string;
+    risks: string[];
+    verification: string[];
+    candidate_ids: string[];
+    findings: { lines: Pair; evidence_id: string; confidence: string }[];
+  };
+};
+export type Advisory =
+  | { state: "disabled" | "unavailable" }
+  | (Projection & { state: "available" })
+  | Consultation;
+
+export function adviceLink(
+  view?: Preview,
+  selected?: string,
+): { advice_hash?: string } {
+  const a = view?.advisory;
+  if (
+    view?.policy.advice === "agent" &&
+    selected &&
+    /^[a-f0-9]{64}$/.test(selected) &&
+    a?.state === "verified" &&
+    a.result_hash === selected &&
+    a.summary.preview_hash === view.preview_hash &&
+    a.summary.revision_id === view.requested.revision_id &&
+    a.result?.input_hash === a.input_hash &&
+    a.result.revision_id === a.summary.revision_id
+  )
+    return { advice_hash: selected };
+  return {};
+}
 export type Preview = Read & {
+  advisory?: Advisory;
   draft_blocked?: string | null;
   preview_hash: string;
   profile_hash: string | null;
@@ -86,6 +192,7 @@ export type Preview = Read & {
   argv: string[];
 };
 export type Selection = {
+  advice_hash?: string;
   version: number;
   profile_id: string;
   original_condition: Condition;
@@ -97,6 +204,8 @@ export type Choice = {
   profile_id: string;
   requested: Condition;
   basis: {
+    advice?: AdviceRef;
+    advice_unavailable?: boolean;
     selected: Candidate;
     locked: string[];
     observed_at: number;
@@ -294,6 +403,7 @@ export type Attempt = AttemptTag & {
   };
 };
 export type GPUPlan = {
+  advice_unavailable?: boolean;
   gpu_plan_id: string;
   version: number;
   state: string;
@@ -312,6 +422,7 @@ export type GPUPlan = {
   remaining: number;
   max_starts: number;
   grant: {
+    advice?: AdviceRef;
     profile_hash: string;
     environment_hash: string;
     content_hash: string;

@@ -2,6 +2,12 @@ import type { Read, Route } from "./types";
 
 const labels: Record<string, string> = {
   invalid_baseline: "비교 기준은 같은 프로젝트의 종료된 본 실행을 선택하세요.",
+  gpu_advice_stale:
+    "분석 대상이 바뀌었거나 기한이 지났습니다. 요약을 다시 확인하세요.",
+  gpu_advice_spent: "이 요약은 이미 요청했습니다. 기록을 조회하세요.",
+  gpu_advice_integrity: "조언 기록과 근거가 일치하지 않아 제외했습니다.",
+  gpu_advice_invalid:
+    "검증할 수 없는 제안입니다. 로컬 추천을 사용할 수 있습니다.",
   gpu_disabled: "PC 관리자가 이 서버의 GPU 계획을 껐습니다.",
   gpu_independent: "계획은 다른 행에 의존하지 않는 한 조건으로 작성하세요.",
   gpu_expired: "권한 기한이나 부팅 상태가 바뀌었습니다. 새 계획을 검토하세요.",
