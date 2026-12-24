@@ -22,11 +22,69 @@ def digest(value):
 
 def publish(path, value):
     temp = path.with_suffix(".tmp")
-    with temp.open("x") as f:
-        f.write(encode(value))
-        f.flush()
-        os.fsync(f.fileno())
-    temp.replace(path)
+    pending = temp.open("x")
+    try:
+        with pending:
+            pending.write(encode(value))
+            pending.flush()
+            os.fsync(pending.fileno())
+        temp.replace(path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
+def sync_directory(folder):
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def checkpoint_contract(spec):
+    cp = spec.get("checkpoint")
+    purpose = spec["purpose"]
+    if cp is None:
+        if purpose == "resume" or spec.get("level") == "L3":
+            raise ValueError("missing checkpoint contract")
+        return
+    scope = cp["scope"]
+    source = cp["restore"]
+    if (
+        spec.get("level") != "L3"
+        or set(cp) != {"scope", "restore", "pause_at"}
+        or (purpose == "resume") != (source is not None)
+        or purpose == "retry"
+        or (
+            cp["pause_at"] is not None
+            and (type(cp["pause_at"]) is not int or cp["pause_at"] != 4 or purpose != "train")
+        )
+        or set(scope)
+        != {
+            "project_id",
+            "revision_id",
+            "gpu_plan_id",
+            "content_hash",
+            "environment_hash",
+            "profile_hash",
+            "consent_hash",
+        }
+        or any(
+            not re.fullmatch(r"[0-9a-f]{32}" if k.endswith("_id") else r"[0-9a-f]{64}", v)
+            for k, v in scope.items()
+        )
+    ):
+        raise ValueError("invalid checkpoint contract")
+    if source is not None and (
+        set(source) != {"run_id", "plan_hash", "manifest_hash", "next_update"}
+        or source["run_id"] == os.environ["AIRM_RUN_ID"]
+        or not re.fullmatch(r"[0-9a-f]{32}", source["run_id"])
+        or not all(re.fullmatch(r"[0-9a-f]{64}", source[k]) for k in ("plan_hash", "manifest_hash"))
+        or type(source["next_update"]) is not int
+        or source["next_update"] != 5
+    ):
+        raise ValueError("invalid restore contract")
 
 
 def arguments():
@@ -53,9 +111,12 @@ def arguments():
         or spec["pair"] != [opt.mb, opt.ga]
         or not (opt.mb > 0 and opt.mb * opt.ga == 16)
         or (spec["purpose"] == "probe") != (opt.phase == "probe")
-        or spec["purpose"] not in {"probe", "train", "retry"}
+        or spec["purpose"] not in {"probe", "train", "retry", "resume"}
     ):
         parser.error("attempt does not match the registered recipe")
+    if os.path.lexists("/resume") != (spec["purpose"] == "resume"):
+        parser.error("restore path and delegated purpose must match")
+    checkpoint_contract(spec)
     return spec
 
 
@@ -123,6 +184,8 @@ class Journal:
             "validation": "fixed_256",
         }
         self.plan = spec
+        self.checkpoint = spec.get("checkpoint")
+        self.manifest = None
         self.saved = None
         self.stage = "load"
         self.start = time.monotonic_ns()
@@ -213,8 +276,12 @@ class Journal:
                 "device": os.environ["CUDA_VISIBLE_DEVICES"] if self.cuda else "cpu",
                 "phase": self.stage,
                 "last_update": self.update,
-                "last_checkpoint": None,
-                "shape_bucket": 0 if self.stage in {"load", "save"} else 16 if self.update else 8,
+                "last_checkpoint": self.manifest,
+                "shape_bucket": 0
+                if self.stage in {"load", "save", "checkpoint"}
+                else 16
+                if self.update
+                else 8,
                 "requested_b": None,
                 "free_b": free,
                 "allocated_b": allocated,
@@ -228,7 +295,7 @@ class Journal:
 
         return is_cuda_oom
 
-    def finish(self, model, failure=None):
+    def finish(self, model, failure=None, *, status="complete"):
         report = self.key | {
             "purpose": self.plan["purpose"],
             "model_hash": digest(model) if model is not None else None,
@@ -242,11 +309,149 @@ class Journal:
             "tokens": self.units,
             "allocated_peak_b": self.allocated,
             "reserved_peak_b": self.reserved,
-            "status": "failed" if failure else "complete",
+            "status": "failed" if failure else status,
             "failure": failure,
-            "checkpoint_manifest": None,
+            "checkpoint_manifest": self.manifest,
         }
         publish(self.out / "airm-report.json", report)
+
+
+def cursor(order, update):
+    return {
+        "epoch": 0,
+        "order": order,
+        "cursor": 16 * update,
+        "next_sample": order[16 * update] if update < 10 else None,
+        "workers": 0,
+        "prefetch": 0,
+    }
+
+
+def manifest(j, identity, order, update, units, size, sha, np):
+    return identity | {
+        "scope": j.checkpoint["scope"],
+        "config_hash": digest(j.config),
+        "framework": {"torch": str(j.torch.__version__), "numpy": str(np.__version__)},
+        "update": update,
+        "next_update": update + 1,
+        "tokens": units,
+        "sampler_hash": digest(cursor(order, update)),
+        "files": [
+            {"name": "state.json", "format": "masked-linear-state-v1", "size": size, "sha256": sha}
+        ],
+    }
+
+
+def progress(j, order, update, units):
+    return {
+        "schema": 1,
+        "config": j.config,
+        "target": [0.5, -0.2, 0.7, 1.2],
+        "trainable": ["weights"],
+        "sampler": cursor(order, update),
+        "scheduler": {"completed": update, "next_lr": 0.03 / (update + 1)},
+        "tokens": units,
+        "scaler": None,
+        "pending_gradients": 0,
+        "segments": [{"start": 1, "end": update, "pair": j.config["pair"]}],
+    }
+
+
+def save_checkpoint(j, order, w, velocity, ema, rng, numpy, np):
+    j.begin("checkpoint")
+    if w.grad is not None or velocity is None or j.update < 1:
+        raise ValueError("not an update boundary")
+    folder = j.out / f"checkpoint-{j.update:06d}"
+    folder.mkdir(mode=0o700)
+    sync_directory(j.out)
+    state = progress(j, order, j.update, j.units) | {
+        "weights": w.detach().tolist(),
+        "optimizer": {"velocity": velocity.tolist()},
+        "ema": ema.tolist(),
+        "rng": {
+            "python": rng.getstate(),
+            "numpy": numpy.bit_generator.state,
+            "cpu": bytes(j.torch.get_rng_state().tolist()).hex(),
+            "cuda": bytes(j.torch.cuda.get_rng_state().tolist()).hex() if j.cuda else None,
+        },
+    }
+    publish(folder / "state.json", state)
+    sync_directory(folder)
+    info = manifest(
+        j, j.key, order, j.update, j.units, len(encode(state).encode()), digest(state), np
+    )
+    publish(folder / "manifest.json", info)
+    sync_directory(folder)
+    j.manifest = digest(info)
+    j.emit("checkpoint")
+
+
+def verified_json(name, sha, limit):
+    fd = os.open(Path("/resume") / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        raw = f.read(limit + 1)
+    if len(raw) > limit or hashlib.sha256(raw).hexdigest() != sha:
+        raise ValueError("incomplete checkpoint")
+    value = json.loads(raw)
+    if encode(value).encode() != raw:
+        raise ValueError("invalid checkpoint encoding")
+    return value
+
+
+def restore(j, order, rng, numpy, np):
+    src = j.checkpoint["restore"]
+    update = src["next_update"] - 1
+    units = 0
+    for step in range(update):
+        width = 8 if not step else 16
+        units += width + sum(1 + i % width for i in order[16 * step + 1 : 16 * (step + 1)])
+    info = verified_json("manifest.json", src["manifest_hash"], 16384)
+    file = info["files"][0]
+    identity = {"schema": 1, "run_id": src["run_id"], "plan_hash": src["plan_hash"]}
+    expected = manifest(j, identity, order, update, units, file["size"], file["sha256"], np)
+    if (
+        encode(info) != encode(expected)
+        or type(file["size"]) is not int
+        or not 0 < file["size"] <= 131072
+        or not re.fullmatch("[0-9a-f]{64}", file["sha256"])
+    ):
+        raise ValueError("wrong checkpoint")
+    state = verified_json("state.json", file["sha256"], file["size"])
+    if len(encode(state).encode()) != file["size"]:
+        raise ValueError("invalid checkpoint size")
+    randoms = state.pop("rng")
+    opt = state.pop("optimizer")
+    tensors = [state.pop("weights"), state.pop("ema"), opt["velocity"]]
+    if (
+        set(opt) != {"velocity"}
+        or set(randoms) != {"python", "numpy", "cpu", "cuda"}
+        or j.cuda != (randoms["cuda"] is not None)
+        or encode(state) != encode(progress(j, order, update, units))
+        or not all(
+            len(v) == 4
+            and all(
+                type(n) is float and math.isfinite(n) and abs(n) <= 3.4028234663852886e38 for n in v
+            )
+            for v in tensors
+        )
+    ):
+        raise ValueError("checkpoint state mismatch")
+    version, internal, gaussian = randoms["python"]
+    rng.setstate((version, tuple(internal), gaussian))
+    numpy.bit_generator.state = randoms["numpy"]
+
+    def byte_state(key):
+        return j.torch.tensor(list(bytes.fromhex(randoms[key])), dtype=j.torch.uint8)
+
+    j.torch.set_rng_state(byte_state("cpu"))
+    if j.cuda:
+        j.torch.cuda.set_rng_state(byte_state("cuda"))
+    restored = [
+        j.torch.tensor(v, dtype=j.torch.float32, device=j.config["backend"], requires_grad=i == 0)
+        for i, v in enumerate(tensors)
+    ]
+    j.update, j.units = update, units
+    return restored
 
 
 def train(journal, torch, np):
@@ -262,12 +467,15 @@ def train(journal, torch, np):
     order = list(range(160))
     rng.shuffle(order)
     target = torch.tensor([0.5, -0.2, 0.7, 1.2], device=device)
-    w = torch.randn(4, device=device, requires_grad=True)
-    ema = w.detach().clone()
-    velocity = None
+    if j.checkpoint and j.checkpoint["restore"]:
+        w, ema, velocity = restore(j, order, rng, numpy, np)
+    else:
+        w = torch.randn(4, device=device, requires_grad=True)
+        ema = w.detach().clone()
+        velocity = None
     j.emit("load")
     total = 3 if j.plan["purpose"] == "probe" else 10
-    for step in range(total):
+    for step in range(j.update, total):
         j.begin("group")
         samples = order[step * 16 : (step + 1) * 16]
         width = 8 if step == 0 else 16
@@ -303,7 +511,14 @@ def train(journal, torch, np):
             velocity.mul_(0.9).add_(w.grad)
             w.add_(velocity, alpha=-0.03 / (1 + step))
             ema.mul_(0.99).add_(w, alpha=0.01)
+        w.grad = None
         j.emit("warmup" if step == 0 else "update", count, width, samples, value)
+        if j.checkpoint and j.update in (total, j.checkpoint["pause_at"]):
+            save_checkpoint(j, order, w, velocity, ema, rng, numpy, np)
+            if j.checkpoint["pause_at"] == j.update:
+                j.finish(None, status="checkpoint_exit")
+                sync_directory(j.out)
+                raise SystemExit(75)
     j.begin("validation")
     with torch.no_grad():
         valid = torch.arange(1024, device=device, dtype=torch.float32).reshape(16, 16, 4).sin()

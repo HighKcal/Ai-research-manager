@@ -13,12 +13,12 @@ import struct
 from collections import Counter
 from pathlib import Path
 
-from . import gpu_failures
+from . import gpu_checkpoint, gpu_failures
 from .common import Problem, Record, decode, digest, encode, fingerprint, require
 from .files import beneath, read_fd, root_handle
 
 ADAPTER = "masked-linear-v1"
-ENTRY_HASH = "056b2629ed9ceb755fa8c83113c94a95e1d5120fa20fa70d894dc664f5956a33"
+ENTRY_HASH = "289e9a97ea59eb1e7ee62228b2c15f6293b575619152640253014a85bfe43fde"
 REPORT = "airm-training-v1"
 MAX_REPORT = 256 * 1024
 MAX_ROW = 16 * 1024
@@ -40,7 +40,7 @@ def spec(row: Record) -> Record:
     values = plan["parameters"]
     tag = plan["gpu"]
     require(
-        tag["purpose"] in ("probe", "train", "retry")
+        tag["purpose"] in ("probe", "train", "retry", "resume")
         and type(tag["ordinal"]) is int
         and tag["ordinal"] >= 1
         and all(type(values[k]) is int and values[k] >= 1 for k in ("mb", "ga"))
@@ -54,6 +54,7 @@ def spec(row: Record) -> Record:
         "plan_hash": row["plan_hash"],
         "pair": [values["mb"], values["ga"]],
         "report": REPORT,
+        **gpu_checkpoint.spec(tag, row["run_id"]),
     }
 
 
@@ -122,21 +123,35 @@ def fp32(n: object) -> bool:
     )
 
 
-def failure_prefix(fault: Record, count: int) -> tuple[int, int]:
+def failure_prefix(fault: Record, count: int, offset: int, cp: Record | None) -> tuple[int, int]:
     phase, n = fault["phase"], fault["last_update"]
     require(type(n) is int and 0 <= n <= count, "gpu_update")
     if phase == "load":
         require(n == 0, "gpu_phase")
         return 0, 0
+    require(n >= offset, "gpu_update")
+    length = 1 + n - offset
     if phase in gpu_failures.STAGES or phase in {"group", "optimizer"}:
         require(n < count, "gpu_phase")
-        return 1 + n, 16 if n else 8
-    require(phase in ("validation", "save") and n == count, "gpu_phase")
-    return 1 + n + int(phase == "save"), 16 if phase == "validation" else 0
+        return length, 16 if n else 8
+    require(n == count, "gpu_phase")
+    if phase == "checkpoint":
+        require(cp, "gpu_phase")
+        return length, 0
+    require(phase in ("validation", "save") and not (cp and cp["pause_at"]), "gpu_phase")
+    return length + int(bool(cp)) + int(phase == "save"), 16 if phase == "validation" else 0
 
 
-def check_failure(row: Record, fault: Record, count: int, cuda: bool, device: str) -> int:
-    length, bucket = failure_prefix(fault, count)
+def check_failure(
+    row: Record,
+    fault: Record,
+    count: int,
+    cuda: bool,
+    device: str,
+    offset: int,
+    manifest: str | None,
+) -> int:
+    length, bucket = failure_prefix(fault, count, offset, row["plan"]["gpu"].get("checkpoint"))
     code = fault["code"]
     elapsed = fault["elapsed_ms"]
     want = fault["requested_b"]
@@ -176,7 +191,7 @@ def check_failure(row: Record, fault: Record, count: int, cuda: bool, device: st
         "device": device,
         "phase": fault["phase"],
         "last_update": fault["last_update"],
-        "last_checkpoint": None,
+        "last_checkpoint": manifest,
         "shape_bucket": bucket,
         "requested_b": want,
         "seq": length + 1,
@@ -193,7 +208,11 @@ def check(row: Record, out: Path, files: Record) -> Record:
     config = expected_config(row)
     cuda = config["backend"] == "cuda"
     pair = params["pair"]
-    count = 3 if purpose == "probe" else 10
+    cp = params.get("checkpoint")
+    source = cp["restore"] if cp else None
+    offset = source["next_update"] - 1 if source else 0
+    pause_at = cp["pause_at"] if cp else None
+    count = 3 if purpose == "probe" else (pause_at or 10)
     require(
         pair[0] * pair[1] == 16
         and pair[0] > 0
@@ -204,7 +223,13 @@ def check(row: Record, out: Path, files: Record) -> Record:
         report = decode(sealed(root, files, "airm-report.json", MAX_REPORT))
         raw = sealed(root, files, "airm-steps.jsonl", MAX_STEPS * MAX_ROW)
         failed = report["status"] == "failed"
-        saved = not failed or "model.json" in files
+        paused = report["status"] == "checkpoint_exit"
+        require(
+            (failed or paused == bool(pause_at))
+            and (not paused or row["exit_code"] == gpu_checkpoint.EXIT and row["signal"] is None),
+            "gpu_checkpoint",
+        )
+        saved = not paused and (not failed or "model.json" in files)
         if failed:
             require(
                 "metrics.json" not in files and (not saved or report["failure"]["phase"] == "save"),
@@ -236,23 +261,36 @@ def check(row: Record, out: Path, files: Record) -> Record:
     device = row["plan"]["gpu_uuid"] if cuda else "cpu"
     if cuda:
         require(row["actual"]["device"]["uuid"] == device, "gpu_device")
-    phases = ["load", "warmup"] + ["update"] * (count - 1) + ["validation", "save"]
+    phases = ["load"] + ["warmup" if not i else "update" for i in range(offset, count)]
+    if cp:
+        phases.append("checkpoint")
+    if not paused:
+        phases.extend(["validation", "save"])
     fault = report["failure"] if failed else None
     if failed:
         require(isinstance(fault, dict), "gpu_failure")
         assert isinstance(fault, dict)
-        phases = phases[: check_failure(row, fault, count, cuda, device)]
+        length = check_failure(
+            row, fault, count, cuda, device, offset, report["checkpoint_manifest"]
+        )
+        if offset and fault["phase"] == "load":
+            offset = 0
+        phases = phases[:length]
     require(
         (raw.endswith(b"\n") and raw.count(b"\n") == len(phases)) if phases else not raw,
         "gpu_phases",
     )
     rows = raw[:-1].split(b"\n") if raw else []
-    total = timed = update = 0
+    timed = total = 0
+    update = offset
     duration = overhead = 0.0
     elapsed_ns = 0
     allocated = reserved = None
     peaks: list[int] = []
     order = groups(config["seed"])
+    for i, earlier in enumerate(order[:offset]):
+        width = 8 if i == 0 else 16
+        total += width + sum(1 + n % width for n in earlier[1:])
     for seq, (line, phase) in enumerate(zip(rows, phases, strict=True), start=1):
         require(0 < len(line) < MAX_ROW, "gpu_line")
         step = decode(line)
@@ -280,7 +318,7 @@ def check(row: Record, out: Path, files: Record) -> Record:
                 peaks.append(a)
             timed += units
             duration += elapsed
-        elif phase in {"validation", "save"}:
+        elif phase in {"validation", "save", "checkpoint"}:
             overhead += elapsed
             if phase == "validation":
                 width, units = 16, 256
@@ -313,6 +351,19 @@ def check(row: Record, out: Path, files: Record) -> Record:
         and (timeout is None or elapsed_ns <= timeout * 1_000_000_000),
         "gpu_elapsed",
     )
+    checkpoint = None
+    if cp and (not failed or "checkpoint" in phases):
+        checkpoint = gpu_checkpoint.check(
+            row,
+            out,
+            files,
+            config,
+            order,
+            update,
+            total,
+            saved=saved,
+            metrics=not (failed or paused or purpose == "probe"),
+        )
     expected = identity | {
         "model_hash": fingerprint(model) if saved else None,
         "purpose": purpose,
@@ -326,9 +377,9 @@ def check(row: Record, out: Path, files: Record) -> Record:
         "tokens": total,
         "allocated_peak_b": allocated,
         "reserved_peak_b": reserved,
-        "status": "failed" if failed else "complete",
+        "status": "failed" if failed else "checkpoint_exit" if paused else "complete",
         "failure": fault,
-        "checkpoint_manifest": None,
+        "checkpoint_manifest": checkpoint["manifest_hash"] if checkpoint else None,
     }
     require(encode(report) == encode(expected), "gpu_report")
     result = {
@@ -346,6 +397,8 @@ def check(row: Record, out: Path, files: Record) -> Record:
         "report_hash": files["airm-report.json"]["sha256"],
         "steps_hash": files["airm-steps.jsonl"]["sha256"],
     }
+    if checkpoint:
+        result.update(checkpoint=checkpoint, first_update=offset + 1)
     if failed:
         if saved:
             result["model_hash"] = expected["model_hash"]
@@ -353,7 +406,7 @@ def check(row: Record, out: Path, files: Record) -> Record:
     speed = timed * 1000 / duration
     require(math.isfinite(speed), "gpu_elapsed")
     return result | {
-        "status": "verified",
+        "status": "checkpoint_exit" if paused else "verified",
         "throughput": speed,
         "timed_units": timed,
         "timed_ms": duration,
@@ -389,7 +442,7 @@ def collect(row: Record, folder: Path, data: Record) -> Record:
 def attach(row: Record, observation: Record, report: Record):
     tag = row["plan"]["gpu"]
     details = observation["details"]
-    if observation["quality"] != "complete" and report["status"] == "verified":
+    if observation["quality"] != "complete" and report["status"] in ("verified", "checkpoint_exit"):
         report.update(status="unverified", reason="gpu_samples")
     details["report"] = report
     if tag["purpose"] == "probe":

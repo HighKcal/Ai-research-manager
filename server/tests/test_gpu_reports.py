@@ -11,16 +11,61 @@ from airm.common import PLATFORM, Problem, decode, digest, encode, fingerprint, 
 from .test_training import UUID
 
 
+def simulated_generation(out, key, spec, config, order, update, tokens, versions):
+    folder = out / f"checkpoint-{update:06d}"
+    folder.mkdir()
+    # The server never decodes or executes a state file.
+    raw = b'{"simulation":true}'
+    (folder / "state.json").write_bytes(raw)
+    sampler = {
+        "epoch": 0,
+        "order": [i for part in order for i in part],
+        "cursor": update * 16,
+        "next_sample": order[update][0] if update < 10 else None,
+        "workers": 0,
+        "prefetch": 0,
+    }
+    manifest = key | {
+        "scope": spec["checkpoint"]["scope"],
+        "config_hash": fingerprint(config),
+        "framework": {k: versions[k] for k in ("torch", "numpy")},
+        "update": update,
+        "next_update": update + 1,
+        "tokens": tokens,
+        "sampler_hash": fingerprint(sampler),
+        "files": [
+            {
+                "name": "state.json",
+                "format": "masked-linear-state-v1",
+                "size": len(raw),
+                "sha256": digest(raw),
+            }
+        ],
+    }
+    (folder / "manifest.json").write_text(encode(manifest))
+    return fingerprint(manifest)
+
+
 def simulated_report(row, out, *, peak=1000, elapsed=1000):
     """Emit only synthetic adapter output. Independent simulated NVML is still required."""
     spec = reports.spec(row)
     key = {"schema": 1, "run_id": row["run_id"], "plan_hash": row["plan_hash"]}
     config = reports.expected_config(row)
     order = reports.groups(config["seed"])
-    count = 3 if spec["purpose"] == "probe" else 10
-    update = tokens = 0
+    cp = spec.get("checkpoint")
+    pause_at = cp["pause_at"] if cp else None
+    count = 3 if spec["purpose"] == "probe" else pause_at or 10
+    update = 4 if spec["purpose"] == "resume" else 0
+    tokens = 0
+    for i, samples in enumerate(order[:update]):
+        width = 8 if not i else 16
+        tokens += width + sum(1 + n % width for n in samples[1:])
     steps = []
-    phases = ["load", "warmup"] + ["update"] * (count - 1) + ["validation", "save"]
+    phases = ["load"] + (["warmup"] if update == 0 else []) + ["update"] * (count - max(1, update))
+    if cp:
+        phases.append("checkpoint")
+    if not pause_at:
+        phases.extend(["validation", "save"])
     for seq, phase in enumerate(phases, 1):
         width = units = 0
         sample_hash = loss = None
@@ -55,8 +100,22 @@ def simulated_report(row, out, *, peak=1000, elapsed=1000):
             }
         )
     model = {"weights": [0.0] * 4, "ema": [0.0] * 4, "update": update}
+    manifest = (
+        simulated_generation(
+            out,
+            key,
+            spec,
+            config,
+            order,
+            update,
+            tokens,
+            row["plan"]["environment"]["research"]["versions"],
+        )
+        if cp
+        else None
+    )
     report = key | {
-        "model_hash": fingerprint(model),
+        "model_hash": None if pause_at else fingerprint(model),
         "actual_config": config,
         "purpose": spec["purpose"],
         "framework": {"name": "torch", "version": "2.16.0+cu132"},
@@ -68,11 +127,12 @@ def simulated_report(row, out, *, peak=1000, elapsed=1000):
         "allocated_peak_b": peak // 2,
         "reserved_peak_b": peak,
         "updates": update,
-        "status": "complete",
+        "status": "checkpoint_exit" if pause_at else "complete",
         "failure": None,
-        "checkpoint_manifest": None,
+        "checkpoint_manifest": manifest,
     }
-    (out / "model.json").write_text(encode(model))
+    if not pause_at:
+        (out / "model.json").write_text(encode(model))
     (out / "airm-steps.jsonl").write_text("".join(encode(step) + "\n" for step in steps))
     (out / "airm-report.json").write_text(encode(report))
     return report, steps
