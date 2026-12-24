@@ -357,7 +357,11 @@ def aggregate_loss(parts: list[tuple[float, int]]) -> float:
 def static_hints(source: bytes) -> Record:
     """Only line numbers and known syntax categories can leave the parser."""
     unknown = {"source": "unknown", "locations": []}
-    if len(source) > 128 * 1024 or source.count(b"\n") > 4096:
+    if len(source) > 128 * 1024:
+        return unknown
+    # Use the same physical line boundaries as the Python tokenizer.
+    source = source.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    if source.count(b"\n") > 4096:
         return unknown
     # Bound expression depth, including long unary/binary chains and comprehensions.
     if (
@@ -392,14 +396,24 @@ def static_hints(source: bytes) -> Record:
                 "Linear": "model",
                 "Embedding": "model",
                 "load_state_dict": "load",
+                "DataLoader": "loader",
+                "MSELoss": "loss",
+                "CrossEntropyLoss": "loss",
+                "cross_entropy": "loss",
+                "mse_loss": "loss",
+                "binary_cross_entropy_with_logits": "loss",
+                "save": "save",
+                "save_checkpoint": "save",
             }.get(name)
-        if (
-            isinstance(node, ast.If)
-            and isinstance(node.test, ast.Compare)
-            and isinstance(node.test.left, ast.Name)
-            and node.test.left.id == "__name__"
-        ):
-            label = "entry"
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Compare):
+            test = node.test
+            if len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq):
+                match test.left, test.comparators[0]:
+                    case (ast.Name(id="__name__"), ast.Constant(value="__main__")) | (
+                        ast.Constant(value="__main__"),
+                        ast.Name(id="__name__"),
+                    ):
+                        label = "entry"
         if label and isinstance(node, (ast.expr, ast.stmt)):
             locations.append({"line": node.lineno, "kind": label})
         if len(locations) >= 128:
