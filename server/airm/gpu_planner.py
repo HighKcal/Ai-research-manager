@@ -1,10 +1,14 @@
 """Bounded declarative GPU recipes. No research runtime or code is loaded here."""
 
 import ast
+import io
 import itertools
 import math
 import re
 import statistics
+import threading
+import tokenize
+import warnings
 from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
@@ -354,6 +358,25 @@ def aggregate_loss(parts: list[tuple[float, int]]) -> float:
     return math.fsum(value for value, _ in parts) / units
 
 
+def representative_sites(sites: list[Record]) -> list[Record]:
+    """Reserve one citation for each known role before filling spare slots."""
+    first = {}
+    rest = []
+    for site in sites:
+        kind = site["kind"]
+        if kind in first:
+            rest.append(site)
+        else:
+            first[kind] = site
+    priority = ("entry", "argument", "model", "loader", "loss", "backward", "update", "save")
+    lead = [first.pop(kind) for kind in priority if kind in first]
+    return [*lead, *first.values(), *rest]
+
+
+# Python builds without context-aware warnings share filters between threads.
+_parse_lock = threading.Lock()
+
+
 def static_hints(source: bytes) -> Record:
     """Only line numbers and known syntax categories can leave the parser."""
     unknown = {"source": "unknown", "locations": []}
@@ -363,21 +386,48 @@ def static_hints(source: bytes) -> Record:
     source = source.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     if source.count(b"\n") > 4096:
         return unknown
-    # Bound expression depth, including long unary/binary chains and comprehensions.
-    if (
-        len(re.findall(rb"[+\-*/@~%&|^:=()\[\]{}]|\b(?:if|else|not|and|or|for|lambda)\b", source))
-        > 1200
+    # Bound each logical statement, including multi-line expressions and explicit
+    # continuations. Many independent, short lines do not share a parser stack.
+    try:
+        text = source.decode("utf-8")
+        size = 0
+        for count, part in enumerate(tokenize.generate_tokens(io.StringIO(text).readline), 1):
+            if part.type == tokenize.NEWLINE:
+                size = 0
+            elif part.type not in (tokenize.NL, tokenize.COMMENT):
+                size += 1
+            if size > 1200 or count > 32768:
+                return unknown
+        with _parse_lock, warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=SyntaxWarning, module=r"^<gpu-entry>$")
+            tree = ast.parse(text, filename="<gpu-entry>")
+    except (
+        SyntaxError,
+        SyntaxWarning,
+        RecursionError,
+        ValueError,
+        OverflowError,
+        tokenize.TokenError,
     ):
         return unknown
-    try:
-        tree = ast.parse(source.decode("utf-8"))
-    except SyntaxError, RecursionError, ValueError, OverflowError:
-        return unknown
     locations = []
+    reductions = set()
+    seen = set()
     for node in ast.walk(tree):
         label = None
         if isinstance(node, (ast.For, ast.While)):
             label = "loop"
+        if (
+            isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "loss" for t in node.targets)
+            and any(
+                isinstance(x, ast.Call)
+                and isinstance(x.func, ast.Attribute)
+                and x.func.attr in ("sum", "mean")
+                for x in ast.walk(node.value)
+            )
+        ):
+            reductions.add(node.lineno)
         if isinstance(node, ast.Call):
             name = (
                 node.func.attr
@@ -414,11 +464,17 @@ def static_hints(source: bytes) -> Record:
                         ast.Name(id="__name__"),
                     ):
                         label = "entry"
-        if label and isinstance(node, (ast.expr, ast.stmt)):
+        if label and isinstance(node, (ast.expr, ast.stmt)) and (node.lineno, label) not in seen:
             locations.append({"line": node.lineno, "kind": label})
-        if len(locations) >= 128:
-            break
-    return {"source": "static", "locations": sorted(locations, key=lambda v: v["line"])}
+            seen.add((node.lineno, label))
+    # The reference adapter uses a manually reduced loss. Prefer recognized
+    # loss calls when present, including calls on a different physical line.
+    if not any(item["kind"] == "loss" for item in locations):
+        locations.extend({"line": line, "kind": "loss"} for line in sorted(reductions))
+    locations.sort(key=lambda v: v["line"])
+    if len(locations) > 128:
+        locations = sorted(representative_sites(locations)[:128], key=lambda v: v["line"])
+    return {"source": "static", "locations": locations}
 
 
 def as_value(spec: Record, name: str, value: int | str):

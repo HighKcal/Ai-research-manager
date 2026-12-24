@@ -7,7 +7,7 @@ from pydantic import Field
 from .access import Id
 from .catalog import Input
 from .common import Problem, Record, decode, encode, fingerprint, require
-from .gpu_planner import Width
+from .gpu_planner import Width, representative_sites
 
 LIMIT = 16 * 1024
 ERR = "gpu_advice_invalid"
@@ -162,7 +162,7 @@ def summary(view: Record, obs: Record | None = None) -> Record:
     locations = []
     seen = set()
     sites = view["static"]["locations"]
-    for item in sites:
+    for item in representative_sites(sites):
         point = item["line"], item["kind"]
         if point not in seen:
             seen.add(point)
@@ -242,14 +242,10 @@ def simulate(raw: bytes) -> bytes:
         risks.append("memory_pressure")
     if len(data["candidates"]) > 1:
         risks.append("batch_statistics")
-    findings = []
-    for x in data["locations"]:
-        if not any(f["lines"] == x["lines"] for f in findings):
-            findings.append(
-                {k: x[k] for k in ("path", "lines", "evidence_id")} | {"confidence": "low"}
-            )
-        if len(findings) == 8:
-            break
+    findings = [
+        {k: x[k] for k in ("path", "lines", "evidence_id")} | {"confidence": "low"}
+        for x in data["locations"][:8]
+    ]
     return encode(
         {
             "schema": 1,

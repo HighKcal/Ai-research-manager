@@ -323,3 +323,85 @@ def test_t19_python_lines_bound_static_evidence(newline):
     accepted = static_hints(newline * 4096 + b"opt.step()")
     packet = summary(sample_view() | {"static": accepted})
     assert packet["locations"][0]["lines"] == [4097, 4097]
+
+
+def test_t19_flat_reference_adapter_retains_distinct_sites():
+    from airm import gpu_advice as advice
+    from airm.common import PLATFORM
+
+    source = (PLATFORM / "configs/gpu/adapter.py").read_bytes()
+    hints = static_hints(source)
+    data = advice.summary(sample_view() | {"static": hints})
+    answer = advice.validate(data, advice.simulate(encode(data).encode()))
+    sites = {f["evidence_id"]: f for f in data["locations"]}
+    found = {sites[f["evidence_id"]]["kind"] for f in answer["findings"]}
+    assert {"entry", "argument", "loss", "backward", "save"} <= found
+    assert "save_checkpoint" not in encode(answer) and "train(" not in encode(data)
+
+
+@pytest.mark.parametrize("continuation", [b"", b"\n", b"\\\n"])
+def test_t19_long_continued_chain_is_not_parsed(monkeypatch, continuation):
+    from airm import gpu_planner
+
+    program = b"loss=(1" + (b"+" + continuation + b"1") * 1300 + b")\noptimizer.step()"
+
+    def unsafe(*args, **kw):
+        pytest.fail("oversize expression reached parser")
+
+    monkeypatch.setattr(gpu_planner.ast, "parse", unsafe)
+    assert static_hints(program) == {"source": "unknown", "locations": []}
+
+
+def test_t19_reserve_space_for_late_entry_and_save():
+    from airm import gpu_advice as advice
+
+    source = b'parser.add_argument("--flag")\n' * 240 + SOURCE.encode()
+    hints = static_hints(source)
+    data = advice.summary(sample_view() | {"static": hints})
+    reply = advice.validate(data, advice.simulate(encode(data).encode()))
+    selected = {item["evidence_id"] for item in reply["findings"]}
+    assert len(hints["locations"]) <= 128
+    assert data["truncated"] and len(data["locations"]) <= 32
+    assert {"entry", "loss", "update", "save"} <= {
+        x["kind"] for x in data["locations"] if x["evidence_id"] in selected
+    }
+    assert PRIVATE not in encode(data)
+
+
+def test_t19_source_diagnostics_stay_local_and_do_not_reach_logs():
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        hints = static_hints(b'path="private\\q"\nloss.backward()')
+    assert not caught and "private" not in encode(hints)
+    assert hints["locations"] == [{"line": 2, "kind": "backward"}]
+
+
+@pytest.mark.parametrize(
+    "initial", [b"loss = None", b"loss = 0", b"loss = last", b"loss = float(0)"]
+)
+def test_t19_loss_initialization_is_not_evidence(initial):
+    from airm import gpu_advice as advice
+
+    hints = static_hints(initial + b"\n" + SOURCE.encode())
+    assert [s["line"] for s in hints["locations"] if s["kind"] == "loss"] == [10]
+    view = advice.summary(sample_view() | {"static": hints})
+    reply = advice.validate(view, advice.simulate(encode(view).encode()))
+    assert [10, 10] in [f["lines"] for f in reply["findings"]]
+
+
+def test_t19_multiline_loss_is_one_site_and_preserves_the_call():
+    src = b"loss = (\n  F.cross_entropy(output,target)\n)\nloss.backward()"
+    hints = static_hints(src)
+    assert [s["line"] for s in hints["locations"] if s["kind"] == "loss"] == [2]
+
+
+def test_t19_one_line_two_distinct_evidence_ids():
+    from airm import gpu_advice as advice
+
+    hints = static_hints(b"F.cross_entropy(logits, targets).backward()")
+    data = advice.summary(sample_view() | {"static": hints})
+    out = advice.validate(data, advice.simulate(encode(data).encode()))
+    sites = {s["evidence_id"]: s["kind"] for s in data["locations"]}
+    assert {sites[f["evidence_id"]] for f in out["findings"]} == {"loss", "backward"}
