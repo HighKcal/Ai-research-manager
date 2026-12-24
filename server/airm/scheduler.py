@@ -9,6 +9,7 @@ from pathlib import Path
 from . import (
     desktop,
     devices,
+    gpu_failures,
     gpu_plans,
     gpu_profile,
     gpu_profiles,
@@ -245,6 +246,8 @@ def finalize(store: Store, row: Record, evidence: Record):
     # Discard stale callbacks before sealing files or rescanning a long trace.
     with store.tx() as db:
         expect(owned(db, key, row["token"]), row["version"])
+        tag = row["plan"].get("gpu")
+        headroom = gpu_plans.get(db, tag["gpu_plan_id"])["policy"]["headroom_mib"] if tag else 768
     folder = store.root / "runs" / key
     changes = read_evidence(folder, row)
     guard = changes.pop("reason", None)
@@ -289,9 +292,15 @@ def finalize(store: Store, row: Record, evidence: Record):
     observation = None
     if gpu_profile.eligible(facts) and facts["started_at"] and facts["ended_at"]:
         report = gpu_reports.collect(facts, folder, data) if facts["plan"].get("gpu") else None
-        observation = gpu_profile.observe(folder, facts, data.get("cuda_trace_id"))
+        observation = gpu_profile.observe(
+            folder, facts, data.get("cuda_trace_id"), headroom_mib=headroom
+        )
         if report:
             gpu_reports.attach(facts, observation, report)
+        if final == "failed" or (report and report["status"] == "failed"):
+            observation["details"]["failure"] = gpu_failures.classify(
+                facts, evidence, observation, guard, folder, bool(data.get("cuda_trace_id"))
+            )
         if data.get("cuda_trace_id") and observation["details"].get("reason") in (
             "trace_changed",
             "trace_missing",

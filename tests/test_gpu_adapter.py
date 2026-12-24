@@ -139,3 +139,59 @@ def test_t13_invalid_spec_is_not_a_free_train(tmp_path):
         env["AIRM_GPU_SPEC"] = bad
         run_cpu(out, env, args, False)
         assert not os.listdir(out)
+
+
+def test_t15_real_cpu_failure_keeps_verified_prefix_without_cuda_promotion(tmp_path):
+    """Inject faults into the CPU tensor path, without modifying the registered program."""
+    from airm.gpu_reports import check
+
+    for exception, code in (
+        ("MemoryError", "host_oom"),
+        ("torch.OutOfMemoryError", "runtime"),
+        ("ArithmeticError", "numeric"),
+    ):
+        out, row, env, args = cpu_case(tmp_path, "train")
+        script = f"""
+import sys,runpy,torch
+sys.argv = sys.argv[1:]
+calls = 0
+original = torch.Tensor.backward
+def break_step(self,*args,**kw):
+    global calls
+    calls += 1
+    if calls == 6:
+        raise {exception}("CUDA out of memory. private exception arguments")
+    return original(self,*args,**kw)
+torch.Tensor.backward = break_step
+runpy.run_path(sys.argv[0],run_name="__main__")
+"""
+        row["started_ns"] = time.monotonic_ns()
+        run_cpu(out, env, args[:2] + ["-c", script] + args[2:], False)
+        row["ended_ns"] = time.monotonic_ns()
+        files, metric = inventory(out, True, large=True)
+        assert not metric and set(files) == {"airm-steps.jsonl", "airm-report.json"}
+        report = check(row, out, files)
+        assert (
+            report["status"] == "failed" and report["updates"] == 1 and "throughput" not in report
+        )
+        fault = report["failure"]
+        assert fault["backend"] == "cpu" and fault["code"] == code
+        assert fault["last_update"] == 1 and fault["phase"] == "backward" and fault["seq"] == 3
+        assert fault["allocated_b"] is fault["free_b"] is None
+        assert "private" not in (out / "airm-report.json").read_text()
+
+
+def test_t15_metrics_save_failure_preserves_model_but_not_success(tmp_path):
+    from airm.gpu_reports import check
+
+    out, row, env, args = cpu_case(tmp_path, "train")
+    (out / "metrics.tmp").write_text("collision")
+    row["started_ns"] = time.monotonic_ns()
+    run_cpu(out, env, args, False)
+    row["ended_ns"] = time.monotonic_ns()
+    files, metric = inventory(out, True, large=True)
+    assert not metric and (out / "metrics.tmp").read_text() == "collision"
+    result = check(row, out, files)
+    assert result["status"] == "failed" and "throughput" not in result
+    assert result["failure"]["phase"] == "save" and result["failure"]["code"] == "storage"
+    assert result["updates"] == 10 and result["model_hash"] == files["model.json"]["sha256"]

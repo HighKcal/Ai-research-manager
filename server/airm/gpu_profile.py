@@ -9,6 +9,7 @@ from typing import BinaryIO
 from .common import Problem, Record, decode, encode, now, require
 from .db import DB
 from .files import beneath, root_handle
+from .gpu_failures import MIB, Pressure
 
 MAX_LINE = 64 * 1024
 MAX_GAP_NS = 1_500_000_000
@@ -121,6 +122,13 @@ def check_sample(item: Record, row: Record, previous: int) -> int:
         and all(item[k] == row.get(k) for k in ("boot", "invocation", "cgroup") if k in item)
         and gpu.get("source", origin(row)) == origin(row)
         and (
+            "total_bytes" not in gpu
+            or ((row.get("actual") or {}).get("device") or {}).get(
+                "total_bytes", gpu["total_bytes"]
+            )
+            == gpu["total_bytes"]
+        )
+        and (
             gpu.get("uuid") == row["plan"]["gpu_uuid"]
             or ("uuid" not in gpu and gpu.get("state") in ("absent", "probe_error"))
         ),
@@ -144,6 +152,8 @@ def summarize(
     identity: Record | None = None,
     source: str | None = None,
     initial_events: Record | None = None,
+    headroom_b: int = 768 * MIB,
+    device_bytes: int | None = None,
 ) -> Record:
     """Single pass, bounded buffers and counters. Times are monotonic nanoseconds."""
     if type(start) is not int or type(end) is not int or not 0 < start <= end < 2**63:
@@ -153,8 +163,9 @@ def summarize(
     last_valid = start
     peak = ram = low = cpu_start = cpu_end = ram_high = None
     external = external_peak = None
+    pressure = Pressure(headroom_b)
     cpu_count = 0
-    total = None
+    total = device_bytes
     errors: Counter[str] = Counter()
     first_events = (
         {k: number(initial_events[k]) for k in ("oom", "oom_kill")} if initial_events else {}
@@ -242,12 +253,13 @@ def summarize(
                 cpu_end = current_cpu
                 if cpu_start is None:
                     cpu_start = cpu_end
+            occupancy = None
             if not absent and gpu.get("external_count") is not None:
                 external = max(external or 0, number(gpu["external_count"]))
                 if gpu.get("external_vram_bytes") is not None:
-                    external_peak = max(
-                        external_peak or 0, number(gpu["external_vram_bytes"], size)
-                    )
+                    occupancy = number(gpu["external_vram_bytes"], size)
+                    external_peak = max(external_peak or 0, occupancy)
+            pressure.feed(free if not issues and amount is not None else None, occupancy)
         except Problem as exc:
             invalid = exc.code
         except ValueError, TypeError, KeyError, RecursionError, OverflowError:
@@ -293,6 +305,7 @@ def summarize(
             else None,
             "external_count_max": external,
             "external_peak_b": external_peak,
+            "pressure": pressure.summary(),
         },
     }
 
@@ -301,7 +314,7 @@ def eligible(row: Record) -> bool:
     return bool(row["device"] == "gpu" and row["plan"].get("research"))
 
 
-def observe(folder: Path, row: Record, expected=None) -> Record:
+def observe(folder: Path, row: Record, expected=None, *, headroom_mib: int = 768) -> Record:
     actual = row.get("actual") or {}
     device = actual.get("device", {})
     source = origin(row)
@@ -330,6 +343,8 @@ def observe(folder: Path, row: Record, expected=None) -> Record:
                 identity=ids,
                 source=source,
                 initial_events=actual.get("memory_events_before"),
+                headroom_b=headroom_mib * MIB,
+                device_bytes=device.get("total_bytes"),
             )
             current = os.fstat(fd)
             with root_handle(folder) as check, beneath(check, "resources.jsonl") as again:

@@ -63,7 +63,11 @@ class Rig:
 
     def start(self, store, row):
         assert not self.services
-        self.services[row["unit"]] = props(row) | {"InvocationID": uid()}
+        self.services[row["unit"]] = props(row) | {
+            "InvocationID": uid(),
+            "Result": "success",
+            "ExecMainStatus": "0",
+        }
         if self.block_at == "reserved":
             return
         self.supervise(row)

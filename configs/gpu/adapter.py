@@ -6,6 +6,8 @@ import json
 import math
 import os
 import random
+import re
+import sys
 import time
 from pathlib import Path
 
@@ -57,6 +59,36 @@ def arguments():
     return spec
 
 
+def allocation_message(error):
+    """Recognize only the allocator diagnostic. Unknown or mixed text needs review."""
+    text = str(error)
+    if error.__context__ is not None or error.__cause__ is not None:
+        return False
+    if text == "CUDA out of memory.":
+        return True
+    if len(text) > 8192 or not text.isascii() or not text.isprintable():
+        return False
+    size = r"\d+(?:\.\d+)? (?:bytes|KiB|MiB|GiB|TiB)"
+    prefix = re.match(rf"CUDA out of memory\. Tried to allocate {size}\.", text)
+    if not prefix:
+        return False
+    tail = text[prefix.end() :].strip()
+    # Device and process statistics can disclose other jobs. Do not publish them.
+    statistics = (
+        rf"GPU 0 has a total capacity of {size}(?: of which {size} is free)?\.",
+        rf"(?:Including non-PyTorch memory, this process|Process \d+) has {size} memory in use\.",
+        rf"Of the allocated memory {size} is allocated by PyTorch,(?: with {size} allocated in private pools \(e\.g\., CUDA Graphs\),)? and {size} is reserved by PyTorch but unallocated\.",
+        r"If reserved but unallocated memory is large try setting PYTORCH_(?:CUDA_)?ALLOC_CONF=expandable_segments:True to avoid fragmentation\.",
+        r"See documentation for Memory Management +\(https://(?:docs\.)?pytorch\.org/(?:docs/)?stable/notes/cuda\.html#environment-variables\)",
+    )
+    while tail:
+        part = next((m for s in statistics if (m := re.match(s, tail))), None)
+        if part is None:
+            return False
+        tail = tail[part.end() :].lstrip()
+    return True
+
+
 class Journal:
     def __init__(self, out, spec, backend, torch):
         self.out = out
@@ -91,8 +123,13 @@ class Journal:
             "validation": "fixed_256",
         }
         self.plan = spec
+        self.saved = None
+        self.stage = "load"
+        self.start = time.monotonic_ns()
+        (self.out / "airm-steps.jsonl").touch(exist_ok=False)
 
-    def begin(self):
+    def begin(self, stage):
+        self.stage = stage
         if self.cuda:
             self.torch.cuda.synchronize()
             self.torch.cuda.reset_peak_memory_stats()
@@ -133,10 +170,68 @@ class Journal:
         with (self.out / "airm-steps.jsonl").open("a") as f:
             f.write(encode(row) + "\n")
 
-    def finish(self, model):
+    def fail(self, error):
+        # An OOM exception class can be shared by CPU and CUDA allocators.
+        # The stage, device context and independent run evidence are mandatory.
+        is_cuda_oom = (
+            self.cuda
+            and type(error) is self.torch.cuda.OutOfMemoryError
+            and allocation_message(error)
+            and self.torch.cuda.is_initialized()
+            and self.torch.cuda.current_device() == 0
+            and self.torch.cuda.device_count() == 1
+        )
+        code, kind = (
+            ("cuda_out_of_memory", "torch.cuda.OutOfMemoryError")
+            if is_cuda_oom
+            else ("host_oom", "MemoryError")
+            if isinstance(error, MemoryError)
+            else ("numeric", "ArithmeticError")
+            if isinstance(error, ArithmeticError)
+            else ("storage", "OSError")
+            if isinstance(error, OSError)
+            else ("data", "ValueError")
+            if isinstance(error, ValueError)
+            else ("runtime", "RuntimeError")
+        )
+        free = allocated = reserved = peak_a = peak_r = None
+        if self.cuda:
+            cuda = self.torch.cuda
+            free = cuda.mem_get_info()[0]
+            allocated = cuda.memory_allocated()
+            reserved = cuda.memory_reserved()
+            peak_a = cuda.max_memory_allocated()
+            peak_r = cuda.max_memory_reserved()
+            self.allocated = max(peak_a, self.allocated or 0)
+            self.reserved = max(peak_r, self.reserved or 0)
+        self.finish(
+            self.saved,
+            {
+                "code": code,
+                "exception": kind,
+                "backend": self.config["backend"],
+                "device": os.environ["CUDA_VISIBLE_DEVICES"] if self.cuda else "cpu",
+                "phase": self.stage,
+                "last_update": self.update,
+                "last_checkpoint": None,
+                "shape_bucket": 0 if self.stage in {"load", "save"} else 16 if self.update else 8,
+                "requested_b": None,
+                "free_b": free,
+                "allocated_b": allocated,
+                "reserved_b": reserved,
+                "allocated_peak_b": peak_a,
+                "reserved_peak_b": peak_r,
+                "seq": self.seq + 1,
+                "elapsed_ms": (time.monotonic_ns() - self.start) / 1_000_000,
+            },
+        )
+
+        return is_cuda_oom
+
+    def finish(self, model, failure=None):
         report = self.key | {
             "purpose": self.plan["purpose"],
-            "model_hash": digest(model),
+            "model_hash": digest(model) if model is not None else None,
             "actual_config": self.config,
             "framework": {"name": "torch", "version": str(self.torch.__version__)},
             "device": os.environ["CUDA_VISIBLE_DEVICES"] if self.cuda else "cpu",
@@ -147,8 +242,8 @@ class Journal:
             "tokens": self.units,
             "allocated_peak_b": self.allocated,
             "reserved_peak_b": self.reserved,
-            "status": "complete",
-            "failure": None,
+            "status": "failed" if failure else "complete",
+            "failure": failure,
             "checkpoint_manifest": None,
         }
         publish(self.out / "airm-report.json", report)
@@ -157,7 +252,7 @@ class Journal:
 def train(journal, torch, np):
     j = journal
     device = j.config["backend"]
-    j.begin()
+    j.begin("load")
     seed = int.from_bytes(hashlib.sha256(j.config["seed"].encode()).digest()[:4], "big")
     rng = random.Random(seed)
     numpy = np.random.default_rng(seed)
@@ -173,26 +268,31 @@ def train(journal, torch, np):
     j.emit("load")
     total = 3 if j.plan["purpose"] == "probe" else 10
     for step in range(total):
-        j.begin()
+        j.begin("group")
         samples = order[step * 16 : (step + 1) * 16]
         width = 8 if step == 0 else 16
         lengths = [width] + [1 + i % width for i in samples[1:]]
         count = sum(lengths)
-        mask = (
-            torch.arange(width, device=device)[None, :]
-            < torch.tensor(lengths, device=device)[:, None]
-        )
-        # Generate a whole logical group in a fixed order. Split only the model work.
-        x = torch.randn(16, width, 4, device=device) * float(numpy.uniform(0.95, 1.05))
+        # Keep the logical order and loss denominator on the host. Only the
+        # chosen microbatch crosses the device boundary at a time.
+        mask = torch.arange(width)[None, :] < torch.tensor(lengths)[:, None]
+        x = torch.randn(16, width, 4) * float(numpy.uniform(0.95, 1.05))
         x += (rng.random() - 0.5) * 0.01
         w.grad = None
         losses = []
         for start in range(0, 16, j.micro):
             part = slice(start, start + j.micro)
-            residual = x[part] @ w - x[part] @ target
-            loss = (residual.square() * mask[part]).sum() / count
+            j.stage = "input"
+            batch = x[part].to(device)
+            valid_mask = mask[part].to(device)
+            j.stage = "forward"
+            residual = batch @ w - batch @ target
+            loss = (residual.square() * valid_mask).sum() / count
+            j.stage = "backward"
             loss.backward()
             losses.append(loss.detach())
+            del batch, valid_mask, residual, loss
+        j.stage = "optimizer"
         with torch.no_grad():
             value = float(torch.stack(losses).sum())
             if not math.isfinite(value):
@@ -204,15 +304,15 @@ def train(journal, torch, np):
             w.add_(velocity, alpha=-0.03 / (1 + step))
             ema.mul_(0.99).add_(w, alpha=0.01)
         j.emit("warmup" if step == 0 else "update", count, width, samples, value)
-    j.begin()
+    j.begin("validation")
     with torch.no_grad():
         valid = torch.arange(1024, device=device, dtype=torch.float32).reshape(16, 16, 4).sin()
         score = float(((valid @ w) - (valid @ target)).square().mean())
     j.emit("validation", 256, 16)
-    j.begin()
+    j.begin("save")
     model = {"weights": w.detach().tolist(), "ema": ema.tolist(), "update": j.update}
     publish(j.out / "model.json", model)
-    j.emit("save")
+    j.saved = model
     if j.plan["purpose"] != "probe":
         observation = json.loads(os.environ["AIRM_EVALUATION"]) | {"value": score}
         publish(
@@ -223,6 +323,7 @@ def train(journal, torch, np):
                 "observations": [observation],
             },
         )
+    j.emit("save")
     j.finish(model)
 
 
@@ -236,7 +337,15 @@ def main():
 
     torch.set_num_threads(1)
     journal = Journal(Path(os.environ["AIRM_OUTPUT"]), spec, backend, torch)
-    train(journal, torch, numpy)
+    try:
+        train(journal, torch, numpy)
+    except (RuntimeError, ArithmeticError, ValueError, MemoryError, OSError) as exc:
+        # Publish only the unambiguous class. Prior warnings and chained
+        # failures must not silently become permission for another attempt.
+        if journal.fail(exc):
+            print("AIRM: torch.cuda.OutOfMemoryError", file=sys.stderr, flush=True)
+            raise SystemExit(1) from None
+        raise
 
 
 if __name__ == "__main__":

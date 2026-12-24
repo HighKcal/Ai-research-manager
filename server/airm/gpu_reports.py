@@ -13,11 +13,12 @@ import struct
 from collections import Counter
 from pathlib import Path
 
+from . import gpu_failures
 from .common import Problem, Record, decode, digest, encode, fingerprint, require
 from .files import beneath, read_fd, root_handle
 
 ADAPTER = "masked-linear-v1"
-ENTRY_HASH = "cdecf7990663a1fdd75c8a704fc4fc6fa96fdde47e06271725c796f1e1279cf4"
+ENTRY_HASH = "fcf2f5f01037c5ce7cde68d07f63183ad61f4276676124eac0b6a7e56bd507fa"
 REPORT = "airm-training-v1"
 MAX_REPORT = 256 * 1024
 MAX_ROW = 16 * 1024
@@ -121,6 +122,70 @@ def fp32(n: object) -> bool:
     )
 
 
+def failure_prefix(fault: Record, count: int) -> tuple[int, int]:
+    phase, n = fault["phase"], fault["last_update"]
+    require(type(n) is int and 0 <= n <= count, "gpu_update")
+    if phase == "load":
+        require(n == 0, "gpu_phase")
+        return 0, 0
+    if phase in gpu_failures.STAGES or phase in {"group", "optimizer"}:
+        require(n < count, "gpu_phase")
+        return 1 + n, 16 if n else 8
+    require(phase in ("validation", "save") and n == count, "gpu_phase")
+    return 1 + n + int(phase == "save"), 16 if phase == "validation" else 0
+
+
+def check_failure(row: Record, fault: Record, count: int, cuda: bool, device: str) -> int:
+    length, bucket = failure_prefix(fault, count)
+    code = fault["code"]
+    elapsed = fault["elapsed_ms"]
+    want = fault["requested_b"]
+    require(
+        code in gpu_failures.EXCEPTIONS
+        and type(elapsed) in (int, float)
+        and 1e-6 <= elapsed <= 86400_000
+        and (
+            want is None
+            or (code == "cuda_out_of_memory" and type(want) is int and 0 < want < 2**53)
+        ),
+        "gpu_failure",
+    )
+    mem = {
+        key: fault[key]
+        for key in ("free_b", "allocated_b", "reserved_b", "allocated_peak_b", "reserved_peak_b")
+    }
+    if cuda:
+        size = row["actual"]["device"]["total_bytes"]
+        require(
+            type(size) is int
+            and 0 < size < 2**53
+            and all(type(n) is int and 0 <= n <= size for n in mem.values())
+            and mem["allocated_b"] <= mem["reserved_b"] <= mem["reserved_peak_b"]
+            and mem["allocated_b"] <= mem["allocated_peak_b"] <= mem["reserved_peak_b"]
+            and mem["reserved_b"] + mem["free_b"] <= size,
+            "gpu_allocation",
+        )
+    else:
+        require(
+            code != "cuda_out_of_memory" and all(n is None for n in mem.values()), "gpu_failure"
+        )
+    expected = mem | {
+        "code": code,
+        "exception": gpu_failures.EXCEPTIONS[code],
+        "backend": "cuda" if cuda else "cpu",
+        "device": device,
+        "phase": fault["phase"],
+        "last_update": fault["last_update"],
+        "last_checkpoint": None,
+        "shape_bucket": bucket,
+        "requested_b": want,
+        "seq": length + 1,
+        "elapsed_ms": elapsed,
+    }
+    require(encode(fault) == encode(expected), "gpu_failure")
+    return length
+
+
 def check(row: Record, out: Path, files: Record) -> Record:
     """Raises on any missing, duplicated, partial or inconsistent required observation."""
     params = spec(row)
@@ -138,9 +203,17 @@ def check(row: Record, out: Path, files: Record) -> Record:
     with root_handle(out) as root:
         report = decode(sealed(root, files, "airm-report.json", MAX_REPORT))
         raw = sealed(root, files, "airm-steps.jsonl", MAX_STEPS * MAX_ROW)
-        model = decode(sealed(root, files, "model.json", MAX_ROW))
+        failed = report["status"] == "failed"
+        saved = not failed or "model.json" in files
+        if failed:
+            require(
+                "metrics.json" not in files and (not saved or report["failure"]["phase"] == "save"),
+                "gpu_failed_output",
+            )
+        model = decode(sealed(root, files, "model.json", MAX_ROW)) if saved else None
     require(
-        isinstance(model, dict)
+        not saved
+        or isinstance(model, dict)
         and set(model) == {"weights", "ema", "update"}
         and type(model["update"]) is int
         and model["update"] == count
@@ -164,8 +237,16 @@ def check(row: Record, out: Path, files: Record) -> Record:
     if cuda:
         require(row["actual"]["device"]["uuid"] == device, "gpu_device")
     phases = ["load", "warmup"] + ["update"] * (count - 1) + ["validation", "save"]
-    require(raw.endswith(b"\n") and raw.count(b"\n") == len(phases), "gpu_phases")
-    rows = raw[:-1].split(b"\n")
+    fault = report["failure"] if failed else None
+    if failed:
+        require(isinstance(fault, dict), "gpu_failure")
+        assert isinstance(fault, dict)
+        phases = phases[: check_failure(row, fault, count, cuda, device)]
+    require(
+        (raw.endswith(b"\n") and raw.count(b"\n") == len(phases)) if phases else not raw,
+        "gpu_phases",
+    )
+    rows = raw[:-1].split(b"\n") if raw else []
     total = timed = update = 0
     duration = overhead = 0.0
     elapsed_ns = 0
@@ -220,6 +301,12 @@ def check(row: Record, out: Path, files: Record) -> Record:
             "loss": loss,
         }
         require(encode(step) == encode(expected), "gpu_step")
+    if fault is not None:
+        elapsed_ns += round(fault["elapsed_ms"] * 1_000_000)
+        if cuda:
+            allocated = max(allocated or 0, fault["allocated_peak_b"])
+            reserved = max(reserved or 0, fault["reserved_peak_b"])
+            require(reserved <= row["actual"]["device"]["total_bytes"], "gpu_allocation")
     timeout = row["plan"]["research"]["timeout_s"]
     require(
         elapsed_ns <= row["ended_ns"] - row["started_ns"]
@@ -227,7 +314,7 @@ def check(row: Record, out: Path, files: Record) -> Record:
         "gpu_elapsed",
     )
     expected = identity | {
-        "model_hash": fingerprint(model),
+        "model_hash": fingerprint(model) if saved else None,
         "purpose": purpose,
         "actual_config": config,
         "framework": fw,
@@ -239,33 +326,39 @@ def check(row: Record, out: Path, files: Record) -> Record:
         "tokens": total,
         "allocated_peak_b": allocated,
         "reserved_peak_b": reserved,
-        "status": "complete",
-        "failure": None,
+        "status": "failed" if failed else "complete",
+        "failure": fault,
         "checkpoint_manifest": None,
     }
     require(encode(report) == encode(expected), "gpu_report")
-    speed = timed * 1000 / duration
-    require(math.isfinite(speed), "gpu_elapsed")
-    return {
-        "status": "verified",
+    result = {
         "purpose": purpose,
         "updates": update,
         "tokens": total,
         "samples": update * 16,
         "unit": "tokens",
         "phases": expected["phases"],
-        "throughput": speed,
-        "timed_units": timed,
-        "timed_ms": duration,
-        "validation_save_ms": overhead,
         "allocated_b": allocated,
         "reserved_b": reserved,
         "framework": fw,
         "actual_config": config,
         "update_peaks_b": peaks,
-        "model_hash": expected["model_hash"],
         "report_hash": files["airm-report.json"]["sha256"],
         "steps_hash": files["airm-steps.jsonl"]["sha256"],
+    }
+    if failed:
+        if saved:
+            result["model_hash"] = expected["model_hash"]
+        return result | {"status": "failed", "failure": fault}
+    speed = timed * 1000 / duration
+    require(math.isfinite(speed), "gpu_elapsed")
+    return result | {
+        "status": "verified",
+        "throughput": speed,
+        "timed_units": timed,
+        "timed_ms": duration,
+        "validation_save_ms": overhead,
+        "model_hash": expected["model_hash"],
     }
 
 

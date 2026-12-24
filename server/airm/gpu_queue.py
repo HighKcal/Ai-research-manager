@@ -611,7 +611,11 @@ def check_attempts(db: DB, parent: Record, profile: Record, history: list[Record
             ("model_hash", "model.json"),
             ("steps_hash", "airm-steps.jsonl"),
         ):
-            if report.get("status") == "verified" or k in report:
+            if (
+                report.get("status") == "verified"
+                or k in report
+                or (report.get("status") == "failed" and k != "model_hash")
+            ):
                 require(
                     k in report
                     and db.execute(
