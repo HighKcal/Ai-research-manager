@@ -15,6 +15,7 @@ from .catalog import Input, capture, project
 from .common import Problem, Record, boot_id, digest, encode, fingerprint, now, require, uid
 from .db import DB, Store, all_rows, control, event, expect, one
 from .files import hash_tree
+from .gpu_advice import Hash
 from .gpu_planner import Policy, regular_purpose
 from .isolate import PYTHON
 from .results import summary
@@ -77,6 +78,7 @@ class Choice(Input):
     preview_hash: str = Field(pattern="^[0-9a-f]{64}$")
     selected_candidate_id: str = Field(pattern="^[0-9a-f]{64}$")
     policy: Policy
+    advice_hash: Hash | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class Batch(Write):
@@ -357,6 +359,13 @@ def submit(
         from .gpu_profiles import save_choices
 
         save_choices(db, p, body, entries, choices or {})
+        linked = {
+            entries[c.position - 1]["run_id"]: c.advice_hash
+            for c in body.gpu_choices
+            if c.advice_hash
+        }
+        if linked:
+            receipt["gpu_advice"] = linked
     if p["spec"].get("training") == "cuda":
         training.validate_pair(db, receipt["batch_id"])
     return receipt

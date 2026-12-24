@@ -285,6 +285,14 @@ def operation(
     if kind == "batch":
         from .jobs import batch_status
 
+        if "gpu_advice" in result:
+            from . import gpu_consult
+
+            try:
+                gpu_consult.check_batch(db, key, op["project_id"], result)
+            except Problem, TypeError, KeyError, ValueError, AttributeError:
+                result.pop("gpu_advice", None)
+
         result["runs"] = db.execute(
             "SELECT run_id,state,version FROM runs WHERE batch_id=? ORDER BY position",
             (result["batch_id"],),

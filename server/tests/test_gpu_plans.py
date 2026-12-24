@@ -24,7 +24,7 @@ AUTO = {
 ROOT = PLATFORM / "configs/gpu"
 
 
-def example(lab, monkeypatch, *, changed=False, props=None):
+def example(lab, monkeypatch, *, changed=False, props=None, simulation=False):
     root = lab.path / "masked"
     root.mkdir()
     shutil.copyfile(ROOT / "adapter.py", root / "adapter.py")
@@ -32,7 +32,7 @@ def example(lab, monkeypatch, *, changed=False, props=None):
         with (root / "adapter.py").open("a") as f:
             f.write("# edited\n")
     config = decode((ROOT / "project.example.json").read_bytes())
-    config.update(root=str(root), gpu_uuid=UUID)
+    config.update(root=str(root), gpu_uuid=UUID, simulation=simulation)
     config["research"]["venv"] = None
     original = research.environment
     monkeypatch.setattr(

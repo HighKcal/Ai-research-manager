@@ -572,6 +572,11 @@ def save_choices(
         basis = {
             k: v for k, v in data.items() if k not in ("candidates", "argv", "requested", "static")
         }
+        if choice.advice_hash:
+            from . import gpu_consult
+
+            basis["advice_op_id"] = body.op_id
+            basis["advice"] = gpu_consult.reference(db, data, choice.profile_id, choice.advice_hash)
         basis["selected"] = item
         basis["evidence_hash"] = fingerprint([entry["run_id"], entry["plan"], basis])
         db.execute(
@@ -590,7 +595,19 @@ def save_choices(
 
 
 def choice_for(db: DB, key: str) -> Record | None:
-    return db.execute("SELECT * FROM gpu_choices WHERE run_id=?", (key,)).fetchone()
+    row = db.execute("SELECT * FROM gpu_choices WHERE run_id=?", (key,)).fetchone()
+    if row and "advice" in row["basis"]:
+        from . import gpu_consult
+
+        try:
+            run = one(db, "SELECT revision_id,batch_id FROM runs WHERE run_id=?", key)
+            gpu_consult.check_reference(db, row | run, row["basis"])
+        except Problem, KeyError, TypeError, ValueError, AttributeError:
+            row["basis"].pop("advice")
+            row["basis"]["advice_unavailable"] = True
+    if row:
+        row["basis"].pop("advice_op_id", None)
+    return row
 
 
 def check_records(db: DB):
@@ -602,13 +619,18 @@ def check_records(db: DB):
             409,
         )
     for row in db.execute(
-        "SELECT c.*,r.plan_json,r.plan_hash,r.revision_id,p.profile_hash,p.revision_id AS registered FROM gpu_choices c JOIN runs r USING(run_id) JOIN gpu_profiles p USING(profile_id)"
+        "SELECT c.*,r.plan_json,r.plan_hash,r.revision_id,r.batch_id,p.profile_hash,p.revision_id AS registered FROM gpu_choices c JOIN runs r USING(run_id) JOIN gpu_profiles p USING(profile_id)"
     ):
         basis = row["basis"]
         integrity = basis.pop("evidence_hash", None)
         require(
             integrity == fingerprint([row["run_id"], row["plan"], basis]), "archive_choice", 409
         )
+        require(("advice" in basis) == ("advice_op_id" in basis), "archive_choice", 409)
+        if "advice" in basis:
+            from . import gpu_consult
+
+            gpu_consult.check_reference(db, row, basis)
         p = project(db, row["project_id"], inspect=False, history=True)
         registered = one(
             db, "SELECT spec_json FROM gpu_profiles WHERE profile_id=?", row["profile_id"]

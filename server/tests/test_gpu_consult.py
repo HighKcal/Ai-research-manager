@@ -35,6 +35,7 @@ def opener(p, c, profile, view, policy=POL):
         "mode": MODE,
         "input_hash": view["advisory"]["input_hash"],
         "limits": LIMITS,
+        "source_run_id": view["advisory"].get("source_run_id"),
     }
 
 

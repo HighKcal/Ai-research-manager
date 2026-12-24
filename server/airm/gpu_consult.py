@@ -47,6 +47,7 @@ class Open(Write):
     policy: Policy
     preview_hash: Hash
     input_hash: Hash
+    source_run_id: Id | None = Field(default=None, exclude_if=lambda v: v is None)
     limits: Limits
 
 
@@ -128,6 +129,10 @@ def decision(db: DB, r: Record) -> tuple[str, int]:
     if state in ("ready", "requested", "verified"):
         try:
             current(db, r)
+            if state != "verified":
+                require(
+                    latest(db, r["project_id"], r["revision_id"]) == r["source_run_id"], STALE, 409
+                )
         except Problem:
             return ("expired" if state == "ready" else "stale"), now()
     if state in ("ready", "requested"):
@@ -306,6 +311,39 @@ def check_records(db: DB):
     for r in db.execute("SELECT * FROM gpu_advice"):
         check_record(db, r, archive=True)
     check_links(db)
+    for op in db.execute(
+        "SELECT op_id,project_id,result_json FROM operations WHERE json_type(result_json,'$.gpu_advice') IS NOT NULL"
+    ):
+        check_batch(db, op["op_id"], op["project_id"], op["result"])
+
+
+def check_batch(db: DB, op_id: str, pid: str, receipt: Record):
+    """The original batch receipt pins which runs had an opt-in attachment."""
+    links = {}
+    for r in db.execute(
+        "SELECT c.run_id,c.profile_id,c.project_id,c.basis_json,r.batch_id,r.revision_id "
+        "FROM gpu_choices c JOIN runs r USING(project_id,run_id) "
+        "WHERE r.project_id=? AND r.batch_id=?",
+        (pid, receipt.get("batch_id")),
+    ):
+        basis = r["basis"]
+        if "advice" in basis:
+            require(
+                basis.get("advice_op_id") == op_id and isinstance(basis["advice"], dict),
+                INTEGRITY,
+                409,
+            )
+            check_reference(db, r, basis, receipt=receipt)
+            links[r["run_id"]] = basis["advice"].get("result_hash")
+    require(
+        links
+        and receipt.get("kind") == "batch"
+        and receipt.get("project_id") == pid
+        and receipt.get("gpu_advice") == links
+        and set(links).issubset(receipt["run_ids"]),
+        INTEGRITY,
+        409,
+    )
 
 
 def check_links(db: DB, *, scope: tuple[str, str] | None = None, op_id: str | None = None):
@@ -396,7 +434,7 @@ def detail(api: Api, key: str, pid: str | None):
     return api.read(read)
 
 
-def previous(db: DB, pid: str, rid: str) -> tuple[str | None, Record | None]:
+def latest(db: DB, pid: str, rid: str) -> str | None:
     # Just one non-probe from this revision. It is context, never a throughput estimate.
     recent = db.execute(
         "SELECT r.run_id FROM runs r LEFT JOIN gpu_attempts a USING(run_id,project_id) "
@@ -405,9 +443,11 @@ def previous(db: DB, pid: str, rid: str) -> tuple[str | None, Record | None]:
         "AND coalesce(a.purpose,'train')!='probe' ORDER BY r.released_at DESC,r.rowid DESC LIMIT 1",
         (pid, rid),
     ).fetchone()
-    if not recent:
-        return None, None
-    key = recent["run_id"]
+    return recent["run_id"] if recent else None
+
+
+def previous(db: DB, pid: str, rid: str) -> tuple[str | None, Record | None]:
+    key = latest(db, pid, rid)
     return key, source_observation(db, key)
 
 
@@ -450,6 +490,98 @@ def preview(db: DB, a: Record, ctx: gpu_profiles.Context, view: Record) -> Recor
         return {"advisory": {"state": "unavailable"}}
 
 
+def reference(db: DB, view: Record, profile_id: str, result_hash: str) -> Record:
+    """Rebuild the approved projection at commit, without waking any transport.
+
+    A manual choice already advanced the project version inside add_batch. The
+    verified preview carries the pre-insert version checked by that transaction.
+    """
+    pid = view["project_id"]
+    # Equal numeric summaries can recur across runs of one batch. Reuse the
+    # verified result, still attributed to its original, explicitly approved run.
+    _, obs = previous(db, pid, view["requested"]["revision_id"])
+    data = advice.summary(view, obs)
+    r = one(
+        db,
+        "SELECT * FROM gpu_advice WHERE project_id=? AND input_hash=? AND result_hash=? AND state='verified'",
+        pid,
+        fingerprint(data),
+        result_hash,
+        code=STALE,
+        status=409,
+    )
+    require(view["policy"]["advice"] == "agent", STALE, 409)
+    return evidence(db, r, view, profile_id)
+
+
+def evidence(db: DB, r: Record, basis: Record, profile_id: str) -> Record:
+    result = check_record(db, r)
+    require(
+        result
+        and r["profile_id"] == profile_id
+        and r["project_version"] == basis["project_version"]
+        and r["summary"]["preview_hash"] == basis["preview_hash"],
+        STALE,
+        409,
+    )
+    assert result
+    return {
+        "conversation_id": r["conversation_id"],
+        "task_id": r["task_id"],
+        "input_hash": r["input_hash"],
+        "result_hash": r["result_hash"],
+        "source_run_id": r["source_run_id"],
+        "candidate_ids": result["candidate_ids"],
+        "evidence_ids": [x["evidence_id"] for x in result["findings"]],
+    }
+
+
+def check_reference(db: DB, record: Record, basis: Record, *, receipt: Record | None = None):
+    """Reconcile a historic attachment, even if later runs changed the preview."""
+    ref = basis["advice"]
+    require(isinstance(ref, dict) and isinstance(ref.get("conversation_id"), str), INTEGRITY, 409)
+    if "run_id" in record:
+        op_id = basis.get("advice_op_id")
+        require(isinstance(op_id, str), INTEGRITY, 409)
+        op = (
+            receipt
+            or one(
+                db,
+                "SELECT result_json FROM operations WHERE op_id=? AND project_id=? AND state='recorded'",
+                op_id,
+                record["project_id"],
+                code=INTEGRITY,
+                status=409,
+            )["result"]
+        )
+        require(
+            op.get("kind") == "batch"
+            and op.get("project_id") == record["project_id"]
+            and op.get("batch_id") == record["batch_id"]
+            and isinstance(op.get("run_ids"), list)
+            and record["run_id"] in op["run_ids"]
+            and isinstance(op.get("gpu_advice"), dict)
+            and op["gpu_advice"].get(record["run_id"]) == ref.get("result_hash"),
+            INTEGRITY,
+            409,
+        )
+    r = one(
+        db,
+        "SELECT * FROM gpu_advice WHERE project_id=? AND conversation_id=?",
+        record["project_id"],
+        ref["conversation_id"],
+        code=INTEGRITY,
+        status=409,
+    )
+    require(
+        r["revision_id"] == record["revision_id"]
+        and (record.get("policy") or basis.get("policy") or {}).get("advice") == "agent"
+        and encode(ref) == encode(evidence(db, r, basis, record["profile_id"])),
+        INTEGRITY,
+        409,
+    )
+
+
 def create(key: str, body: Open, api: Api):
     view: Record = {}
 
@@ -484,9 +616,11 @@ def create(key: str, body: Open, api: Api):
         require(fingerprint(summary) == body.input_hash, STALE, 409)
         if existing := find(db, key, body.input_hash, a):
             check_record(db, existing)
+            require(existing["source_run_id"] == body.source_run_id, STALE, 409)
             info = receipt(db, existing, a)
             require(existing["task_id"] or info["state"] == "ready", STALE, 409)
             return info
+        require(source == body.source_run_id, STALE, 409)
         stamp = now()
         r = {
             "conversation_id": uid(),

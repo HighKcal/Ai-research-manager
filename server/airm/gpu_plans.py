@@ -6,13 +6,13 @@ from typing import Annotated
 from fastapi import APIRouter, Query
 from pydantic import Field
 
-from . import gpu_online, gpu_resume, jobs, research
+from . import gpu_consult, gpu_online, gpu_resume, jobs, research
 from . import gpu_planner as planner
 from . import gpu_profiles as profiles
 from . import gpu_reports as reports
 from .access import Api, Id, Write
 from .catalog import project
-from .common import Record, boot_id, encode, fingerprint, now, require, uid
+from .common import Problem, Record, boot_id, encode, fingerprint, now, require, uid
 from .db import DB, all_rows, control, event, expect, one
 
 router = APIRouter()
@@ -37,6 +37,7 @@ class Draft(Write):
     policy: planner.Policy
     preview_hash: Hash
     prior_plan_id: Id | None = None
+    advice_hash: Hash | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class Decision(Write):
@@ -307,9 +308,7 @@ def instrumented(ctx: profiles.Context, profile: planner.Profile):
 def grant(ctx: profiles.Context, view: Record) -> Record:
     pol = ctx.policy
     require(
-        pol.mode in ("auto", "reproduce")
-        and pol.advice == "off"
-        and not (pol.online_change and pol.reuse == "from_start"),
+        pol.mode in ("auto", "reproduce") and not (pol.online_change and pol.reuse == "from_start"),
         "gpu_mode",
     )
     require(ctx.profile and view["candidates"], "gpu_candidates")
@@ -405,6 +404,8 @@ def validate(db: DB, plan: Record, *, draft: bool = False) -> profiles.Context:
         instrumented(ctx, profile)
     if draft:
         expect(p, plan["grant"]["project_version"])
+        if "advice" in plan["grant"]:
+            check_advice(db, plan)
     else:
         first = one(
             db,
@@ -424,9 +425,22 @@ def validate(db: DB, plan: Record, *, draft: bool = False) -> profiles.Context:
     return ctx
 
 
-def receipt(db: DB, plan: Record) -> Record:
+def check_advice(db: DB, plan: Record):
+    first = one(
+        db,
+        "SELECT * FROM gpu_plan_history WHERE gpu_plan_id=? AND version=1",
+        plan["gpu_plan_id"],
+        code="archive_gpu_history",
+        status=409,
+    )
+    checked_receipt(db, plan, first)
+    require(first["detail"] == {"advice": plan["grant"]["advice"]}, "archive_gpu_history", 409)
+    gpu_consult.check_reference(db, plan, plan["grant"])
+
+
+def receipt(db: DB, plan: Record, *, creating: bool = False) -> Record:
     rows = attempts(db, plan["gpu_plan_id"])
-    return {
+    data = {
         k: plan[k]
         for k in (
             "gpu_plan_id",
@@ -455,11 +469,19 @@ def receipt(db: DB, plan: Record) -> Record:
         "remaining": plan["grant"]["max_starts"] - len(rows),
         "current_run_id": next((r["run_id"] for r in rows if r["processed_at"] is None), None),
     }
+    if not creating and "advice" in data["grant"]:
+        try:
+            check_advice(db, plan)
+        except Problem, TypeError, KeyError, ValueError, AttributeError:
+            data["grant"] = {k: v for k, v in data["grant"].items() if k != "advice"}
+            data["advice_unavailable"] = True
+    return data
 
 
 @router.post("/projects/{key}/gpu-plans")
 def create(key: str, body: Draft, api: Api):
     result: Record = {}
+    selected_view: Record = {}
 
     def checked(db: DB):
         require(setting(db)["enabled"], "gpu_disabled", 403)
@@ -479,6 +501,8 @@ def create(key: str, body: Draft, api: Api):
             view = profiles.inspect_context(api.store, ctx)
             require(view["preview_hash"] == body.preview_hash, "stale_preview", 409)
             result.update(grant(ctx, view))
+            if body.advice_hash:
+                selected_view.update(view)
 
         return inspect
 
@@ -489,6 +513,12 @@ def create(key: str, body: Draft, api: Api):
             "profile_changed",
             409,
         )
+        detail = {}
+        if body.advice_hash:
+            detail["advice"] = gpu_consult.reference(
+                db, selected_view, body.profile_id, body.advice_hash
+            )
+            result.update(detail)
         stamp = now()
         row = {
             "gpu_plan_id": uid(),
@@ -520,8 +550,8 @@ def create(key: str, body: Draft, api: Api):
             + ") RETURNING *",
             *columns.values(),
         )
-        record(db, plan, actor="user", device=a["device_id"], op=body.op_id)
-        return receipt(db, plan)
+        record(db, plan, actor="user", device=a["device_id"], op=body.op_id, detail=detail)
+        return receipt(db, plan, creating=True)
 
     return api.write(body, commit, status=201, prepare=prepare)
 
@@ -594,6 +624,13 @@ def display(db: DB, plan: Record, *, full: bool = False) -> Record:
             "FROM gpu_plan_history WHERE gpu_plan_id=? ORDER BY version",
             plan["gpu_plan_id"],
         )
+        for item in data["history"]:
+            if item["version"] == 1:
+                item["detail"] = (
+                    {"advice": data["grant"]["advice"]} if "advice" in data["grant"] else {}
+                )
+            else:
+                item["detail"].pop("advice", None)
     return data
 
 
@@ -691,6 +728,14 @@ def check_record(db: DB, plan: Record, *, archived: bool = False):
         and profile["scope_hash"] == plan["scope_hash"]
         and (not archived or plan["state"] not in STATES),
         "archive_gpu_consent",
+        409,
+    )
+    if "advice" in plan["grant"]:
+        gpu_consult.check_reference(db, plan, plan["grant"])
+    require(
+        history[0]["detail"]
+        == ({"advice": plan["grant"]["advice"]} if "advice" in plan["grant"] else {}),
+        "archive_gpu_history",
         409,
     )
     check_attempts(db, plan, profile, history)
