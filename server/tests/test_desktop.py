@@ -495,7 +495,30 @@ def test_explain_cannot_launch_or_reveal_pids(source, monkeypatch, capsys, tmp_p
     result = capsys.readouterr().out
     assert "양쪽에 표시된 프로세스 3개" in result
     assert "계산에만 표시된 프로세스 1개" in result and "compute 4 busy" in result
+    assert "일반 연구 기본값 · 장치 조건 충족" in result and "다른 앱 사용 중" in result
     assert UUID not in result and "77771111" not in result
     with pytest.raises(Problem, match="read_only"):
         live_gpu.check(tmp_path / "blocked", explain=True)
     assert not (tmp_path / "blocked").exists()
+
+
+@pytest.mark.parametrize(
+    ("free", "expected"),
+    [
+        (511, "장치 조건 충족 · 경고 · 다른 앱 사용 중, 여유 VRAM 적음, 사용률 높음"),
+        (0, "보류 · insufficient_memory"),
+    ],
+)
+def test_explain_separates_advisory_from_b4(source, monkeypatch, capsys, free, expected):
+    _, device = source
+    monkeypatch.setattr(live_gpu, "target", lambda: UUID)
+    monkeypatch.setattr(live_gpu, "exclusive_worker", lambda: pytest.fail("read only"))
+    device.update(free_bytes=free << 20, utilization_percent=98)
+    assert live_gpu.check(None, explain=True) == 0
+    result = capsys.readouterr().out
+    assert "compute 3 busy" in result
+    assert "일반 연구 기본값 · " + expected in result
+    assert "기본 진단과 고정 합성 시험" in result
+    device.update(state="probe_error")
+    assert live_gpu.check(None, explain=True) == 2
+    assert "장치 조건 충족" not in capsys.readouterr().out

@@ -5,7 +5,7 @@ Ubuntu PC 한 대에서 작업 요청, 실험, 논문 근거를 함께 관리한
 | 지금 쓸 수 있는 범위 | 검증 경계 |
 | --- | --- |
 | PC에서 프로젝트·코드 등록, 기기 철회, 대화·질문·일회 결정과 변경 검토 | 기본 대화는 격리된 모의 stdio다. [별도 로그인과 전송 동의](#9-codex-실연동-준비)로 실제 Codex의 한 줄 변경을 두 PC 화면에서 확인했다. 실제 전송은 기본 꺼짐이다. |
-| 단일 슬롯 CPU 실행, 조건별 비교·로그·자원·산출물, 명시적 재실행 | 6건 예제는 모의 손실을 기록한다. 별도 [PyTorch 양식](#8-고정된-합성-학습)에서는 CPU와 RTX 5060 Ti의 CUDA 합성 학습을 실측했다. 신규 GPU 작업은 별도 허용이 필요하다. |
+| [자체 모델과 데이터로 CPU·GPU 학습](#6-프로젝트와-실행-양식), 순차 실행과 결과 비교 | RTX 5060 Ti에서 일반 양식 1건과 3조건 묶음, [고정 합성 학습](#8-고정된-합성-학습) 2건을 실측했다. 일반 학습은 다른 앱과 GPU를 함께 쓸 수 있다. |
 | 논문 판본·인용·코드·실행 결과의 양방향 조회와 보관 이력 | 직접 입력하고 선택한 원문만 대조한다. 외부 동기화·URL 자동 조회 기능은 없다. |
 | 반응형 화면, 받은함, PWA 정적 자산과 로컬 재접속 | PC 두 프로필과 로컬 HTTPS에서 검증했다. [사설 소켓과 Apple 발송](#10-사설-접속과-알림)은 각각 기본 꺼짐이며 iPhone에서는 아직 확인하지 않았다. |
 
@@ -129,12 +129,57 @@ export AIRM_COPY="$HOME/.local/share/airm-demo/backup-01"
 
 ## 6. 프로젝트와 실행 양식
 
-[예제 양식](configs/project.example.json)을 저장소 **밖**으로 복사한다. PC에서 대상 저장소의 지침·작업 폴더와 브랜치, 사용 권한과 재현할 환경을 먼저 확인한다. `allow`는 지침의 의미를 판정하지 않는다. 승인하지 않은 연구 저장소·신뢰하지 않는 코드·계정 파일·비밀 자료를 넣지 않는다. 같은 OS 사용자와 지정 런타임을 신뢰하는 1인용 환경이다.
+자기 모델을 학습할 때는 [일반 연구용 양식](configs/research/project.example.json)의 `research`를 사용한다. §8은 장치 검증을 위한 고정 예제다. **일반 연구는 한 건부터 여러 조건까지 §3의 작업자가 순서대로 시작한다.** PC에서 프로젝트와 환경을 등록한 뒤에는 실행마다 허가 파일을 만들거나 작업자를 바꿀 필요가 없다.
 
-- `root`는 정규 절대 경로, `cwd`·`files`·`entry`·`data`는 루트 기준 경로다. 프로젝트 중첩과 경로 이탈·링크·숨김 경로를 차단한다. 등록 대상의 `AGENTS.md`를 사본에 포함한다. 소스는 UTF-8 텍스트 파일당 4 MiB, 합계 16 MiB, 데이터는 합계 128 MiB까지다. `simulation`은 모의 작업 허용 여부다.
-- [CPU 예제](configs/cpu_example.py)처럼 `entry`를 지정하고 허용할 `parameters` 값을 열거한다. 명령은 `/usr/bin/python3.14 -ISu /code/<entry> --seed <정수>` 뒤에 이름순 인자를 붙인다. 외부 패키지와 임의 명령, 셸 입력을 받지 않는다. 읽기 전용 `/code`, `AIRM_DATA=/data`와 실행별 `AIRM_OUTPUT=/out`을 사용한다. 코드·데이터는 사본으로 고정하지만 호스트 커널·공유 라이브러리·드라이버는 보존하지 않는다.
-- `out/metrics.json`은 `schema` 1, 환경의 `AIRM_RUN_ID`와 같은 `run_id`, 원소 한 개의 `observations` 배열을 가진다. 원소에는 `AIRM_EVALUATION`을 JSON으로 읽어 전체 필드를 복사하고 유한한 수치 `value`를 추가한다. `required_outputs`는 출력 폴더 기준이다. 필수 자료나 지표가 부족하면 의존 건만 건너뛴다.
-- 일반 프로젝트에서 임의의 GPU 명령은 실행하지 않는다. §8의 고정 양식에만 별도 CUDA 승인을 적용한다. §9와 §10의 외부 연동은 독립적으로 설정한다. 연구 폴더에 인증 파일이나 푸시 키를 두지 않는다.
+### 일반 학습을 CPU로 먼저 확인하기
+
+§1·2에서 만든 환경을 사용한다. 저장소 루트에서 처음 한 번만 실행한다. 예제에만 다항 회귀와 합성 입력을 쓴다.
+
+```sh
+umask 077
+export AIRM_DEMO="$HOME/.local/share/airm-demo"
+export AIRM_HOME="$AIRM_DEMO/data"
+python3 - <<'PY'
+import json, os, shutil
+from pathlib import Path
+base = Path(os.environ["AIRM_DEMO"])
+template = Path("configs/research")
+root = base / "research"
+root.mkdir(mode=0o700)
+spec = json.loads((template / "project.example.json").read_text())
+for name in spec["files"] + spec["data"]:
+    shutil.copyfile(template / name, root / name)
+spec["root"] = str(root)
+spec["research"]["venv"] = str(Path("configs/training/.venv").resolve(strict=True))
+with (base / "research.json").open("x") as out:
+    json.dump(spec, out, ensure_ascii=False)
+PY
+(cd server && uv run --locked python -m airm allow "$AIRM_DEMO/research.json")
+```
+
+1. **설정 → PC 관리 열기**에서 지침과 등록 범위를 대조한 뒤 등록하고 **현재 코드 등록**으로 버전을 만든다. **실험 → 새 묶음**에서 이름을 입력한다.
+2. 한 조건으로 먼저 실행해도 된다. 비교 예제는 차수 `degree` 3, `steps` 36, 시드 291로 정하고 두 번 **복제**한다. 세 조건에 `lr`을 각각 `0.025`, `0.080`, `0.155`로 넣고 기준을 첫 실행으로 둔다. **순서와 명령 확인**에서 실제 인자와 한도를 보고 등록한다.
+3. 실행 상세에서 종료 코드, 지표 수집, 로그·체크포인트와 **기준과 비교**를 확인한다. 값의 차이는 대상에서 기준을 뺀 값이다. 조건을 바꾼 재실행은 새 ID를 받는다.
+
+### 자신의 모델과 자료 사용하기
+
+PC가 읽고 실행해도 되는 프로젝트와 환경만 등록한다. 저장소 밖에 등록 JSON을 둔다. PC에서 연구 저장소의 지침·작업 폴더·브랜치와 권한을 먼저 확인한다. `allow`는 지침의 의미를 판정하지 않는다. 같은 OS 사용자와 등록한 코드·패키지를 신뢰하는 1인용 환경이다. 로그인 파일, 인증 키, 비공개 설정은 입력에서 뺀다. 명령 인자와 출력은 실행 기록에 남는다.
+
+| 바꿀 대상 | 설정과 동작 |
+| --- | --- |
+| 프로그램 | `root`는 정규 절대 경로다. `cwd`, `files`, `entry`, `data`는 루트 기준이다. 실행할 `.py`는 `cwd` 아래에 두고 가져올 모듈과 함께 `files`에 넣는다. 지정된 `AGENTS.md`도 포함한다. 소스는 UTF-8 파일당 4 MiB, 합계 16 MiB 이내다. 경로 이탈·링크·프로젝트 중첩을 거부한다. |
+| 환경 | `research.venv`에 설치가 끝난 CPython 가상환경의 절대 경로를 넣는다. Ubuntu Python 또는 uv로 설치한 별도 CPython을 사용할 수 있다. 비워 두려면 필드를 빼고 Ubuntu 표준 라이브러리를 쓴다. `-SBu`로 실행해 사용자 패키지와 `.pth` 초기화에 의존하지 않는다. 패키지는 읽기 전용이다. 네트워크가 차단되므로 모델 가중치와 데이터는 미리 준비한다. 환경이 달라지면 실행을 보류한다. |
+| 데이터 | `data`는 개별 파일, `research.inputs`는 입력 이름과 외부 폴더의 매핑이다. 예를 들어 `{"images":"/absolute/path/to/images"}`는 사본의 `/data/images`가 된다. 일반 연구는 128 MiB 초과 데이터와 큰 체크포인트도 처리한다. 내용 대조와 사본 저장에 필요한 디스크·시간을 고려한다. `dataset`과 `split`에는 판본과 분할을 적는다. |
+| 인자와 시드 | `research.arguments`는 원소 하나당 인자 하나다. 셸 확장을 하지 않는다. `research.defaults`의 문자열은 직접 편집하고 `parameters`에 열거한 값은 목록에서 선택한다. 지정한 이름은 모두 `{lr}`처럼 인자에 넣는다. 필요 없는 목록과 기본값은 뺄 수 있다. 인자 편집은 기본 허용이고 `editable_arguments: false`로 양식을 고정할 수 있다. 시드는 `AIRM_SEED`와 선택 인자 `{seed}`로 전달한다. 큰 정수는 십진 문자열을 쓴다. |
+| GPU | §8의 CUDA 환경 또는 자체 환경을 준비한다. `nvidia-smi --query-gpu=name,uuid --format=csv,noheader`로 로컬에서 확인한 전체 UUID를 최상위 `gpu_uuid`에 지정한다. 예제 CUDA 환경은 `configs/training/.venv-cuda`의 절대 경로다. GPU가 등록되면 **GPU · 연구용**이 기본 선택이다. 실행 전 장치와 인자를 확인한다. |
+| 시간과 메모리 | 한도는 기본으로 비어 있다. 조건마다 `timeout_s`, `memory_limit_mib`, `vram_limit_mib`를 정할 수 있다. RAM은 서비스 전체, VRAM은 해당 실행 프로세스의 합계를 표본으로 감시한다. 표본 사이에는 초과가 가능하다. 시작 여유량 `min_vram_mib`는 실행 중의 상한과 별개다. |
+
+**기본 GPU 정책**인 `research.sharing`의 `available`은 여유 VRAM이 0보다 크고 직접 정한 최소량 이상이면 장치 조건을 충족한다. 최소량 기본값은 0 MiB다. 외부 앱·높은 사용률·적은 여유량은 경고한다. 외부 프로그램이 실행됐다는 이유로 대기하거나 학습을 끊지 않는다. 실제 할당 실패나 속도 저하는 가능하다. 대상 장치·가용량 확인 실패와 이전 실행의 종료 불명은 새 시작을 막는다. 다른 프로그램을 종료하지 않는다.
+
+- **엄격한 단독 실행** 또는 `sharing`의 `exclusive`는 외부 계산이 없고 저부하일 때 시작한다. 새 외부 계산이 생기면 AIRM의 해당 실행만 중단한다. `desktop`은 등록한 그래픽 겸용 앱과 10초간 저부하를 확인한 뒤 시작하는 선택 사항이다.
+- 예제 [fit.py](configs/research/fit.py)처럼 `AIRM_BACKEND`에서 `cpu` 또는 `cuda`를 읽고 `AIRM_DATA=/data`에서 입력을 읽는다. `/code`와 `/data`는 읽기 전용이다. 결과를 실행별 `AIRM_OUTPUT=/out`에 기록한다. `required_outputs`에는 이 폴더 기준의 필수 파일을 적는다. 호스트 커널·드라이버와 패키지 자체는 자동으로 보존하지 않으므로 환경 잠금 파일도 보관한다.
+- 수치 비교가 필요하면 `metrics.json`에 `schema` 1, `AIRM_RUN_ID`와 같은 `run_id`, 원소 한 개의 `observations` 배열을 쓴다. 원소에는 `AIRM_EVALUATION`을 JSON으로 읽어 전체 필드를 복사하고 유한한 수치 `value`를 추가한다. 지표가 없거나 CUDA 사용 근거를 확인하지 못하면 정상 종료와 수집 성공을 따로 표시한다.
+- [기본 CPU 양식](configs/project.example.json)은 §4 예제용이다. `research` 없이 지정한 `entry`를 `/usr/bin/python3.14 -ISu /code/<entry> --seed <정수>`와 이름순 열거 인자로 실행한다. 이 양식은 데이터 합계 128 MiB 이내다. `simulation`은 모의 대화 허용 여부다.
 
 ## 7. 전체 검사
 
@@ -213,11 +258,13 @@ PC에서 실제 장치 조회와 실행을 구분한다. 이 버전의 대상은
 
 ### 점유로 보류될 때
 
-위의 `tests.live_gpu` 명령을 인자 없이 실행하면 조회만 한다. `server`에서 `uv run --locked python -m tests.live_gpu --explain`을 쓰면 계산·그래픽 목록에 모두 보이는 수와 계산에만 보이는 수를 분리해 읽는다. 이 옵션은 실행을 예약하거나 점유 판정을 변경하지 않는다. `compute`는 [계산 컨텍스트가 있는 프로세스 수](https://docs.nvidia.com/deploy/nvml-api/620/api/group__nvmlDeviceQueries.html)이고, [GPU 전체 사용률](https://docs.nvidia.com/deploy/nvml-api/620/api/structnvmlUtilization__t.html)은 최근 표본 구간에 GPU에서 커널이 실행된 시간의 비율이다. 두 값으로 개별 프로그램이 지금 학습 중인지 판단할 수 없다.
+위의 `tests.live_gpu` 명령을 인자 없이 실행하면 조회만 한다. `server`에서 `uv run --locked python -m tests.live_gpu --explain`을 쓰면 계산·그래픽 목록에 모두 보이는 수와 계산에만 보이는 수를 분리해 읽는다. `compute`는 [계산 컨텍스트가 있는 프로세스 수](https://docs.nvidia.com/deploy/nvml-api/620/api/group__nvmlDeviceQueries.html)이고, [GPU 전체 사용률](https://docs.nvidia.com/deploy/nvml-api/620/api/structnvmlUtilization__t.html)은 최근 표본 구간에 GPU에서 커널이 실행된 시간의 비율이다. 두 값으로 개별 프로그램이 지금 학습 중인지 판단할 수 없다.
+
+**일반 연구 기본값** 행이 §6의 현재 장치 조건을 보여 준다. 같은 표본에서 `busy`와 `장치 조건 충족`이 함께 나올 수 있다. 실제 시작 시 등록한 최소 여유량과 공유 정책, 슬롯을 다시 확인한다. 아래 표는 B4와 고정 합성 시험의 판정이다.
 
 | 조회 결과 | AIRM 동작 |
 | --- | --- |
-| `compute 3 busy`처럼 계산 프로세스가 남아 있음 | 사용률이 0%이거나 메모리가 넉넉해도 해당 GPU는 기다린다. 계산 프로세스가 계속 남으면 이 대기도 계속된다. AIRM은 다른 프로세스를 종료하지 않는다. |
+| `compute 3 busy`처럼 계산 프로세스가 남아 있음 | 기본 진단과 고정 합성 시험은 사용률이 낮아도 기다린다. |
 | `compute 0 insufficient_memory` | 여유 VRAM이 부족하다. 조회 명령의 기준은 B4용 512 MiB다. CUDA 학습은 1536 MiB 이상이 필요하다. |
 | `absent`, `probe_error`, 대상 확인 실패 | 시작하지 않는다. PC에서 장치와 조회 결과를 다시 확인한다. |
 | `compute 0 idle` | B4의 장치 조건을 충족한다. 각 실행은 별도 허용과 입력·환경·슬롯 검사까지 통과해야 시작한다. |
@@ -233,12 +280,12 @@ export AIRM_DRY="$(mktemp -d /tmp/airm-dry.XXXXXXXX)"
 (cd server && uv run --locked python ../tests/manual_cuda.py --check-in "$AIRM_DRY/check")
 ```
 
-이 PC의 [B4 2건과 CUDA 합성 학습 2건](docs/VALIDATION.md#제한적-공존에서-실제-b4와-cuda)은 승인된 세 데스크톱 프로그램이 계산·그래픽 두 목록에 함께 있는 상태에서 한정 시험으로 통과했다. **해당 네 건의 권한은 소진됐고 일반 대기열에 공존 권한은 없다.** 일회성 자료나 실행 허용은 저장소에 포함되지 않는다. 아래는 새 허용과 유휴 확인 뒤에만 쓰는 일반 절차다. 자동 검사에는 들어가지 않는다. 두 도우미는 매번 새 자료 경로와 새 ID를 만들므로 재실행하면 별도 실행 횟수를 소모한다.
+이 PC에서 [B4와 고정 합성 시험](docs/VALIDATION.md#제한적-공존에서-실제-b4와-cuda) 4건, [일반 연구용 CUDA](docs/VALIDATION.md#일반-연구용-cuda와-점유-판정) 4건을 서로 다른 허용 범위로 확인했다. **두 시험의 실행 횟수는 모두 소진됐다.** 아래 절차는 별도 허용을 받은 B4와 고정 합성 시험에만 쓴다. 자동 검사에는 들어가지 않는다. 두 도우미는 매번 새 자료 경로와 새 ID를 만든다.
 
 1. 기존 허용 횟수와 미시작 여부를 대조한다. 일반 작업자를 닫고 잔여 서비스 0건, 대상 한 장, 계산 점유 0건, 유휴와 여유 메모리를 확인한다. 불명·점유 상태에서는 멈추고 다른 작업을 종료하지 않는다.
 2. `server`에서 `uv run --locked python -m tests.live_gpu --run-two-in /NEW/PRIVATE/B4`를 사용한다. 마지막 인자는 저장소 밖에 존재하지 않는 새 절대 경로로 바꾼다. B4는 비학습 두 건으로 1 MiB 채우기와 16바이트 읽기, 실행별 시작 1회·중첩 0·VRAM 표본·슬롯 해제를 대조한다.
 3. B4가 통과하고 별도 합성 학습 허용, 유휴·1536 MiB 이상 여유를 재확인한 경우에만 `uv run --locked python ../tests/manual_cuda.py --run-two-in /NEW/PRIVATE/TRAIN`을 사용한다. 새 격리 프로젝트와 DB에서 Chrome으로 두 조건을 등록해 해당 묶음만 허용한다. CPU 대체 실행은 없다. **이 도우미와 아래 수동 등록을 같은 두 건의 승인으로 중복 실행하지 않는다.**
-4. 이후 직접 등록할 때는 별도 승인된 연구 폴더에 같은 두 파일을 두고 [양식](configs/training/project.example.json)의 `root`, `training`을 실제 경로와 `cuda`로 바꾸고 PC가 확인한 `gpu_uuid`를 추가한다. `allow` 후 PC에서 등록·코드 생성·두 조건 등록을 마친다. 일반 작업자에서는 보류된다. PC가 명령·두 실행 ID·대상 장치를 대조한 뒤 기존 작업자를 닫고 `uv run --locked python -m airm worker --cuda-batch <묶음ID>`로 해당 묶음만 지정한다. 승인과 무관한 GPU 프로그램을 등록해 실행할 수 없다.
+4. 고정 학습을 직접 등록할 때는 별도 승인된 연구 폴더에 같은 두 파일을 두고 [양식](configs/training/project.example.json)의 `root`, `training`을 실제 경로와 `cuda`로 바꾸고 PC가 확인한 `gpu_uuid`를 추가한다. `allow` 후 PC에서 등록·코드 생성·두 조건 등록을 마친다. 일반 작업자에서는 보류된다. PC가 명령·두 실행 ID·대상 장치를 대조한 뒤 기존 작업자를 닫고 `uv run --locked python -m airm worker --cuda-batch <묶음ID>`로 해당 묶음만 지정한다.
 5. 시작 허용은 현재 부팅에서 10분간 유효하다. 실행당 60초, PyTorch 할당 비율 3%, 프로세스 VRAM 표본 합계 1 GiB 초과 시 중단한다. 드라이버 비용은 별도이고 표본 사이 순간 초과는 막을 수 없다. B4와 CUDA 모두 감독 단절·2초 이상 감시 신호 누락·새 외부 계산 점유 시 해당 실행의 자식만 중단한다. 다음 시작을 막으려면 작업자를 정지하고 아직 시작하지 않은 건을 취소한다. 시작한 건은 감독과 종료 기록을 확인한다. 재기동은 §3의 일반 작업자를 사용한다. 확인되지 않은 실행은 재시작하거나 승인 횟수에서 빼지 않는다.
 
 ## 9. Codex 실연동 준비

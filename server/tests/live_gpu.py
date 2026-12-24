@@ -6,9 +6,9 @@ import shutil
 import time
 from pathlib import Path
 
-from airm import devices, units
+from airm import devices, occupancy, units
 from airm.catalog import Evaluation, Specification, register_root
-from airm.common import PLATFORM, Problem, decode, encode, require
+from airm.common import PLATFORM, Problem, Record, decode, encode, require
 from airm.jobs import TERMINAL, run_row, slot
 from airm.scheduler import Scheduler
 from airm.secrets import create_secret
@@ -142,6 +142,24 @@ def inspect_results(lab: Lab, keys: list[str]):
         require(slot(db)["run_id"] is None, "slot_not_released")
 
 
+def research_status(plan: Record, data: Record) -> str:
+    """Use the same reading and admission logic as an unrestricted research run."""
+    default = plan | {"min_vram_mib": 0, "research": {"sharing": "available"}}
+    try:
+        warnings: list[str] = occupancy.Admission(default).review(data)["warnings"]
+    except Problem as exc:
+        return "보류 · " + exc.code
+    labels = {
+        "gpu_coexistence": "다른 앱 사용 중",
+        "low_vram": "여유 VRAM 적음",
+        "gpu_pressure": "사용률 높음",
+        "gpu_telemetry": "사용률 또는 온도 미확인",
+    }
+    if warnings:
+        return "장치 조건 충족 · 경고 · " + ", ".join(labels.get(w, w) for w in warnings)
+    return "장치 조건 충족"
+
+
 def check(directory: Path | None, *, desktop: Path | None = None, explain: bool = False) -> int:
     import pynvml as nv
 
@@ -180,14 +198,14 @@ def check(directory: Path | None, *, desktop: Path | None = None, explain: bool 
         )
         print("전체 사용률만으로 개별 프로그램의 연산 여부를 판단할 수 없습니다.")
         print("GPU 점유는 AIRM 기동과 독립적인 CPU 작업을 막지 않습니다.")
+    if directory is None:
+        print("일반 연구 기본값 ·", research_status(plan, data))
+        print("실제 시작 전에 선택한 여유 VRAM·공유 설정과 AIRM 단일 슬롯을 다시 확인합니다.")
     if desktop is not None:
         require(directory is not None, "private_directory")
         consent = desktop_trial.preflight(desktop, "b4", uuid)
     elif data["state"] == "busy":
         print("기본 진단과 고정 합성 시험은 계산 프로세스 0개가 필요합니다.")
-        print(
-            "일반 연구용 양식은 PC에 등록한 데스크톱 공존 정책과 부하·여유 VRAM을 별도로 확인합니다."
-        )
     if not directory or (not consent and data["state"] != "idle"):
         return 0 if not directory else 2
     with integration_turn(0), exclusive_worker():
