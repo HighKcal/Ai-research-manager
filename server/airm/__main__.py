@@ -35,15 +35,25 @@ def main():
     )
     commands.add_parser("codex-check").add_argument("--user-service", action="store_true")
     commands.add_parser("codex-account", help="local masked hints for the dedicated login")
+    commands.add_parser("codex-status", help="review the PC scope, counters and sealed trial")
+    commands.add_parser("codex-disable", help="disable new attempts without deleting the login")
+    enable = commands.add_parser("codex-enable", help="enable just the reviewed PC scope")
+    enable.add_argument("--scope", required=True)
     draft = commands.add_parser("codex-trial", help="write a disabled local trial draft")
-    for flag in ("target", "model", "project-id", "revision-id"):
-        draft.add_argument("--" + flag, required=True)
+    project = commands.add_parser("codex-project", help="draft a scope from a verified trial")
+    project.add_argument("--scope", required=True)
+    for command in (draft, project):
+        command.add_argument("--project-id", required=True)
+        command.add_argument("--revision-id", required=True)
+        command.add_argument("--expires-at", type=int, required=True, help="Unix milliseconds")
+        command.add_argument("--max-tasks", type=int, default=8, required=command is project)
+        command.add_argument("--max-requests", type=int, default=24, required=command is project)
+    draft.add_argument("--target", required=True)
+    draft.add_argument("--model", required=True)
+    draft.add_argument("--replace-disabled", metavar="SCOPE")
     caption = draft.add_mutually_exclusive_group(required=True)
     caption.add_argument("--workspace-name")
     caption.add_argument("--unnamed-workspace", action="store_true")
-    draft.add_argument("--expires-at", type=int, required=True, help="Unix milliseconds")
-    draft.add_argument("--max-tasks", type=int, default=8)
-    draft.add_argument("--max-requests", type=int, default=24)
     commands.add_parser("proxy-check")
     commands.add_parser("vapid-init")
     commands.add_parser("private").add_argument(
@@ -94,25 +104,33 @@ def main():
                 cuda_batch=options.cuda_batch,
                 user_service=options.user_service,
             )
-        elif options.command in ("codex-account", "codex-trial"):
+        elif options.command.startswith("codex-") and options.command != "codex-check":
             from . import codex_account
 
             if options.command == "codex-account":
                 print(encode(codex_account.inspect(store).public()))
+            elif options.command == "codex-status":
+                with store.lock("maintenance", shared=True):
+                    print(encode(codex_account.preview(store)))
             else:
-                with store.lock("maintenance", shared=True), store.lock("worker"):
-                    codex_account.draft(
-                        store,
-                        target=options.target,
-                        workspace_name=options.workspace_name,
-                        project_id=options.project_id,
-                        revision_id=options.revision_id,
-                        model=options.model,
-                        expires_at=options.expires_at,
-                        max_tasks=options.max_tasks,
-                        max_requests=options.max_requests,
-                    )
-                print("전용 시험 설정 초안 저장 · 실제 기동과 전송 꺼짐")
+                with store.lock("maintenance", shared=True), store.lock("codex-settings"):
+                    if options.command == "codex-disable":
+                        codex_account.disable(store)
+                        print("전송 꺼짐 · 이미 시도한 요청의 상태와 작업자 종료를 확인하세요")
+                        return
+                    with store.lock("worker"):
+                        if options.command == "codex-enable":
+                            codex_account.enable(store, options.scope)
+                            print("전송 범위 설정 완료 · 실제 작업자는 별도로 시작하세요")
+                            return
+                        args = vars(options).copy()
+                        args.pop("command")
+                        if options.command == "codex-trial":
+                            args.pop("unnamed_workspace")
+                            codex_account.draft(store, **args)
+                        else:
+                            codex_account.project_draft(store, **args)
+                        print("전용 설정 초안 저장 · 실제 기동과 전송 꺼짐")
         elif options.command == "codex-check":
             from .codex_isolation import check_isolation, report
             from .user_service import check_service

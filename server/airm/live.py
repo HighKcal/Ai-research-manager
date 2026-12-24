@@ -60,6 +60,14 @@ class Permit(Input):
             + fingerprint(self.model_dump())
         )
 
+    def trial_verified(self, db: DB) -> bool:
+        proof = self.key if self.trial else self.verified_trial
+        return bool(
+            proof
+            and re.fullmatch("trial-" + self.principal + "-[a-f0-9]{64}", proof)
+            and verified(db, proof)
+        )
+
     def check(self, db: DB):
         require(self.cli_version == VERSION, "codex_binary", 403)
         require(now() < self.expires_at, "codex_expired", 403)
@@ -83,13 +91,7 @@ class Permit(Input):
                 403,
             )
         else:
-            require(
-                self.verified_trial
-                and re.fullmatch("trial-" + self.principal + "-[a-f0-9]{64}", self.verified_trial)
-                and verified(db, self.verified_trial),
-                "codex_unverified",
-                403,
-            )
+            require(self.trial_verified(db), "codex_unverified", 403)
 
     def status(self, db: DB) -> Record:
         tasks = one(
@@ -204,9 +206,8 @@ def verified(db: DB, trial: str) -> bool:
     }
 
 
-def load_permit(store: Store) -> Permit:
+def parse_permit(data: Record) -> Permit:
     try:
-        data = setting(store, "codex", "codex_disabled")
         # Never give an older consent a fresh identity and a new budget after an upgrade.
         require(data.get("cli_version") == VERSION, "codex_binary", 403)
         permit = Permit.model_validate(data)
@@ -218,10 +219,15 @@ def load_permit(store: Store) -> Permit:
             "codex_config",
             403,
         )
-        require(permit.expires_at > now(), "codex_expired", 403)
         return permit
     except ValidationError, ValueError:
         raise Problem(403, "codex_config") from None
+
+
+def load_permit(store: Store) -> Permit:
+    permit = parse_permit(setting(store, "codex", "codex_disabled"))
+    require(permit.expires_at > now(), "codex_expired", 403)
+    return permit
 
 
 def status(store: Store, db: DB, pid: str, private: bool, worker_key: str | None) -> Record:

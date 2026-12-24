@@ -11,12 +11,14 @@ from playwright.sync_api import expect
 from test_queue import sign
 from test_reconnect import button
 
-from airm import actor, codex_isolation, live, worker
+from airm import actor, codex_account, codex_isolation, live, worker
+from airm.common import now
 from airm.db import one
 from airm.isolate import simulator_command
 from airm.model_relay import Relay
 from airm.user_service import paired
-from tests.test_live import ProfilePeer, trial
+from tests.test_codex_account import synthetic
+from tests.test_live import ProfilePeer, exercise_trial, trial
 
 
 def test_isolation_denial_only_in_admin_settings(lab, services, browser):
@@ -45,9 +47,31 @@ def test_isolation_denial_only_in_admin_settings(lab, services, browser):
             assert not db.execute("SELECT 1 FROM conversations").fetchone()
 
 
+def simulated_project_grant(lab, monkeypatch):
+    synthetic(lab)
+    proposal = trial(lab, limit=5)
+    with monkeypatch.context() as patch:
+        for case in ("accept", "decline", "expired", "interrupt", "deliberate"):
+            exercise_trial(lab, patch, case, proposal, seal=True)
+    pid = lab.project("Simulated")
+    revision = lab.pc.revision(pid)
+    codex_account.disable(lab.store)
+    codex_account.project_draft(
+        lab.store,
+        scope=codex_account.preview(lab.store)["scope"],
+        project_id=pid,
+        revision_id=revision,
+        expires_at=now() + 600000,
+        max_tasks=4,
+        max_requests=10,
+    )
+    codex_account.enable(lab.store, codex_account.preview(lab.store)["scope"])
+    return live.load_permit(lab.store)
+
+
 @pytest.fixture(params=["inline", "paired"])
 def offline_worker(lab, monkeypatch, request):
-    grant = trial(lab)
+    grant = simulated_project_grant(lab, monkeypatch) if request.param == "project" else trial(lab)
 
     def command(active, work, scope, folder, relay, lease):
         assert active.permit == grant and relay.is_socket()
@@ -75,7 +99,7 @@ def offline_worker(lab, monkeypatch, request):
 
     with (
         lab.store.lock("worker") as lock,
-        paired(lab.store, lock) if request.param == "paired" else nullcontext() as queue,
+        paired(lab.store, lock) if request.param != "inline" else nullcontext() as queue,
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
         if queue:
@@ -189,3 +213,61 @@ def test_trial_choice_and_race_in_two_desktop_profiles(lab, services, browser, o
             final["item_state"],
             final["effect"],
         )
+
+
+@pytest.mark.parametrize("offline_worker", ["project"], indirect=True)
+def test_project_mode_editable_mobile_instructions_and_pc_review(
+    lab, services, browser, offline_worker
+):
+    grant = offline_worker
+    assert not grant.trial
+    with (
+        browser.new_context() as desktop,
+        browser.new_context(viewport={"width": 375, "height": 740}, has_touch=True) as mobile,
+    ):
+        pc, phone = desktop.new_page(), mobile.new_page()
+        for p, secret in ((pc, lab.admin_secret), (phone, lab.mobile_secret)):
+            p.set_default_timeout(12000)
+            sign(p, services.origin, secret)
+            p.get_by_label("프로젝트 선택").select_option(grant.project_id)
+            button(p, "작업").click()
+        phone.get_by_label("대화 제목").fill("일반 프로젝트 모의 연동")
+        button(phone, "실제 Codex 대화 열기").click()
+        message = "선택한 사본에 한 줄을 제안해 주세요."
+        field = phone.get_by_label("작업 지시")
+        expect(field).to_be_editable(timeout=9000)
+        field.fill(message)
+        button(phone, "작업 시작").click()
+        extra = phone.get_by_role("textbox", name="추가 지시", exact=True)
+        expect(extra).to_be_editable(timeout=7000)
+        extra.fill("첫 줄은 유지합니다.")
+        button(phone, "추가 지시 보내기").click()
+        for p in (phone, pc):
+            p.get_by_role("button", name="파일 변경").first.click()
+            expect(p.locator('[data-side="before"]')).to_have_text("first")
+            expect(p.locator('[data-side="after"]')).to_have_text("first\nAIRM checked")
+            expect(p.get_by_role("checkbox", name="단절 시험")).to_have_count(0)
+        with lab.store.tx() as db:
+            t = one(db, "SELECT * FROM tasks WHERE project_id=?", grant.project_id)
+            r = one(db, "SELECT * FROM requests WHERE task_id=?", t["task_id"])
+            assert t["instruction"] == message and r["state"] == "pending"
+        copy = lab.store.root / "work" / t["conversation_id"] / "line.txt"
+        assert copy.read_bytes() == b"first\n"
+        button(pc, "한 번 허용").click()
+        for p in (pc, phone):
+            expect(p.get_by_text("송신 완료", exact=True)).to_be_visible(timeout=11000)
+            expect(p.get_by_text("일치", exact=True)).to_be_visible()
+            button(p, "작업 보기").click()
+            expect(p.get_by_text("최종 메시지", exact=True)).to_be_visible(timeout=9000)
+        button(pc, "대화 닫기").click()
+        expect(button(phone, "실제 Codex 대화 열기")).to_be_visible(timeout=10000)
+        with lab.store.tx() as db:
+            final = one(db, "SELECT * FROM requests WHERE project_id=?", grant.project_id)
+            c = one(db, "SELECT * FROM conversations WHERE project_id=?", grant.project_id)
+            assert c["sealed_at"] and c["account"] == grant.key
+            assert final["request_id"] == r["request_id"] and final["epoch"] == c["epoch"]
+            assert final["state"] == "accepted" and final["item_state"] == "completed"
+            assert final["decision_by"] == lab.pc.auth["device_id"]
+            assert grant.status(db)["remaining"] == 3 and grant.status(db)["requests_left"] == 10
+        assert copy.read_bytes() == b"first\nAIRM checked\n"
+        assert (lab.path / "Simulated/line.txt").read_bytes() == b"first\n"

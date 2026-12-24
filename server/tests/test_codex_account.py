@@ -132,6 +132,142 @@ def test_update_never_reissues_a_permit_for_a_different_binary(lab, changed):
         assert not db.execute("SELECT * FROM conversations").fetchall()
 
 
+def test_pc_only_switches_bind_the_preview_and_do_not_clear_counters(lab):
+    assert decode(cli(lab, "codex-status").stdout) == {"configured": False, "enabled": False}
+    assert cli(lab, "codex-disable").returncode == 0
+    original = synthetic(lab).read_bytes()
+    grant = trial(lab)
+    path = lab.store.root / "secrets/codex.json"
+    with lab.store.lock("worker"):
+        assert cli(lab, "codex-disable").returncode == 0
+        saved = decode(path.read_bytes())
+        assert saved["enabled"] is saved["transmit"] is False
+        state = cli(lab, "codex-status")
+        assert state.returncode == 0 and not state.stderr
+        for text in ("test-only", "offline", grant.user_id, grant.workspace_id, "@", "id_token"):
+            assert text not in state.stdout
+        info = decode(state.stdout)
+        assert info["cli_version"] == VERSION
+        assert info["project_id"] == grant.project_id and info["revision_id"] == grant.revision_id
+        assert info["trial"] and not info["trial_verified"] and not info["expired"]
+        assert info["target"] == codex_account.inspect(lab.store).tag
+        assert info["tasks_left"] == info["requests_left"] == 2
+        args = ["codex-enable", "--scope", info["scope"]]
+        assert "already_running" in cli(lab, *args).stderr
+    path.write_text(encode(saved | {"expires_at": saved["expires_at"] + 1}))
+    assert "codex_consent_changed" in cli(lab, *args).stderr
+    assert not decode(path.read_bytes())["enabled"]
+    path.write_text(encode(saved))
+    assert cli(lab, *args).returncode == 0
+    assert live.load_permit(lab.store) == grant
+    assert "disable_first" in cli(lab, *args).stderr
+    assert cli(lab, "codex-disable").returncode == 0
+    assert cli(lab, "codex-disable").returncode == 0
+    assert cli(lab, *args).returncode == 0
+    assert live.load_permit(lab.store).key == grant.key
+    assert not path.stat().st_mode & 0o077
+    assert (lab.store.root / "secrets/codex-home/auth.json").read_bytes() == original
+    with lab.store.tx() as db:
+        for name in ("conversations", "account_checks", "model_requests"):
+            assert not db.execute("SELECT 1 FROM " + name).fetchone()
+
+
+def test_trial_replacement_requires_disabled_review_and_same_local_login(lab):
+    synthetic(lab)
+    grant = trial(lab)
+    account = codex_account.inspect(lab.store)
+    args = {
+        "target": account.tag,
+        "model": grant.model,
+        "workspace_name": grant.workspace,
+        "project_id": grant.project_id,
+        "revision_id": grant.revision_id,
+        "expires_at": now() + 800000,
+    }
+    first = codex_account.preview(lab.store)["scope"]
+    with pytest.raises(Problem, match="disable_first"):
+        codex_account.draft(lab.store, **args, replace_disabled=first)
+    codex_account.disable(lab.store)
+    with pytest.raises(Problem, match="codex_consent_changed"):
+        codex_account.draft(lab.store, **args, replace_disabled=first)
+    path = lab.store.root / "secrets/codex.json"
+    old = decode(path.read_bytes())
+    old.pop("cli_version")
+    path.write_text(encode(old))
+    review = codex_account.preview(lab.store)
+    assert review["reason"] == "codex_binary"
+    with pytest.raises(Problem, match="codex_binary"):
+        codex_account.enable(lab.store, review["scope"])
+    codex_account.draft(lab.store, **args, replace_disabled=review["scope"])
+    new = codex_account.preview(lab.store)
+    assert new["scope"] != review["scope"] and new["trial"] and not new["enabled"]
+    assert new["expires_at"] == args["expires_at"] and new["cli_version"] == VERSION
+    path.write_text(encode(decode(path.read_bytes()) | {"user_id": "other"}))
+    with pytest.raises(Problem, match="account_mismatch"):
+        codex_account.enable(lab.store, codex_account.preview(lab.store)["scope"])
+    assert not decode(path.read_bytes())["enabled"]
+
+
+def test_general_scope_uses_a_sealed_same_principal_trial_and_starts_disabled(lab, monkeypatch):
+    from .test_live import exercise_trial
+
+    synthetic(lab)
+    grant = trial(lab, limit=5)
+    pid = lab.project("new-project")
+    rid = lab.pc.revision(pid)
+    deadline = now() + 800000
+    args = [
+        "codex-project",
+        "--project-id",
+        pid,
+        "--revision-id",
+        rid,
+        "--expires-at",
+        str(deadline),
+        "--max-tasks",
+        "31",
+        "--max-requests",
+        "80",
+        "--scope",
+    ]
+    codex_account.disable(lab.store)
+    scope = codex_account.preview(lab.store)["scope"]
+    assert "codex_unverified" in cli(lab, *args, scope).stderr
+    codex_account.enable(lab.store, scope)
+    for case in ("accept", "decline", "expired", "interrupt", "deliberate"):
+        exercise_trial(lab, monkeypatch, case, grant, seal=True)
+    codex_account.disable(lab.store)
+    before = codex_account.preview(lab.store)
+    assert before["trial_verified"] and before["scope"] == scope
+    assert before["requests_left"] == before["tasks_left"] == 0
+    with pytest.raises(Problem, match="codex_limit"):
+        codex_account.enable(lab.store, scope)
+    assert cli(lab, *args, scope).returncode == 0
+    info = decode(cli(lab, "codex-status").stdout)
+    assert info["trial_verified"] and not info["trial"] and not info["enabled"]
+    assert info["target"] == before["target"] and info["model"] == before["model"]
+    assert info["project_id"] == pid and info["revision_id"] == rid
+    assert info["tasks_left"] == 31 and info["requests_left"] == 80
+    assert info["expires_at"] == deadline and info["scope"] != scope
+    with pytest.raises(Problem, match="codex_disabled"):
+        live.load_permit(lab.store)
+    codex_account.enable(lab.store, info["scope"])
+    active = live.load_permit(lab.store)
+    assert active.verified_trial == grant.key and active.principal == grant.principal
+    assert active.project_id == pid and not active.trial
+    with lab.store.tx() as db:
+        assert not db.execute("SELECT 1 FROM conversations WHERE project_id=?", (pid,)).fetchone()
+    # A copied reference to a sealed trial does not qualify a different model.
+    codex_account.disable(lab.store)
+    path = lab.store.root / "secrets/codex.json"
+    path.write_text(encode(decode(path.read_bytes()) | {"model": "gpt-different"}))
+    changed = codex_account.preview(lab.store)
+    assert not changed["trial_verified"]
+    with pytest.raises(Problem, match="codex_unverified"):
+        codex_account.enable(lab.store, changed["scope"])
+    assert not codex_account.preview(lab.store)["enabled"]
+
+
 @pytest.mark.parametrize(
     "case",
     [

@@ -1,4 +1,4 @@
-"""PC-only hints for the dedicated login. No login, token refresh, server or HTTP.
+"""PC-only selection and consent management. No login, token refresh, server or HTTP.
 
 Unverified local metadata is used for selection and early rejection only.
 The live worker still checks account/read, effective settings and the routing
@@ -15,10 +15,10 @@ from uuid import UUID
 
 from .common import Problem, Record, decode, encode, fingerprint, now, require
 from .db import Store, private_directory
-from .files import beneath, read_fd, root_handle
-from .live import Permit
+from .files import atomic, beneath, read_fd, root_handle
+from .live import Permit, parse_permit
 from .protocol import VERSION
-from .secrets import create_secret
+from .secrets import create_secret, local_file
 
 PLANS = {
     "free",
@@ -116,6 +116,87 @@ def credential(store: Store, permit: Permit, *, authorization: str | None = None
     return store.root / "secrets" / "codex-home" / "auth.json"
 
 
+OFF = {"enabled": False, "transmit": False}
+ON = {"enabled": True, "transmit": True}
+
+
+def saved(store: Store) -> Record | None:
+    try:
+        data = decode(local_file(store, "codex.json"))
+    except FileNotFoundError:
+        return None
+    except Problem as exc:
+        if exc.code == "path_missing":
+            return None
+        raise
+    require(isinstance(data, dict), "codex_config")
+    return data
+
+
+def disabled(store: Store, scope: str) -> Record:
+    data = saved(store)
+    if data is None:
+        raise Problem(403, "codex_disabled")
+    require(data.get("enabled") is data.get("transmit") is False, "disable_first", 409)
+    require(scope == fingerprint(data), "codex_consent_changed", 409)
+    return data
+
+
+def preview(store: Store) -> Record:
+    """Only the local operator sees the draft. Do not print raw login or workspace IDs."""
+    data = saved(store)
+    if data is None:
+        return {"enabled": False, "configured": False}
+    result: Record = {
+        "configured": True,
+        "enabled": data.get("enabled") is True,
+        "transmit": data.get("transmit") is True,
+        "scope": fingerprint(data),
+    }
+    try:
+        permit = parse_permit(data | ON)
+    except Problem as exc:
+        return {**result, "reason": exc.code}
+    with store.tx() as db:
+        state = permit.status(db)
+        return {
+            **result,
+            "cli_version": permit.cli_version,
+            "target": Account(permit.user_id, permit.workspace_id, "unknown").tag,
+            "trial": permit.trial,
+            "project_id": permit.project_id,
+            "revision_id": permit.revision_id,
+            "model": permit.model,
+            "expires_at": permit.expires_at,
+            "expired": permit.expires_at <= now(),
+            "max_tasks": permit.max_tasks,
+            "max_requests": permit.max_requests,
+            "tasks_left": state["remaining"],
+            "requests_left": state["requests_left"],
+            "trial_verified": permit.trial_verified(db),
+        }
+
+
+def disable(store: Store):
+    """Emergency stop for new attempts, including while a worker is running."""
+    data = saved(store)
+    if data is None:
+        return
+    if data.get("enabled") is not False or data.get("transmit") is not False:
+        atomic(store.root / "secrets/codex.json", encode(data | OFF).encode())
+
+
+def enable(store: Store, scope: str):
+    data = disabled(store, scope) | ON
+    permit = parse_permit(data)
+    credential(store, permit)
+    with store.tx() as db:
+        permit.check(db)
+        state = permit.status(db)
+        require(min(state["remaining"], state["requests_left"]) > 0, "codex_limit", 409)
+    atomic(store.root / "secrets/codex.json", encode(data).encode())
+
+
 def draft(
     store: Store,
     *,
@@ -127,8 +208,9 @@ def draft(
     expires_at: int,
     max_tasks: int = 8,
     max_requests: int = 24,
+    replace_disabled: str | None = None,
 ):
-    """Create a disabled PC draft. Never overwrite or activate an earlier consent."""
+    """A new trial never replaces an active or unreviewed configuration."""
     login = inspect(store)
     require(target == login.tag, "account_mismatch", 403)
     require(expires_at > now(), "codex_expired", 403)
@@ -150,5 +232,40 @@ def draft(
     )
     with store.tx() as db:
         permit.check(db)
-    data = permit.model_dump() | {"enabled": False, "transmit": False}
-    create_secret(store.root / "secrets" / "codex.json", encode(data).encode())
+    data = encode(permit.model_dump() | OFF).encode()
+    path = store.root / "secrets/codex.json"
+    if replace_disabled is None:
+        create_secret(path, data)
+    else:
+        disabled(store, replace_disabled)
+        atomic(path, data)
+
+
+def project_draft(
+    store: Store,
+    *,
+    scope: str,
+    project_id: str,
+    revision_id: str,
+    expires_at: int,
+    max_tasks: int,
+    max_requests: int,
+):
+    """Carry forward proof only. The project, limits and deadline need fresh PC consent."""
+    previous = parse_permit(disabled(store, scope) | ON)
+    credential(store, previous)
+    permit = Permit.model_validate(
+        previous.model_dump()
+        | {
+            "trial": False,
+            "verified_trial": previous.key if previous.trial else previous.verified_trial,
+            "project_id": project_id,
+            "revision_id": revision_id,
+            "expires_at": expires_at,
+            "max_tasks": max_tasks,
+            "max_requests": max_requests,
+        }
+    )
+    with store.tx() as db:
+        permit.check(db)
+    atomic(store.root / "secrets/codex.json", encode(permit.model_dump() | OFF).encode())

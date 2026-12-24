@@ -317,20 +317,44 @@ uv run --locked python -m airm codex-account
 ### 시험용 사본과 전송 범위
 
 1. 다른 연구 폴더 밖에 새 프로젝트를 만들고 `printf 'first\n' > line.txt`로 파일 하나만 만든다. `root`에 이 폴더의 절대 경로, `name`에 시험 이름, `files`에 `["line.txt"]`를 넣은 JSON을 프로젝트 밖에 둔다. §2의 `allow` 후 PC의 **지침과 범위 확인 후 등록 → 현재 코드 등록**을 거친다. 프로젝트와 코드 버전의 전체 ID를 복사한다.
-2. 계정·워크스페이스·모델·시험 파일·전송 범위·유효 기한과 두 한도를 정한다. `server/`에서 아래 자리 변수에 **확인한 값**을 넣는다. 이름 없는 워크스페이스에서만 `--unnamed-workspace`를 쓰고, 이름이 있으면 `--workspace-name "$NAME"`으로 바꾼다. 기한은 Unix 밀리초다. 기존 `codex.json`은 덮어쓰지 않는다.
+2. 계정·워크스페이스·모델·시험 파일·전송 범위·유효 기한과 두 한도를 정한다. `server/`에서 아래 자리 변수에 **확인한 값**을 넣는다. 이름 없는 워크스페이스에서만 `--unnamed-workspace`를 쓰고, 이름이 있으면 `--workspace-name "$NAME"`으로 바꾼다. 기한은 Unix 밀리초다. 기존 설정이 있으면 기본적으로 덮어쓰지 않는다. 새 시험에 동의한 경우에만 `codex-disable` 후 `codex-status`의 현재 `scope`를 `--replace-disabled "$SCOPE"`로 지정할 수 있다.
 
 ```sh
 uv run --locked python -m airm codex-trial --target "$TARGET" --model "$MODEL" \
   --project-id "$PROJECT" --revision-id "$REVISION" --unnamed-workspace \
   --expires-at "$EXPIRES_MS" --max-tasks "$TASKS" --max-requests "$REQUESTS"
+uv run --locked python -m airm codex-status
 ```
 
 3. 전용 설정 `$AIRM_HOME/secrets/codex.json`은 소유자 전용 0600이며 처음에는 꺼져 있다. [필드 예시](configs/codex.example.json)를 참고한다. 시험 허용 ID 하나당 최대 8작업·24요청이다. 요청 한도는 **새 대화의 계정 경로 조회와 모델 호출을 합산**한다. 추가 지시나 도구 결과 반영에도 모델 호출이 생길 수 있다. 실패한 전송 시도도 차감한다. 설정 변경으로 새 허용 ID가 생기므로 이미 사용한 횟수와 사용자가 정한 총한도를 별도로 대조한다. 합의된 잔여량을 넘기거나 소진된 동의를 재사용하지 않는다.
-4. 전송할 인증·라우팅 정보, 지시, 선택한 파일과 지침, diff와 도구 출력, 기존 구독 사용을 명시적으로 확인한 뒤에만 PC에서 `enabled`, `transmit`, `existing_plan_only`를 모두 참으로 정한다. 기존 작업자를 종료한 뒤 같은 터미널에서 `uv run --locked python -m airm worker --user-service --codex`를 시작한다. API는 §3과 같다. 전용 홈의 로그인, 허용 ID, 모델과 실제 권한을 검증한다. 설정·로그인이 불일치하거나 설치판의 직접 패치 도구를 확인하지 못하면 기동 또는 작업을 차단한다.
+4. `codex-status`에서 전용 로그인과 같은 `target`, 모델·프로젝트·코드 ID·기한·잔여 한도를 대조한다. 전송할 인증·라우팅 정보, 지시, 선택한 파일과 지침, diff와 도구 출력, 기존 구독 사용을 명시적으로 확인한다. 기존 작업자를 종료하고 **방금 검토한 초안**의 `scope`를 `SCOPE`에 넣은 뒤 아래 명령을 실행한다. API는 §3과 같다. 설정·로그인이 불일치하거나 설치판의 직접 패치 도구를 확인하지 못하면 기동 또는 작업을 차단한다.
+
+   ```sh
+   uv run --locked python -m airm codex-enable --scope "$SCOPE"
+   uv run --locked python -m airm worker --user-service --codex
+   ```
+
 5. PC의 **작업 → 실제 Codex 대화 열기**에서 고정된 지시로 시작한다. 추가 지시는 실행 중 요청 대기 전에만 보낸다. 시험은 새 사본마다 한 작업이다. 모의와 달리 실제 요청 ID가 나타나야 한다. 고정 시험은 모델에 패치 제안을 요청하고, 실제 파일 쓰기 결정은 사람이 한다. 변경 전후와 끝 줄바꿈, 프로젝트·세대·요청을 확인하고 **한 번 허용** 또는 **거절**을 누른다. 결정·송신·요청 해제·항목 종료·작업 상태·사본 대조를 구분한다.
 6. 일회 허용, 거절, 사용자 중단, 10분 만료, 송신 직후 단절은 각각 별도 대화로 시험한다. 단절 사례에만 **단절 시험**을 선택하고 거절한다. 전달 불명이면 재전송하지 않는다. PC에서 종료를 확인하고 각 사본을 봉인한다. 허용·거절 중 최소 한 건에는 추가 지시가 있어야 한다.
-7. 일반 실연동은 같은 자료 저장소 안에서 위 증거를 검증한 경우만 가능하다. **별도로 허용한** 프로젝트와 버전, 동일한 계정·워크스페이스·모델에 대해 `trial: false`와 `verified_trial`에 해당 **시험 허용 ID**를 지정한다. 이때에도 등록된 기존 파일 사본의 일회 변경만 승인할 수 있다. 명령·네트워크·추가 권한 승인과 원본 자동 반영은 지원하지 않는다. iPhone은 §10의 별도 범위를 따른다.
-8. 종료할 때 대화를 닫고 전용 작업자를 정지한 뒤 `enabled`와 `transmit`을 끄고 §3의 일반 작업자로 재기동한다. 긴급 철회는 먼저 전송을 끄고 전용 작업자를 정지한다. 이미 시도한 요청의 결과를 자동으로 되돌릴 수 없으므로 이전 대화를 봉인하고 파일과 기록을 대조한다.
+7. 대화를 닫고 전용 작업자를 정지한 뒤 아래 명령으로 전송을 끈다. 긴급 철회 시 같은 `AIRM_HOME`으로 다른 터미널에서 먼저 끌 수 있다. 이미 시도한 요청의 결과는 되돌릴 수 없으므로 전용 작업자를 정지하고, §3의 일반 작업자로 복구해 이전 대화를 봉인하고 파일과 기록을 대조한다. 끈 뒤 같은 설정을 다시 켜도 이미 사용한 횟수는 유지된다.
+
+   ```sh
+   uv run --locked python -m airm codex-disable
+   uv run --locked python -m airm codex-status
+   ```
+
+### 일반 프로젝트에서 사용하기
+
+같은 자료 저장소에서 다섯 시험을 통과하고 `trial_verified`가 참인 경우에만 가능하다. 작업자를 정지하고 전송을 끈 상태에서 현재 `scope`를 확인한다. 동일한 계정·워크스페이스·모델로 **별도 허용한** 프로젝트와 코드 버전, 기한과 한도를 지정해 새 초안을 만든다.
+
+```sh
+uv run --locked python -m airm codex-project --scope "$SCOPE" \
+  --project-id "$PROJECT" --revision-id "$REVISION" \
+  --expires-at "$EXPIRES_MS" --max-tasks "$TASKS" --max-requests "$REQUESTS"
+uv run --locked python -m airm codex-status
+```
+
+초안은 꺼진 상태다. 새 `scope`와 실제 파일·지침 전송 범위를 다시 대조하고 위 4단계로 기동한다. **작업 → 허용한 코드 버전 → 실제 Codex 대화 열기**에서 자유롭게 지시를 입력한다. 작업 기록에서 항목, 누적 diff와 최종 메시지를 확인한다. 승인할 수 있는 범위는 선택한 기존 파일 사본의 일회 변경이다. 명령·네트워크·추가 권한 승인과 원본 자동 반영은 지원하지 않는다. 종료는 위 7단계, iPhone 경로는 §10을 따른다.
 
 ## 10. 사설 접속과 알림
 
