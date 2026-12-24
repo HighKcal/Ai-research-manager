@@ -1,6 +1,10 @@
 import type { Read, Route } from "./types";
 
 const labels: Record<string, string> = {
+  source_scope: "이 대화에서 선택할 수 있는 코드 파일을 확인하세요.",
+  source_changed: "선택한 파일이 달라졌습니다. 사본을 다시 확인하세요.",
+  source_too_large:
+    "전송할 내용이 너무 큽니다. 선택한 파일 수나 크기를 줄이세요.",
   codex_disabled: "실제 Codex 꺼짐",
   codex_worker_required: "PC에서 전용 작업자와 격리 검사를 확인하세요.",
   codex_config: "PC의 계정·워크스페이스·모델 범위를 확인하세요.",

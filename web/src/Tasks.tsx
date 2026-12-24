@@ -151,6 +151,12 @@ function Progress({ w, t }: { w: Workspace; t: TaskDetail }) {
               {actions[i.action]}
               {i.action === "steer" && " · " + i.text}
             </small>
+            {i.action === "begin" && i.text && i.text !== t.instruction && (
+              <details>
+                <summary>지시와 선택한 사본 내용</summary>
+                <pre>{i.text}</pre>
+              </details>
+            )}
             {i.reason && <Diagnostic code={i.reason} />}
           </div>
           <Badge state={i.state} />
@@ -244,7 +250,11 @@ export function Tasks({ w }: { w: Workspace }) {
   const revs = snap.revisions || [];
   const [revision, setRevision] = useState(() => revs[0]?.revision_id ?? "");
   const [title, setTitle] = useState("");
-  const [text, setText] = useState("");
+  const [draft, setDraft] = useState<{
+    key: string;
+    text: string;
+    files: string[];
+  }>();
   const t = snap.currentTask;
   const c =
     snap.conversations.find(
@@ -261,7 +271,13 @@ export function Tasks({ w }: { w: Workspace }) {
   );
   const isTrial = c?.account.startsWith("trial-");
   const mayControl = !isTrial || w.me.role === "admin";
-  const instruction = isTrial ? (live?.trial_request ?? "") : text;
+  const key = c?.conversation_id + "/" + c?.version;
+  const current = draft?.key === key ? draft : { key, text: "", files: [] };
+  const instruction = isTrial ? (live?.trial_request ?? "") : current.text;
+  const sources = c?.source_files;
+  const canSubmit =
+    c?.account === "simulation" ||
+    (live?.permit === c?.account && !live?.reason);
   const trialUsed =
     isTrial && snap.tasks.some((x) => x.conversation_id === c.conversation_id);
   const create = async (mode: "simulation" | "codex") => {
@@ -280,9 +296,22 @@ export function Tasks({ w }: { w: Workspace }) {
     const result = await write(
       "/conversations/" + c.conversation_id + "/tasks",
       c.version,
-      { project_id: p.project_id, text: instruction },
+      {
+        project_id: p.project_id,
+        text: instruction,
+        ...(sources && current.files.length
+          ? {
+              source_files: Object.fromEntries(
+                current.files.map((name) => [name, sources[name]]),
+              ),
+            }
+          : {}),
+      },
     );
-    if (result) go({ ...w.route, id: result.task_id });
+    if (result) {
+      setDraft(undefined);
+      go({ ...w.route, id: result.task_id });
+    }
   };
   return (
     <>
@@ -452,7 +481,7 @@ export function Tasks({ w }: { w: Workspace }) {
               <textarea
                 readOnly={isTrial}
                 value={instruction}
-                onChange={(e) => setText(e.target.value)}
+                onChange={(e) => setDraft({ ...current, text: e.target.value })}
                 placeholder={
                   c.account === "simulation"
                     ? "파일 한 줄 변경 요청 · /question 질문 · /wait 보충 지시 대기"
@@ -460,6 +489,38 @@ export function Tasks({ w }: { w: Workspace }) {
                 }
               />
             </label>
+          )}
+          {active && canSubmit && sources && (
+            <details key={key}>
+              <summary>코드 첨부 · {current.files.length}개 선택</summary>
+              <p>
+                작업 시작 시 선택한 사본의 전체 내용과 경로를 모델로 보냅니다.
+                이전 대화 내용은 같은 대화에 남습니다. 비밀값이 있는 파일은
+                선택하지 마세요.
+              </p>
+              {p.spec.files
+                .filter((name) => Object.hasOwn(sources, name))
+                .map((name) => (
+                  <label key={name} className="check">
+                    <input
+                      type="checkbox"
+                      aria-label={"코드 첨부 " + name}
+                      checked={current.files.includes(name)}
+                      onChange={(e) =>
+                        setDraft({
+                          ...current,
+                          files: e.target.checked
+                            ? [...current.files, name]
+                            : current.files.filter((x) => x !== name),
+                        })
+                      }
+                    />
+                    <span className="mono">
+                      {name} · {short(sources[name])}
+                    </span>
+                  </label>
+                ))}
+            </details>
           )}
           <div className="spread">
             {active &&
@@ -481,7 +542,7 @@ export function Tasks({ w }: { w: Workspace }) {
             {active && mayControl && c.state === "idle" && !trialUsed && (
               <button
                 className="primary"
-                disabled={!instruction.trim()}
+                disabled={!canSubmit || !instruction.trim()}
                 onClick={() => void submit()}
               >
                 <Send />

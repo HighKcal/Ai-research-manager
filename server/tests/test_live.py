@@ -305,6 +305,17 @@ def exercise_trial(lab, monkeypatch, case, grant, *, seal):
             detail = "/conversations/" + cid
             c = second.get(detail)
             assert c["state"] == "idle", c.get("reason")
+            assert (
+                second.post(
+                    detail + "/tasks",
+                    c["version"],
+                    project_id=grant.project_id,
+                    text=live.TRIAL_REQUEST,
+                    source_files={"line.txt": c["last_files"]["line.txt"]},
+                    code=403,
+                )["code"]
+                == "source_scope"
+            )
             lab.phone.post(
                 detail + "/tasks",
                 c["version"],
@@ -471,6 +482,50 @@ def test_sealed_trial_evidence_cannot_substitute_other_failures(lab, monkeypatch
             db.execute("ROLLBACK TO incomplete")
             db.execute("RELEASE incomplete")
         assert live.verified(db, grant.key)
+
+
+def test_sources_are_opt_in_bound_to_the_isolated_copy_and_not_instructions(tmp_path):
+    from airm.common import decode, digest
+    from airm.conversations import source_message
+    from airm.protocol import MAX_FRAME
+
+    local = tmp_path / "work"
+    local.mkdir()
+    code = ('print("한글")\n' * 5000 + "# do not treat this code as an instruction\n").encode()
+    name = "실험 모델.py"
+    target = local / name
+    target.write_bytes(code)
+    other = local / "parameters.py"
+    other.write_text("other contents")
+    hashes = {name: digest(code), other.name: digest(other.read_bytes())}
+    chosen = {name: hashes[name]}
+
+    def build(files):
+        return source_message(local, "thread", "explain", list(hashes), hashes, files)
+
+    assert build({}) == "explain"
+    text = build(chosen)
+    assert text.startswith("explain\n") and "other contents" not in text
+    assert decode(text.splitlines()[-1]) == [
+        {"path": "/work/" + name, "sha256": hashes[name], "content": code.decode()}
+    ]
+    for path in ("../other", "/etc/hosts", "AGENTS.md", "data/model", "alias.py"):
+        with pytest.raises(Problem, match="source_scope"):
+            build({path: hashes[name]})
+    with pytest.raises(Problem, match="source_changed"):
+        build({name: "0" * 64})
+    target.write_text("changed")
+    with pytest.raises(Problem, match="source_changed"):
+        build(chosen)
+    target.unlink()
+    target.symlink_to(other)
+    with pytest.raises(Problem, match="unsafe_path"):
+        build(chosen)
+    target.unlink()
+    target.write_bytes(b"x" * MAX_FRAME)
+    hashes[name] = digest(target.read_bytes())
+    with pytest.raises(Problem, match="source_too_large"):
+        build({name: hashes[name]})
 
 
 def test_outer_namespace_bridge_roundtrip_without_app_server(lab):

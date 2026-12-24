@@ -198,6 +198,7 @@ export type Workspace = {
 };
 
 export interface Conversation extends State {
+  source_files?: Record<string, string>;
   conversation_id: string;
   project_id: string;
   revision_id: string;

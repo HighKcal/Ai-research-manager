@@ -12,7 +12,7 @@ from test_queue import sign
 from test_reconnect import button
 
 from airm import actor, codex_account, codex_isolation, live, worker
-from airm.common import now
+from airm.common import decode, digest, now
 from airm.db import one
 from airm.isolate import simulator_command
 from airm.model_relay import Relay
@@ -217,10 +217,19 @@ def test_trial_choice_and_race_in_two_desktop_profiles(lab, services, browser, o
 
 @pytest.mark.parametrize("offline_worker", ["project"], indirect=True)
 def test_project_mode_editable_mobile_instructions_and_pc_review(
-    lab, services, browser, offline_worker
+    lab, services, browser, offline_worker, monkeypatch
 ):
     grant = offline_worker
     assert not grant.trial
+    turns = []
+    send = ProfilePeer.send
+
+    def observe(peer, frame):
+        send(peer, frame)
+        if frame.get("method") == "turn/start":
+            turns.append(frame["params"]["input"])
+
+    monkeypatch.setattr(ProfilePeer, "send", observe)
     with (
         browser.new_context() as desktop,
         browser.new_context(viewport={"width": 375, "height": 740}, has_touch=True) as mobile,
@@ -236,6 +245,25 @@ def test_project_mode_editable_mobile_instructions_and_pc_review(
         message = "선택한 사본에 한 줄을 제안해 주세요."
         field = phone.get_by_label("작업 지시")
         expect(field).to_be_editable(timeout=9000)
+        phone.get_by_text("코드 첨부 · 0개 선택", exact=True).click()
+        attachment = phone.get_by_role("checkbox", name="코드 첨부 line.txt")
+        expect(attachment).not_to_be_checked()
+        expect(phone.get_by_role("checkbox", name="코드 첨부 AGENTS.md")).to_have_count(0)
+        c = lab.phone.view(grant.project_id)["conversations"][0]
+        sha = digest(b"first\n")
+        assert c["source_files"]["line.txt"] == sha
+        for files, code in [({"AGENTS.md": sha}, 403), ({"line.txt": "0" * 64}, 409)]:
+            lab.phone.post(
+                "/conversations/" + c["conversation_id"] + "/tasks",
+                c["version"],
+                text=message,
+                source_files=files,
+                project_id=grant.project_id,
+                code=code,
+            )
+        attachment.check()
+        expect(phone.get_by_text("코드 첨부 · 1개 선택", exact=True)).to_be_visible()
+        assert phone.evaluate("document.documentElement.scrollWidth <= innerWidth")
         field.fill(message)
         button(phone, "작업 시작").click()
         extra = phone.get_by_role("textbox", name="추가 지시", exact=True)
@@ -251,6 +279,15 @@ def test_project_mode_editable_mobile_instructions_and_pc_review(
             t = one(db, "SELECT * FROM tasks WHERE project_id=?", grant.project_id)
             r = one(db, "SELECT * FROM requests WHERE task_id=?", t["task_id"])
             assert t["instruction"] == message and r["state"] == "pending"
+            sent = one(
+                db,
+                "SELECT text,state FROM intents WHERE task_id=? AND action='begin'",
+                t["task_id"],
+            )
+            assert sent["state"] == "written" and sent["text"].startswith(message + "\n")
+            assert decode(sent["text"].splitlines()[-1]) == [
+                {"content": "first\n", "sha256": sha, "path": "/work/line.txt"}
+            ]
         copy = lab.store.root / "work" / t["conversation_id"] / "line.txt"
         assert copy.read_bytes() == b"first\n"
         button(pc, "한 번 허용").click()
@@ -259,6 +296,23 @@ def test_project_mode_editable_mobile_instructions_and_pc_review(
             expect(p.get_by_text("일치", exact=True)).to_be_visible()
             button(p, "작업 보기").click()
             expect(p.get_by_text("최종 메시지", exact=True)).to_be_visible(timeout=9000)
+            p.get_by_text("지시와 선택한 사본 내용", exact=True).click()
+            expect(p.locator("details pre").filter(has_text=sha)).to_be_visible()
+            expect(p.get_by_text("코드 첨부 · 0개 선택", exact=True)).to_be_visible()
+            assert p.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        updated = lab.phone.view(grant.project_id)["conversations"][0]
+        assert updated["source_files"]["line.txt"] == digest(b"first\nAIRM checked\n")
+        assert (
+            lab.phone.post(
+                "/conversations/" + c["conversation_id"] + "/tasks",
+                updated["version"],
+                text=message,
+                source_files={"line.txt": sha},
+                project_id=grant.project_id,
+                code=409,
+            )["code"]
+            == "source_changed"
+        )
         button(pc, "대화 닫기").click()
         expect(button(phone, "실제 Codex 대화 열기")).to_be_visible(timeout=10000)
         with lab.store.tx() as db:
@@ -270,4 +324,5 @@ def test_project_mode_editable_mobile_instructions_and_pc_review(
             assert final["decision_by"] == lab.pc.auth["device_id"]
             assert grant.status(db)["remaining"] == 3 and grant.status(db)["requests_left"] == 10
         assert copy.read_bytes() == b"first\nAIRM checked\n"
+        assert turns == [[{"type": "text", "text": sent["text"]}]]
         assert (lab.path / "Simulated/line.txt").read_bytes() == b"first\n"
