@@ -6,10 +6,10 @@
 
 | 구분 | 확인한 범위 |
 | --- | --- |
-| 실제 통과 | PC의 전용 로그인과 [Codex 0.180 승인·거절·중단·단절·만료](#0180-실연동-재검증), 설치판 격리와 사용자 서비스 결합, API·SQLite, PC Chrome과 Linux WebKit, CPU 대기열, RTX 5060 Ti 진단 2건·고정 CUDA 2건·일반 CUDA 4건, 논문·코드·실행, 로컬 HTTPS·암호문 대조, [PC의 Tailscale 인증서와 내부 TLS 연결](#pc의-tailscale-https-준비), 설치·재기동·백업·이관 |
+| 실제 통과 | PC의 전용 로그인과 [Codex 0.180 승인·거절·중단·단절·만료](#0180-실연동-재검증), 설치판 격리와 사용자 서비스 결합, API·SQLite, PC Chrome과 Linux WebKit, CPU 대기열, RTX 5060 Ti 진단 2건·고정 CUDA 2건·일반 CUDA 4건, 논문·코드·실행, 로컬 HTTPS·암호문 대조, [PC 인증서](#pc의-tailscale-https-준비)와 [iPhone Safari](#iphone-실기기-확인), 설치·재기동·백업·이관 |
 | 모의 통과 | 계정 변경·인증 거부·오류와 재접속, GPU 상태·고장·비교, 모바일 화면·홈 앱과 권한, 푸시 응답·알림 표시·열기 |
 | 실패와 수정 | 사용자 서비스 단독 격리에서 UID 매핑이 거부됐다. 검증된 터미널과 서비스를 결합했다. 초기 Codex 실패 내역은 아래에 구분했다. B의 세 번째 종료 3은 의도한 실패 주입이다. |
-| 보류 | 개인 연구 자료 전송·실제 계정 교체, iPhone Safari·홈 화면 PWA·VPN을 통한 기기 접속·실제 푸시·잠금 화면 |
+| 보류 | 개인 연구 자료 전송·실제 계정 교체, 홈 화면 앱·실제 푸시·잠금 화면 |
 
 ## S7 최종 회귀와 재현
 
@@ -52,17 +52,25 @@
 | Chrome 159 · nginx 1.28.3 | 17건 통과. nginx 구문 검사와 시험 주소의 실제 발송 거부 각 16회. 모의 접수 6건, 실패 응답 2건, 명시적 허용·거절 각 2건. 만료·철회 중 4건은 결정과 송신 0회 |
 | Linux WebKit 2413 | 일반 검사 26건 통과. PC와 375px에서 두 화면 경합, 코드 첨부, 추가 지시, 재접속과 실험 비교를 확인했다. DB 26개, CPU 12건의 시작과 종료 각 1회, 중첩 0건, 산출물 36개 해시 일치 |
 | Linux WebKit · nginx HTTPS | 8건 통과. 모의 접수 3건, 실패 응답 1건. 허용·거절 각 1건, 세션 만료·철회 중 2건의 결정과 송신 0건 |
-| 실제 iPhone Safari / 홈 앱 / Apple 푸시 | 각각 미실시. [기기 확인 순서와 중지 조건](HANDOFF.md#iphone-실기기-체크리스트--전부-미실시)을 따른다 |
+| 실제 iPhone | S7 설치 사본 검사 뒤 [실기기 확인](#iphone-실기기-확인)을 별도로 진행했다. [기기 확인 순서와 중지 조건](HANDOFF.md#iphone-실기기-체크리스트)을 따른다 |
 
 첫 WebKit HTTPS 회차에서 7건이 끝나고 마지막 사례 도중 상위 프로세스가 SIGTERM을 보냈다. 원인은 확인되지 않았다. 포트 8곳의 연결 거부와 자식 종료, DB 8개의 무결성·외래 키와 비어 있는 슬롯을 확인했다. 중단 회차를 제외하고 같은 명령을 새 경로에서 처음부터 실행해 72.05초에 8건을 마쳤다. Chrome은 합성 서비스 워커 이벤트, WebKit은 페이지가 받는 알림 메시지와 주소부터 확인했다. 실제 발송과 기기 수신은 없었다. 종료 후 8741·8443 리스너와 AIRM 임시 사용자 서비스는 0개였다.
 
 ### PC의 Tailscale HTTPS 준비
 
-2026-12-25 KST · Ubuntu 26.04.1 · Tailscale 1.106.6 · nginx 1.28.3 · OpenSSL 3.5.5. [PC 준비 기록](HANDOFF.md#iphone용-pc-준비--12월-25일)과 [실기기 확인 절차](HANDOFF.md#iphone-실기기-체크리스트--전부-미실시)는 별도다.
+2026-12-25 KST · Ubuntu 26.04.1 · Tailscale 1.106.6 · nginx 1.28.3 · OpenSSL 3.5.5. [PC 준비 기록](HANDOFF.md#iphone용-pc-준비--12월-25일)과 [실기기 확인 절차](HANDOFF.md#iphone-실기기-체크리스트)는 별도다.
 
 - **실제 설정** 관리 콘솔의 네트워크 DNS 이름과 `tailscale status --json --peers=false`의 현재 네트워크가 일치했다. HTTPS 활성화 후 콘솔에 `HTTPS enabled`가 표시됐다. 로컬 `CertDomains`가 0개에서 1개로 바뀌었고 PC 이름과 일치했다. 이 목록은 발급 가능 여부만 나타낸다. Serve와 Funnel은 꺼져 있다.
 - **실제 발급** 사용자가 PC의 일반 터미널에서 전용 도구를 실행했다. 저장한 Let's Encrypt 서버 인증서는 1장, 대상 DNS 이름도 1개다. PC 전용 폴더는 0700, 인증서와 키는 각 0600이다. 전용 폴더에서 실행한 `./issue-cert --check`로 재발급 없이 시스템 신뢰 저장소에 대한 체인·서버 용도·호스트명·유효기간, 키 일치와 nginx 설정을 확인했다. 만료는 2027-03-25 06:00:57 KST다.
 - **격리 검사** [PC 전용 검사](../README.md#10-사설-접속과-알림)처럼 수신 주소를 임시 Unix 소켓으로만 바꿨다. 먼저 임시 인증서와 시험 호스트로 검사한 뒤 실제 인증서와 PC 이름으로 반복했다. TLS 1.2·1.3 각각에서 클라이언트가 검증한 서버 인증서와 저장본이 일치했다. 허용 기기가 없는 상태에서 지정 Host는 403, 다른 Host는 421이었다. 종료 후 시험 소켓과 프록시를 정리했다. 8741·8443 수신 프로세스, 모바일 자격, 활성 세션, 구독, 발송은 0건이다. 운영체제의 신뢰 설정은 바꾸지 않았다.
+
+### iPhone 실기기 확인
+
+2026-12-25 KST · `develop`의 `5416a7f` · 저장소 밖에 등록한 합성 프로젝트 `81133a2e`와 전용 모바일 자격 한 개. 실제 Codex 전송과 GPU 실행은 0건이다.
+
+- **접속 범위** 사용자가 알려 준 주소 끝자리와 같은 계정의 온라인 iOS 피어가 한 대로 일치했다. 네트워크·PC·기기 ID와 주소를 대조해 nginx가 PC의 Tailscale IPv4에서만 수신하고 해당 피어 한 주소만 허용했다. PC 자체에서 같은 HTTPS 주소로 보낸 요청은 403, 전달 헤더를 붙여도 403, 다른 Host는 421이었다. 별도의 다른 피어에서는 접속을 시도하지 않았다. 프록시에서 요청 경로를 분류할 때 처음에는 고정 경로에 불필요한 등호를 붙여 정적 요청과 구분되지 않았다. 임시 설정에서 등호를 제거하고 수신 주소·허용 목록이 유지됐는지 다시 확인했다. 기기 인증부터는 요청 종류와 응답 코드로 건수를 대조했다.
+- **Safari → PC** 주소와 기기 비밀을 분리해 PC에서 QR로 표시했다. iPhone의 모바일 로그인 201과 조회 200을 확인했다. 세션 `b17f251a`에서 모의 대화 `ac1b42e0`, 작업 `481af228`, 지시 `87a17aa5`, 요청 `bc131b4f` 각 한 건이다. Safari의 허용 POST 1건, 원장의 결정·시도·쓰기·해제·항목 종료와 작업 완료를 대조했다. 결정 후 63 ms에 시도, 66 ms에 송신, 131 ms에 해제, 137 ms에 작업 종료다. 변경 전 원본·코드·사본은 모두 한 줄이었다. 종료 후 작업 사본에만 한 줄이 추가됐다. PC Chrome 159도 허용·송신 완료·사본 일치로 갱신되고 결정 버튼이 사라졌다. 최초 PC 검사에서 같은 이름의 받은함 버튼이 두 개라 선택에 실패했다. 주요 메뉴 안의 버튼으로 범위를 정해 결정 전에 다시 확인했다.
+- **PC 비교용 실행** PC 화면에서 예제 CPU 조건 두 개를 제출했다. `1c067e8a`와 `05a18cbd`는 독립 시작·종료 각 1회, 최대 동시 1건이었다. 지표 0.40과 0.35, PC 상세의 차이 −0.05와 개선 표시, 슬롯 해제를 확인했다.
 
 ## 실제 Codex 대화와 승인
 
@@ -438,10 +446,10 @@ PY
 
 | 요구 | 단계와 구현 경로 | 시나리오와 판정 |
 | --- | --- | --- |
-| R1 등록과 접근 | S2·S6 · `access.py`, `api.py`, `catalog.py`, `files.py`, `Management.tsx` | A·D 로컬 통과. PC 한정 등록·기기 철회, 세션·CSRF·부모 ID·경로·링크 교체 차단 |
+| R1 등록과 접근 | S2·S6 · `access.py`, `api.py`, `catalog.py`, `files.py`, `Management.tsx` | A·D PC와 실제 iPhone의 별도 로그인, PC 한정 등록·기기 철회, 세션·CSRF·부모 ID·경로·링크 교체 차단 |
 | R2 작업 | S1·S3·S6 · `protocol.py`, `live.py`, `codex_account.py`, `codex_isolation.py`, `codex_namespace.py`, `user_service.py`, `model_relay.py`, `actor.py`, `events.py`, `Tasks.tsx` | A [전용 로그인과 실제 설치판](#0180-실연동-재검증)에서 지시·추가 지시·중단·최종 메시지 확인. 질문·계정 전환·[일반 코드 첨부](#선택한-코드-사본으로-지시하기)는 모의 통과 |
-| R3 일회 결정 | S1·S3·S6 · `access.py`, `conversations.py`, `review.py`, `actor.py`, `Tasks.tsx`, `Review.tsx` | A·D 실제 PC 두 프로필 경합 200/409, 허용 1건과 사본 쓰기 1회. 별도 거절·중단·만료·단절 시 변경 0회. 해제·항목·효과 분리, 단절 시 도달 불명 유지. 역순·철회·부분 쓰기 등은 모의 연동 |
-| R4 사설 접속·알림 | S2·S6 · `private.py`, `notices.py`, `push.py`, `Install.tsx`, [웹 워커](../web/scripts/worker.js), [프록시](../configs/private-proxy.example.conf) | A·D 로컬 HTTPS·nginx·소켓 통과. 모의 구독·암호문 대조·알림 열기와 재열기에서 자동 쓰기 0회. 운영 사설망·iOS·외부 발송 보류 |
+| R3 일회 결정 | S1·S3·S6 · `access.py`, `conversations.py`, `review.py`, `actor.py`, `Tasks.tsx`, `Review.tsx` | A·D 실제 PC 두 프로필 경합 200/409, 허용 1건과 사본 쓰기 1회. [실제 Safari 허용과 PC 확인](#iphone-실기기-확인)은 모의 작업으로 검사. 별도 거절·중단·만료·단절 시 변경 0회. 해제·항목·효과 분리, 단절 시 도달 불명 유지. 역순·철회·부분 쓰기 등은 모의 연동 |
+| R4 사설 접속·알림 | S2·S6 · `private.py`, `notices.py`, `push.py`, `Install.tsx`, [웹 워커](../web/scripts/worker.js), [프록시](../configs/private-proxy.example.conf) | A·D 로컬 HTTPS·nginx·소켓 통과. 모의 구독·암호문 대조·알림 열기와 재열기에서 자동 쓰기 0회. [Tailscale과 Safari](#iphone-실기기-확인) 실접속 통과. 실제 발송 보류 |
 | R5 대기열 | S2·S4 · `jobs.py`, `scheduler.py`, `units.py`, `supervisor.py`, `runner.py`, `devices.py`, `occupancy.py`, `research.py`, `training.py` | B·D 실제 CPU 6건, 종료 코드 3은 세 번째만, 최대 동시 실행 1건. RTX 진단 2/2·고정 합성 2/2·[일반 양식](#단건과-세-조건의-실제-측정) 4/4. 기본 공유 정책은 장치 조회와 모의 배정으로 대조 |
 | R6 비교 | S4·S6 · `results.py`, `experiments.py`, `training.py`, `conditions.ts`, `BatchEditor.tsx`, `Experiments.tsx`, `Training.tsx` | B·D 두 프로필에서 기준과 차이, 평가 조건·결측·실패 및 로그 대조. 예제 모의 지표, CPU·CUDA 실측 손실과 모의 CUDA 증거 분리 |
 | R7 논문 기록 | S5·S6 · `editions.py`, `evidence.py`, `Papers.tsx`, `ReferenceForms.tsx` | C·D 로컬 통과. 판본 확인·서로 다른 위치와 메모·원문 변경 재확인 |
@@ -563,9 +571,9 @@ CPU 두 건의 학습 전 MSE는 1.0264396667, 마지막 기울기 크기는 각
 | 같은 PC의 Chrome 320·360·375px | 모의 통과 | 긴 명령과 유사 경로의 끝, 줄바꿈·스크롤, 변경 전후, 허용과 거절, 연속 탭 1회 제출, 실험·논문 입력 |
 | Ubuntu PC, Playwright Linux WebKit 27.2 헤드리스 | 일반 23건·HTTPS 8건 통과 | 새 프로필, 두 화면, 배정 보류·기기별 교대 등록, 승인·거절, 접수 전후 응답 유실, 활성 워커·오프라인·재인증·통지, CPU 학습·논문 왕복. 모바일 크기와 탭은 모의 |
 | PC 루프백 HTTPS | 실제 로컬 통과 | Chrome은 Python 프록시와 nginx 1.28.3 양쪽, Linux WebKit은 격리된 nginx에서 확인했다. 임시 인증서와 모바일 전용 Unix 소켓 사용. 실제 VPN과 운영 인증서는 사용하지 않음 |
-| PC의 Tailscale HTTPS | [실제 인증서 통과](#pc의-tailscale-https-준비) | 관리 화면과 PC 발급 도메인 일치, 서버 인증서 발급과 로컬 TLS 연결·차단 확인. iPhone과 VPN 피어를 통한 연결은 보류 |
+| PC의 Tailscale HTTPS | [실제 인증서 통과](#pc의-tailscale-https-준비) | 관리 화면과 PC 발급 도메인 일치, 서버 인증서 발급과 로컬 TLS 연결·차단, 지정한 VPN 피어 연결 확인 |
 | Chrome 서비스 워커와 모의 수신자 | 모의 통과 | 권한 거부·허용, 구독·해제·410, 합성 푸시 이벤트, 열린 창·새 창, 재인증과 재열기. OS 알림과 초점 전환은 모의 |
-| 실제 iPhone Safari | 실기기 보류 | 등록 기기와 기존 사설 HTTPS 허가 후 키보드·안전 영역·확대·스크롤·연속 탭·설치 안내를 점검 |
+| 실제 iPhone Safari | [접속·작업 통과](#iphone-실기기-확인) | 전용 로그인, 모의 작업 지시·변경 허용, PC에서 같은 결과 확인 |
 | 실제 iPhone 홈 화면 PWA | 실기기 보류 | 실제 설치·독립 실행과 첫 재인증, 백그라운드·오프라인 복귀 확인 필요 |
 | 실제 Apple 푸시 발송·접수 | 실기기 보류 | 사설 접속과 별도 서버 전송 동의, 홈 앱 동의·구독·키 필요 |
 | 잠금 화면 실제 수신 | 실기기 보류 | 제공자 접수와 분리해 기기에서 일반 안내 확인 필요 |
