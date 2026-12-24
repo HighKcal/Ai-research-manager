@@ -1,0 +1,1 @@
+ALTER TABLE sessions ADD COLUMN standalone INTEGER NOT NULL DEFAULT 0 CHECK(standalone IN (0,1));

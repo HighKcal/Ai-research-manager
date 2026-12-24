@@ -1,0 +1,153 @@
+import sqlite3
+from contextlib import closing
+
+import pytest
+
+from airm import archive
+from airm.access import create_device
+from airm.common import Problem, digest, encode, now, uid
+from airm.db import MIGRATIONS, Store, one, version
+from airm.files import materialize
+from tests.test_conversations import Demo
+from tests.test_evidence import initial, proof
+from tests.test_notices import Phone
+
+
+def test_read_only_copy_keeps_relations_and_erases_credentials(lab):
+    phone = Phone(lab)
+    phone.subscribe()
+    p = lab.project()
+    rev = lab.pc.revision(p)
+    info = proof(lab)
+    pap = initial(lab, p)
+    lab.pc.post("/editions/" + pap["edition_id"] + "/verify", **info)
+    (lab.store.root / "papers" / "not-selected.txt").write_text("not referenced")
+    dest = lab.path / "copy"
+    with (
+        lab.store.lock("maintenance", shared=True),
+        pytest.raises(Problem, match="already_running"),
+    ):
+        archive.offline(lab.store, dest)
+    with pytest.raises(Problem, match="unsafe_archive"):
+        archive.offline(lab.store, lab.path / "P" / "copy")
+    result = archive.offline(lab.store, dest)
+    assert result == {
+        "schema": len(MIGRATIONS),
+        "files": 4,
+        "read_only": True,
+        "unavailable_editions": 0,
+    }
+    assert not (dest / "papers/not-selected.txt").exists() and not (dest / "secrets").exists()
+    assert phone.client.get("/me")["subscription"]
+    with archive.readonly(dest) as db:
+        assert one(db, "SELECT * FROM revisions WHERE revision_id=?", rev)["project_id"] == p
+        assert one(db, "SELECT * FROM citations")["edition_id"] == pap["edition_id"]
+        assert one(db, "SELECT * FROM subscriptions")["secret"] is None
+        assert not db.execute("SELECT 1 FROM sessions WHERE revoked_at IS NULL").fetchone()
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            db.execute("UPDATE control SET paused=0")
+    with pytest.raises(Problem, match="archive_read_only"), Store(dest).tx():
+        pytest.fail("an archive cannot become live")
+    with pytest.raises(Problem, match="destination_exists"):
+        archive.offline(lab.store, dest)
+    (dest / "papers/one.txt").write_text("corrupted")
+    with pytest.raises(Problem, match="archive_content_changed"):
+        archive.verify(dest)
+    assert digest((lab.store.root / "papers/one.txt").read_bytes()) == info["sha256"]
+    (dest / "READ_ONLY").unlink()
+    with pytest.raises(Problem, match="archive_read_only"), Store(dest).tx():
+        pytest.fail("archive marker inside DB lost")
+
+
+def test_replaced_original_and_quiescence(lab):
+    d = Demo(lab)
+    try:
+        with pytest.raises(Problem, match="active_work"):
+            archive.offline(lab.store, lab.path / "running")
+        lab.phone.post("/conversations/" + d.cid + "/close", d.c()["version"], project_id=d.p)
+        d.actor.tick()
+        assert d.c()["state"] == "closed"
+        data = initial(lab, d.p)
+        lab.pc.post("/editions/" + data["edition_id"] + "/verify", **proof(lab))
+        (lab.store.root / "papers/one.txt").write_text("not authorized for this edition")
+        dest = lab.path / "copy"
+        assert archive.offline(lab.store, dest)["unavailable_editions"] == 1
+        assert not (dest / "papers/one.txt").exists()
+        assert (dest / "work" / d.cid / "line.txt").read_text() == "first\n"
+        extra = dest / "unexpected"
+        extra.symlink_to(lab.path / "P/line.txt")
+        with pytest.raises(Problem, match="unsafe_path"):
+            archive.verify(dest)
+    finally:
+        d.stop()
+
+
+@pytest.mark.parametrize("previous", [5, 7, 8, 9])
+def test_old_schema_and_transactional_migration_failure(tmp_path, monkeypatch, previous):
+    store = Store(tmp_path / "previous")
+    store.initialize(MIGRATIONS[:previous])
+    project, root, rev, batch, run = [uid() for _ in range(5)]
+    stamp = now()
+    data = b"example\n"
+    materialize(store.root / "snapshots" / rev, {"code/file.py": data})
+    with store.tx(True, migrate=True) as db:
+        device = create_device(db, "admin", "fixture")[0]
+        db.execute(
+            "INSERT INTO roots(root_id,name,spec_json,proof_json,created_at) VALUES(?, 'P', ?, '{}',?)",
+            (root, encode({"root": str(tmp_path / "sample")}), stamp),
+        )
+        db.execute(
+            "INSERT INTO projects(project_id,root_id,name,scope_hash,created_at) VALUES(?,?,'P','scope',?)",
+            (project, root, stamp),
+        )
+        db.execute(
+            "INSERT INTO revisions VALUES(?,?,?,?,?,1)",
+            (rev, project, encode({"files": {"code/file.py": digest(data)}}), "hash", stamp),
+        )
+        db.execute(
+            "INSERT INTO batches VALUES(?,?,'previous',?,?,1)", (batch, project, device, stamp)
+        )
+        db.execute(
+            "INSERT INTO runs(run_id,project_id,batch_id,position,device_id,name,device,revision_id,plan_json,plan_hash,created_at)"
+            " VALUES(?,?,?,1,?,'saved','cpu',?,'{}','hash',?)",
+            (run, project, batch, device, rev, stamp),
+        )
+    with pytest.raises(Problem, match="provide_backup_destination"):
+        archive.offline(store, None, migrate=True)
+    failure = tmp_path / f"{previous + 1:03d}_failure.sql"
+    failure.write_text("ALTER TABLE sessions ADD COLUMN fake INTEGER;\nBAD SQL;\n")
+    copy = tmp_path / "copy"
+    with monkeypatch.context() as guard:
+        guard.setattr(archive, "MIGRATIONS", [*MIGRATIONS[:previous], failure])
+        with pytest.raises(Problem, match="storage_error"):
+            archive.offline(store, copy, migrate=True)
+    with closing(store.connect()) as db:
+        assert (
+            version(db) == previous
+            and not db.execute(
+                "SELECT 1 FROM pragma_table_info('sessions') WHERE name='fake'"
+            ).fetchone()
+        )
+    assert archive.verify(copy)["schema"] == previous
+    with archive.readonly(copy) as db:
+        assert (
+            one(db, "SELECT * FROM runs")["revision_id"] == rev
+            and one(db, "SELECT paused FROM control")["paused"]
+        )
+    assert archive.offline(store, tmp_path / "retry", migrate=True)["schema"] == len(MIGRATIONS)
+    with store.tx() as db:
+        r = one(
+            db,
+            "SELECT * FROM runs JOIN revisions USING(project_id,revision_id) JOIN batches USING(project_id,batch_id)",
+        )
+        assert (r["run_id"], r["batch_id"], r["revision_id"], r["project_id"]) == (
+            run,
+            batch,
+            rev,
+            project,
+        )
+        assert version(db) == len(MIGRATIONS)
+        assert db.execute("SELECT standalone FROM sessions").fetchall() == []
+        assert db.execute("SELECT * FROM training_permits").fetchall() == []
+        assert db.execute("SELECT * FROM model_requests").fetchall() == []
+        assert r["training"] is None

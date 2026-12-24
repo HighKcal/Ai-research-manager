@@ -1,0 +1,665 @@
+import { useState } from "react";
+import { Check, Copy, Plus, Trash2 } from "lucide-react";
+import type {
+  Condition,
+  DeviceKind,
+  ResearchOptions,
+  Specification,
+  Workspace,
+} from "./types";
+import { Title, short, time } from "./ui";
+import {
+  initialCondition,
+  commandPreview,
+  limits,
+  missingArguments,
+  sharingText,
+  removeCondition,
+} from "./conditions";
+
+export function ResearchScope({ spec }: { spec: Specification }) {
+  const f = spec.research,
+    env = spec.research_environment;
+  if (!f || !env) return null;
+  const inputs = Array.isArray(f.inputs) ? f.inputs : Object.keys(f.inputs);
+  return (
+    <>
+      <dt>연구 환경</dt>
+      <dd className="mono">
+        {env.python} ·{" "}
+        {env.versions.torch
+          ? "PyTorch " + env.versions.torch
+          : f.venv
+            ? "가상환경"
+            : "표준 라이브러리"}
+      </dd>
+      {typeof f.venv === "string" && (
+        <>
+          <dt>환경 위치</dt>
+          <dd className="mono">{f.venv}</dd>
+        </>
+      )}
+      <dt>패키지와 버전</dt>
+      <dd>
+        <details>
+          <summary>
+            {env.file_count}개 파일 · {short(env.site_hash)}
+          </summary>
+          <pre>{JSON.stringify(env, null, 2)}</pre>
+        </details>
+      </dd>
+      {inputs.length > 0 && (
+        <>
+          <dt>외부 입력 사본</dt>
+          <dd>
+            {inputs.map((k) => (
+              <div key={k} className="mono">
+                /data/{k}
+                {Array.isArray(f.inputs) ? "" : " ← " + f.inputs[k]}
+              </div>
+            ))}
+          </dd>
+        </>
+      )}
+      {spec.gpu_uuid && (
+        <>
+          <dt>GPU 기본 배정</dt>
+          <dd>{sharingText[f.sharing]} AIRM은 한 번에 한 건씩 실행합니다.</dd>
+        </>
+      )}
+    </>
+  );
+}
+
+function ResearchFields({
+  spec,
+  row,
+  change,
+}: {
+  spec: Specification;
+  row: Condition;
+  change: (fields: Partial<Condition>) => void;
+}) {
+  const f = spec.research,
+    o = row.research;
+  if (!f || !o) return null;
+  const update = (patch: Partial<ResearchOptions>) =>
+    change({ research: { ...o, ...patch } });
+  const missing = missingArguments(row);
+  function amount(
+    name: string,
+    key: Exclude<keyof ResearchOptions, "arguments" | "exclusive">,
+    min = 1,
+  ) {
+    return (
+      <label>
+        {name}
+        <input
+          type="number"
+          step="1"
+          min={min}
+          max={Number.MAX_SAFE_INTEGER}
+          required={min === 0}
+          value={o![key] ?? ""}
+          placeholder={min === 0 ? "0" : "제한 없음"}
+          onChange={(e) =>
+            update({
+              [key]: e.target.value === "" ? null : Number(e.target.value),
+            })
+          }
+        />
+      </label>
+    );
+  }
+  return (
+    <>
+      <div className="fields">
+        {Object.keys(f.defaults).map((k) => (
+          <label key={k}>
+            {k}
+            <input
+              aria-label={k}
+              value={row.parameters[k]}
+              onChange={(e) =>
+                change({
+                  parameters: { ...row.parameters, [k]: e.target.value },
+                })
+              }
+            />
+          </label>
+        ))}
+      </div>
+      <details
+        className="research-args"
+        open={missing.length ? true : undefined}
+      >
+        <summary>명령 인자 · {o.arguments.length}개</summary>
+        <p>
+          한 칸이 인자 하나입니다. 공백은 그대로 전달됩니다. 시드는 AIRM_SEED로
+          전달되며 {"{seed}"}를 인자에도 쓸 수 있습니다.
+        </p>
+        <div className="stack">
+          {o.arguments.map((arg, j) => (
+            <div className="literal-arg" key={j}>
+              <input
+                aria-label={"인자 " + (j + 1)}
+                className="mono"
+                readOnly={!f.editable_arguments}
+                value={arg}
+                onChange={(e) =>
+                  update({
+                    arguments: o.arguments.map((v, n) =>
+                      n === j ? e.target.value : v,
+                    ),
+                  })
+                }
+              />
+              {f.editable_arguments && (
+                <button
+                  type="button"
+                  aria-label={"인자 " + (j + 1) + " 삭제"}
+                  onClick={() =>
+                    update({ arguments: o.arguments.filter((_, n) => n !== j) })
+                  }
+                >
+                  <Trash2 />
+                </button>
+              )}
+            </div>
+          ))}
+          {f.editable_arguments && (
+            <div className="actions">
+              <button
+                type="button"
+                onClick={() => update({ arguments: [...o.arguments, ""] })}
+              >
+                <Plus />
+                인자 추가
+              </button>
+              <button
+                type="button"
+                onClick={() => update({ arguments: [...f.arguments] })}
+              >
+                등록 인자로 복원
+              </button>
+            </div>
+          )}
+        </div>
+      </details>
+      {missing.length > 0 && (
+        <p role="alert">
+          명령 인자에 {missing.map((k) => "{" + k + "}").join(", ")}를
+          포함하세요.
+        </p>
+      )}
+      <div className="fields">
+        {amount("시간 한도 (초)", "timeout_s")}
+        {amount("RAM 한도 (MiB)", "memory_limit_mib")}
+        {row.device === "gpu" && (
+          <>
+            {amount("시작 시 여유 VRAM (MiB)", "min_vram_mib", 0)}
+            {amount("VRAM 한도 (MiB)", "vram_limit_mib")}
+          </>
+        )}
+      </div>
+      {row.device === "gpu" && f.sharing !== "exclusive" && (
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={o.exclusive}
+            onChange={(e) => update({ exclusive: e.target.checked })}
+          />
+          엄격한 단독 실행 · {sharingText.exclusive}
+        </label>
+      )}
+      <small>
+        한도는 비워 둘 수 있습니다. RAM은 실행 서비스 전체, VRAM은 실행 프로세스
+        합계를 감시합니다. 표본 사이에는 잠시 초과할 수 있습니다.
+      </small>
+    </>
+  );
+}
+
+export function BatchEditor({ w, done }: { w: Workspace; done: () => void }) {
+  const p = w.snap.project!;
+  const spec = p.spec;
+  const revisions = w.snap.revisions!;
+  const pair = spec.training === "cuda";
+  const research = spec.research;
+  const runs = w.snap.batches.flatMap((b) => b.runs);
+  const [title, name] = useState("");
+  const [rows, set] = useState<Condition[]>(() => [
+    initialCondition(p, revisions[0].revision_id, 1),
+    ...(spec.training
+      ? [initialCondition(p, revisions[0].revision_id, 2)]
+      : []),
+  ]);
+  const [confirmed, review] = useState<number>();
+  const update = (i: number, fields: Partial<Condition>) =>
+    set(rows.map((row, k) => (k === i ? { ...row, ...fields } : row)));
+  const submit = async () => {
+    if (confirmed === undefined) return;
+    if (
+      await w.write("/projects/" + p.project_id + "/batches", confirmed, {
+        title,
+        scope_hash: p.scope_hash,
+        conditions: rows,
+      })
+    )
+      done();
+  };
+  if (confirmed !== undefined)
+    return (
+      <section className="panel">
+        <Title
+          title={title}
+          detail={"제출 전 확인 · " + rows.length + "건을 한 번에 등록합니다"}
+        />
+        <dl>
+          <ResearchScope spec={spec} />
+          {spec.training_environment && (
+            <>
+              <dt>학습 환경</dt>
+              <dd>
+                PyTorch {spec.training_environment.torch} · 24단계 · 실행당 60초
+                {pair ? " · VRAM 1 GiB 감시" : ""}
+              </dd>
+              <dt>잠금 해시</dt>
+              <dd className="mono">{spec.training_environment.lock}</dd>
+            </>
+          )}
+          <dt>입력</dt>
+          <dd>
+            {spec.dataset} · {spec.split}
+          </dd>
+          <dt>평가</dt>
+          <dd>{JSON.stringify(spec.evaluation)}</dd>
+          <dt>작업 폴더</dt>
+          <dd>{spec.cwd}</dd>
+        </dl>
+        {rows.map((r, i) => (
+          <div key={i} className="entry">
+            <h3>
+              {i + 1}. {r.name}
+            </h3>
+            <p>
+              {r.device.toUpperCase()} · 시드 {r.seed} · 버전{" "}
+              {short(r.revision_id)} ·{" "}
+              {r.depends_on ? r.depends_on + "번 성공 필요" : "독립 실행"} ·
+              기준 {r.baseline ?? "없음"}
+            </p>
+            {r.hypothesis && (
+              <small>
+                {r.hypothesis.statement} ·{" "}
+                {r.hypothesis.direction === "lower" ? "감소" : "증가"} ≥{" "}
+                {r.hypothesis.threshold}
+              </small>
+            )}
+            {r.research && <p>{limits(r.research, r.device === "gpu")}</p>}
+            <pre>{commandPreview(p, r)}</pre>
+          </div>
+        ))}
+        <p>
+          브라우저를 닫거나 로그아웃해도 등록한 실행은 유지됩니다. 시작한 실행은
+          강제로 중단할 수 없습니다.
+        </p>
+        {spec.training && w.busy && (
+          <p role="status">등록한 학습 환경과 파일을 확인하고 있습니다.</p>
+        )}
+        {confirmed !== p.version && (
+          <div className="alert">
+            등록 상태가 변경되었습니다. 최신 조건을 다시 확인하세요.
+          </div>
+        )}
+        <div className="spread">
+          <button onClick={() => review(undefined)}>조건 수정</button>
+          <button
+            className="primary"
+            disabled={confirmed !== p.version}
+            onClick={() => void submit()}
+          >
+            <Check />
+            {rows.length}건 등록
+          </button>
+        </div>
+      </section>
+    );
+  return (
+    <form
+      className="stack"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!rows.some((r) => missingArguments(r).length)) review(p.version);
+      }}
+    >
+      <Title
+        title="새 실험 묶음"
+        detail={spec.entry + " · " + spec.dataset + " / " + spec.split}
+      >
+        <button type="button" onClick={done}>
+          작성 취소
+        </button>
+      </Title>
+      {research && (
+        <div className="panel">
+          <b>연구용 실행 · {spec.entry}</b>
+          <p>
+            등록한 환경과 읽기 전용 입력으로 순차 실행합니다. 결과는 실행마다
+            별도 폴더에 남습니다.
+          </p>
+          <dl>
+            <ResearchScope spec={spec} />
+          </dl>
+        </div>
+      )}
+      {spec.training && (
+        <p className="panel">
+          <b>합성 선형 회귀 · PyTorch {spec.training_environment?.torch}</b>
+          <br />
+          고정 시드 17로 24단계를 학습합니다. 검증 표본 32개의 평균제곱오차를
+          비교합니다.{" "}
+          {pair &&
+            "두 조건은 PC에서 이 묶음 ID로 실행을 허용한 뒤 유휴 GPU에서 순서대로 시작합니다. CPU 대체 실행은 없습니다."}
+        </p>
+      )}
+      <label>
+        묶음 이름
+        <input
+          required
+          maxLength={100}
+          value={title}
+          placeholder="예: 학습률 비교"
+          onChange={(e) => name(e.target.value)}
+        />
+      </label>
+      {rows.map((r, i) => (
+        <section className="panel" key={i}>
+          <div className="spread">
+            <h3>조건 {i + 1}</h3>
+            <div className="actions">
+              <button
+                type="button"
+                onClick={() =>
+                  set([...rows, { ...r, name: "조건 " + (rows.length + 1) }])
+                }
+                disabled={pair || (!research && rows.length >= 100)}
+              >
+                <Copy />
+                복제
+              </button>
+              <button
+                type="button"
+                aria-label={"조건 " + (i + 1) + " 삭제"}
+                disabled={pair || rows.length === 1}
+                onClick={() => set(removeCondition(rows, i))}
+              >
+                <Trash2 />
+              </button>
+            </div>
+          </div>
+          <div className="fields">
+            <label>
+              조건 이름
+              <input
+                required
+                value={r.name}
+                maxLength={100}
+                onChange={(e) => update(i, { name: e.target.value })}
+              />
+            </label>
+            <label>
+              시드
+              <input
+                type={research ? "text" : "number"}
+                inputMode={research ? "numeric" : undefined}
+                pattern={research ? "-?[0-9]+" : undefined}
+                required
+                min={research ? undefined : "0"}
+                max={research ? undefined : "4294967295"}
+                readOnly={!!spec.training}
+                value={r.seed}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  update(i, {
+                    seed:
+                      research &&
+                      (!Number.isSafeInteger(Number(v)) ||
+                        String(Number(v)) !== v)
+                        ? v
+                        : Number(v),
+                  });
+                }}
+              />
+            </label>
+            <label>
+              코드 버전
+              <select
+                disabled={pair && i !== 0}
+                value={r.revision_id}
+                onChange={(e) =>
+                  pair
+                    ? set(
+                        rows.map((row) => ({
+                          ...row,
+                          revision_id: e.target.value,
+                        })),
+                      )
+                    : update(i, { revision_id: e.target.value })
+                }
+              >
+                {revisions.map((v) => (
+                  <option key={v.revision_id} value={v.revision_id}>
+                    {short(v.revision_id)} · {time(v.created_at)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              장치
+              <select
+                disabled={!!spec.training}
+                value={r.device}
+                onChange={(e) =>
+                  update(i, { device: e.target.value as DeviceKind })
+                }
+              >
+                {!pair && <option value="cpu">CPU</option>}
+                {spec.gpu_uuid && (
+                  <option value="gpu" disabled={!pair && !research}>
+                    {research
+                      ? "GPU · 연구용"
+                      : pair
+                        ? "GPU · CUDA 13.2"
+                        : "GPU · 일반 실행 미검증"}
+                  </option>
+                )}
+              </select>
+            </label>
+            {Object.entries(spec.parameters).map(([k, v]) => (
+              <label key={k}>
+                {k}
+                <select
+                  disabled={pair}
+                  aria-label={k}
+                  value={JSON.stringify(r.parameters[k])}
+                  onChange={(e) =>
+                    update(i, {
+                      ...(spec.training &&
+                      r.name === "학습률 " + r.parameters.lr
+                        ? { name: "학습률 " + JSON.parse(e.target.value) }
+                        : {}),
+                      parameters: {
+                        ...r.parameters,
+                        [k]: JSON.parse(e.target.value),
+                      },
+                    })
+                  }
+                >
+                  {v.map((option) => (
+                    <option
+                      key={JSON.stringify(option)}
+                      value={JSON.stringify(option)}
+                    >
+                      {option}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ))}
+            <label>
+              비교 기준
+              <select
+                disabled={pair}
+                value={r.baseline ?? ""}
+                onChange={(e) => {
+                  const x = e.target.value;
+                  update(i, {
+                    baseline: x.length === 32 ? x : x ? Number(x) : null,
+                    hypothesis: null,
+                  });
+                }}
+              >
+                <option value="">없음</option>
+                {rows.map((other, j) => (
+                  <option key={j} value={j + 1}>
+                    {j + 1}번 · {other.name}
+                  </option>
+                ))}
+                {runs.map((other) => (
+                  <option key={other.run_id} value={other.run_id}>
+                    {other.name} · {short(other.run_id)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              실행 의존성
+              <select
+                disabled={pair}
+                value={r.depends_on ?? ""}
+                onChange={(e) =>
+                  update(i, { depends_on: Number(e.target.value) || null })
+                }
+              >
+                <option value="">독립 실행</option>
+                {rows.slice(0, i).map((other, j) => (
+                  <option key={j} value={j + 1}>
+                    {j + 1}번 · {other.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <ResearchFields
+            spec={spec}
+            row={r}
+            change={(fields) => update(i, fields)}
+          />
+          {r.device === "gpu" && !research && (
+            <div className="alert">
+              확인된 장치와 실행 범위가 없거나 GPU가 사용 중이면 배정을
+              보류합니다.
+            </div>
+          )}
+          {r.baseline && r.baseline !== i + 1 && (
+            <label>
+              <input
+                type="checkbox"
+                checked={!!r.hypothesis}
+                onChange={(e) =>
+                  update(i, {
+                    hypothesis: e.target.checked
+                      ? {
+                          statement: "",
+                          threshold: 0,
+                          direction: spec.evaluation.direction as
+                            "lower" | "higher",
+                        }
+                      : null,
+                  })
+                }
+              />
+              가설 판정 기준 기록
+            </label>
+          )}
+          {r.hypothesis && (
+            <div className="fields">
+              <label>
+                가설
+                <input
+                  required
+                  value={r.hypothesis.statement}
+                  onChange={(e) =>
+                    update(i, {
+                      hypothesis: {
+                        ...r.hypothesis!,
+                        statement: e.target.value,
+                      },
+                    })
+                  }
+                />
+              </label>
+              <label>
+                예상 방향
+                <select
+                  value={r.hypothesis.direction}
+                  onChange={(e) =>
+                    update(i, {
+                      hypothesis: {
+                        ...r.hypothesis!,
+                        direction: e.target.value as "higher" | "lower",
+                      },
+                    })
+                  }
+                >
+                  <option value="lower">감소</option>
+                  <option value="higher">증가</option>
+                </select>
+              </label>
+              <label>
+                최소 변화량
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  required
+                  value={r.hypothesis.threshold}
+                  onChange={(e) =>
+                    update(i, {
+                      hypothesis: {
+                        ...r.hypothesis!,
+                        threshold: Number(e.target.value),
+                      },
+                    })
+                  }
+                />
+              </label>
+            </div>
+          )}
+        </section>
+      ))}
+      <div className="spread">
+        <button
+          type="button"
+          onClick={() =>
+            set([
+              ...rows,
+              initialCondition(p, revisions[0].revision_id, rows.length + 1),
+            ])
+          }
+          disabled={pair || (!research && rows.length >= 100)}
+        >
+          <Plus />
+          조건 추가
+        </button>
+        <button
+          className="primary"
+          type="submit"
+          disabled={rows.some((r) => missingArguments(r).length > 0)}
+        >
+          순서와 명령 확인
+        </button>
+      </div>
+    </form>
+  );
+}

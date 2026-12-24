@@ -1,0 +1,8 @@
+{
+  "enabled": false,
+  "origin": "https://airm.invalid:8443",
+  "vpn_only_confirmed": false,
+  "tls_proxy_confirmed": false,
+  "allow_apple_push": false,
+  "vapid_contact": ""
+}

@@ -1,0 +1,17 @@
+{
+  "name": "합성 선형 회귀",
+  "root": "/absolute/path/to/new/training-project",
+  "files": ["train.py"],
+  "entry": "train.py",
+  "training": "cpu",
+  "parameters": {"lr": ["0.01", "0.05"]},
+  "data": ["synthetic.json"],
+  "dataset": "affine-v1",
+  "split": "validation",
+  "min_vram_mib": 1536,
+  "evaluation": {
+    "metric": "mse", "definition": "affine-v1/32", "unit": "MSE", "denominator": 32,
+    "aggregation": "mean", "interval": "step-24", "direction": "lower", "source": "measured"
+  },
+  "required_outputs": ["observations.jsonl", "checkpoint.json"]
+}

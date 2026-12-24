@@ -1,0 +1,15 @@
+{
+  "enabled": false,
+  "trial": true,
+  "project_id": "00000000000000000000000000000000",
+  "revision_id": "00000000000000000000000000000000",
+  "user_id": "replace-with-the-approved-user-id",
+  "workspace": "replace-with-approved-workspace-name",
+  "workspace_id": "00000000-0000-0000-0000-000000000000",
+  "model": "replace-with-approved-model",
+  "expires_at": 0,
+  "max_tasks": 8,
+  "max_requests": 24,
+  "transmit": false,
+  "existing_plan_only": true
+}

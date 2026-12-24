@@ -1,0 +1,213 @@
+import type { Read, Route } from "./types";
+
+const labels: Record<string, string> = {
+  codex_disabled: "실제 Codex 꺼짐",
+  codex_worker_required: "PC에서 전용 작업자와 격리 검사를 확인하세요.",
+  codex_config: "PC의 계정·워크스페이스·모델 범위를 확인하세요.",
+  codex_expired: "전송 동의 기한이 지났습니다.",
+  codex_login_required: "전용 홈에서 관리 로그인을 확인하세요.",
+  codex_binary: "검증한 설치판과 다릅니다. 버전과 스키마를 다시 대조하세요.",
+  codex_tool_isolation: "도구 격리 검사 실패 · 실제 연결이 차단됐습니다.",
+  codex_namespace_denied:
+    "현재 실행 환경에서 사용자 격리가 거부됐습니다. PC의 허용된 터미널에서 codex-check --user-service로 확인하세요.",
+  worker_service: "PC에서 사용자 서비스와 전용 작업자의 연결을 확인하세요.",
+  worker_service_stop:
+    "작업자 서비스가 중단됐습니다. PC에서 상태를 확인하세요.",
+  invalid_argument: "명령 인자에 사용할 수 없는 문자가 있습니다.",
+  argument_scope: "PC에서 등록한 명령 인자만 사용할 수 있습니다.",
+  argument_size: "명령 인자가 운영체제의 실행 한도를 넘었습니다.",
+  unused_parameter: "설정한 매개변수를 명령 인자에도 포함하세요.",
+  invalid_seed: "시드는 정수로 입력하세요.",
+  research_environment: "PC의 등록 환경과 설치된 패키지를 확인하세요.",
+  codex_outer_isolation: "실행 환경 격리 검사 실패 · 실제 연결이 차단됐습니다.",
+  codex_unverified: "격리 프로젝트의 승인·중단·단절 시험을 먼저 확인하세요.",
+  codex_not_allowed: "허용된 프로젝트·코드 버전·작업자를 확인하세요.",
+  codex_limit: "기존 전송 한도를 모두 사용했습니다.",
+  codex_fixture: "시험용 원본과 코드 버전을 대조하세요.",
+  codex_consent_changed: "PC에서 허용한 범위가 바뀌었습니다.",
+  codex_config_mismatch: "설치판의 유효 정책이 지정한 설정과 다릅니다.",
+  unverified_requirements: "로그인·로컬 실행 정책을 확인하지 못했습니다.",
+  account_mismatch: "로그인한 계정 또는 워크스페이스가 다릅니다.",
+  account_changed: "계정이 변경되어 기존 대화를 잠갔습니다.",
+  effective_policy: "모델 또는 권한이 바뀌어 기존 대화를 잠갔습니다.",
+  trial_instruction: "격리 시험에서는 지정된 한 줄 변경 지시만 전송합니다.",
+  trial_pc_only: "실제 연동 시험은 PC 관리 화면에서만 진행할 수 있습니다.",
+  trial_disconnect:
+    "격리 시험에서 송신 직후 연결을 종료했습니다. 재전송하지 마세요.",
+  new_trial_required: "시험 작업마다 새 대화 사본을 사용하세요.",
+  training_backend: "PC에서 지정한 장치에서만 실행할 수 있습니다.",
+  training_not_installed: "PC에서 고정된 학습 환경을 설치하세요.",
+  training_pair: "지정된 학습률 두 건과 첫 번째 기준 조건을 확인하세요.",
+  training_drift: "학습 환경이 등록 시점과 달라졌습니다.",
+  training_form: "선택한 학습 코드와 데이터·시드를 확인하세요.",
+  new_pair_required: "새 CUDA 묶음을 등록하고 PC에서 다시 허용하세요.",
+  verify_first: "이 판본을 PC에서 먼저 확인하세요.",
+  confirm_first: "인용을 먼저 확정하세요.",
+  edition_required: "arXiv 번호와 v숫자 또는 DOI와 출판 단계를 입력하세요.",
+  invalid_date: "확인한 날짜를 다시 확인하세요.",
+  original_unavailable: "등록한 원문 폴더 안에서 파일을 확인할 수 없습니다.",
+  path_missing: "지정한 파일 또는 경로가 없습니다.",
+  unsafe_path: "사용할 수 없는 경로입니다.",
+  unsafe_file: "링크 또는 일반 파일이 아닌 대상은 사용할 수 없습니다.",
+  incomplete_citation:
+    "위치와 채택 내용, 이유를 모두 기록한 새 인용이 필요합니다.",
+  already_linked: "이미 연결한 실행입니다.",
+  already_applied: "이미 적용한 버전·경로·심볼입니다.",
+  actual_code_required: "실제 사용한 코드 버전을 대조하세요.",
+  private_disabled:
+    "PC에서 사설 접속 설정이 변경됐습니다. 연결 상태를 확인하세요.",
+  display_mode: "앱 실행 환경이 바뀌었습니다. 다시 로그인하세요.",
+  standalone_login: "홈 앱 첫 실행을 위해 다시 로그인하세요.",
+  notice_expired: "종료된 알림입니다. 받은함에서 요청을 확인하세요.",
+  invalid_endpoint: "Apple 푸시 주소를 확인할 수 없습니다.",
+  push_disabled: "실제 알림은 꺼져 있습니다. 받은함을 이용하세요.",
+  subscription_exists: "먼저 기존 구독을 해제하세요.",
+  invalid_login: "로그인 비밀을 확인하세요.",
+  sign_in: "세션이 만료되었거나 기기가 철회되었습니다.",
+  already_running: "이미 실행 중입니다.",
+  rate_limit: "로그인 시도가 많습니다. 1분 뒤에 다시 시도하세요.",
+  stale: "다른 기기에서 먼저 변경했습니다. 최신 내용을 확인하세요.",
+  registration_used: "이미 등록에 쓴 후보입니다. PC에서 새 범위를 지정하세요.",
+  target_changed:
+    "검토하던 요청의 대상이나 상태가 바뀌었습니다. 최신 상태를 확인하세요.",
+  expired: "만료된 요청입니다. 처리 기록을 확인하세요.",
+  unsafe_approval: "이 요청은 허용할 수 없습니다.",
+  key_reused: "이미 다른 요청에 사용된 키입니다.",
+  low_space: "저장 공간이 부족합니다. PC에서 여유 공간을 확인하세요.",
+  admin_only: "PC 관리 권한이 필요합니다.",
+  origin: "등록된 주소에서 접속하세요.",
+  registration_changed:
+    "등록한 폴더 또는 지침이 바뀌었습니다. PC에서 확인하세요.",
+  operation_closed: "이 조작은 미접수로 종결되었습니다.",
+  invalid_input: "입력 형식과 필수 항목을 확인하세요.",
+  active_work: "열린 대화와 진행 중인 실행을 먼저 정리하세요.",
+  not_found: "이 기록을 찾을 수 없습니다.",
+  storage_error: "저장소를 확인하지 못했습니다.",
+  busy: "저장소가 사용 중입니다.",
+  offline: "연결이 끊겼습니다. 다시 연결한 뒤 조회하세요.",
+  archived: "보관된 프로젝트입니다.",
+  timeout: "요청 결과를 확인할 수 없습니다.",
+  reset: "목록이 바뀌었습니다. 다시 조회하세요.",
+};
+export class Fault extends Error {
+  constructor(
+    public status: number,
+    public code: string,
+  ) {
+    super(labels[code] ?? "처리할 수 없습니다 · " + code);
+  }
+}
+export const standalone = () =>
+  window.matchMedia("(display-mode: standalone)").matches ||
+  (navigator as Navigator & { standalone?: boolean }).standalone === true;
+export const operationKey = () => crypto.randomUUID().replaceAll("-", "");
+export const validKey = (key: string) => /^[a-f0-9]{32}$/.test(key);
+
+export async function api<T>(
+  path: string,
+  opts: { body?: unknown; csrf?: string; signal?: AbortSignal } = {},
+): Promise<T> {
+  const abort = new AbortController();
+  // A revision can include a multi-GB dataset. Allow explicit cancellation
+  // without treating the normal copy time as a lost response.
+  const timer =
+    opts.body !== undefined && path.endsWith("/revisions")
+      ? undefined
+      : setTimeout(() => abort.abort(), 15000);
+  const cancel = () => abort.abort();
+  if (opts.signal?.aborted) cancel();
+  opts.signal?.addEventListener("abort", cancel);
+  try {
+    const headers = new Headers();
+    if (standalone()) headers.set("X-AIRM-Display", "standalone");
+    if (opts.body !== undefined)
+      headers.set("Content-Type", "application/json");
+    if (opts.csrf) headers.set("X-CSRF-Token", opts.csrf);
+    const response = await fetch("/api/v1" + path, {
+      method: opts.body === undefined ? "GET" : "POST",
+      headers,
+      credentials: "same-origin",
+      cache: "no-store",
+      redirect: "error",
+      signal: abort.signal,
+      body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+    });
+    const payload = await response.json();
+    if (!response.ok)
+      throw new Fault(response.status, payload.code ?? "unknown");
+    return payload;
+  } catch (err) {
+    if (err instanceof Fault) throw err;
+    throw new Fault(0, abort.signal.aborted ? "timeout" : "offline");
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", cancel);
+  }
+}
+
+export const explain = (code: string) => labels[code] ?? code;
+
+export function currentRead(
+  candidate: Read,
+  latest: Read | undefined,
+  floor: number,
+) {
+  return (
+    candidate.as_of_seq >= floor &&
+    (!latest ||
+      (candidate.generation === latest.generation &&
+        candidate.as_of_seq >= latest.as_of_seq))
+  );
+}
+export function snapshotPath(route: Route) {
+  const query = new URLSearchParams();
+  const page = route.page;
+  query.set(
+    "view",
+    page === "admin"
+      ? "admin"
+      : route.project
+        ? page === "code"
+          ? "code"
+          : "project"
+        : "home",
+  );
+  if (route.project) query.set("project_id", route.project);
+  if (route.history) query.set("history", "true");
+  return "/snapshot?" + query;
+}
+export const encodeRoute = (r: Route) =>
+  [
+    r.page,
+    r.project || "",
+    r.id || "",
+    r.history ? "past" : "",
+    r.baseline || "",
+    r.dialog || "",
+  ].join("/");
+export function parseRoute(hash: string): Route {
+  const [page, project, id, history, baseline, dialog] = hash
+    .replace(/^#/, "")
+    .split("/");
+  if (page === "notice")
+    return validKey(id)
+      ? { page: "inbox", notice: id }
+      : { page: "inbox", history: false };
+  return {
+    page:
+      page === "experiments" ||
+      page === "tasks" ||
+      page === "papers" ||
+      page === "inbox" ||
+      page === "code" ||
+      page === "admin" ||
+      page === "settings"
+        ? page
+        : "home",
+    project: validKey(project) ? project : undefined,
+    id: validKey(id) ? id : undefined,
+    history: history === "past",
+    dialog: validKey(dialog) ? dialog : undefined,
+    baseline: validKey(baseline) ? baseline : undefined,
+  };
+}

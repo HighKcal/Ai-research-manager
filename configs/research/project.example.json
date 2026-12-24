@@ -1,0 +1,22 @@
+{
+  "name": "연구용 · 다항 회귀",
+  "root": "/absolute/path/to/your/project",
+  "files": ["fit.py"],
+  "entry": "fit.py",
+  "data": ["points.json"],
+  "dataset": "polynomial-fixture-v1",
+  "split": "validation",
+  "parameters": { "degree": [1, 2, 3, 4] },
+  "research": {
+    "venv": "/absolute/path/to/your/venv",
+    "sharing": "available",
+    "arguments": ["--degree", "{degree}", "--steps", "{steps}", "--lr", "{lr}"],
+    "defaults": { "steps": "36", "lr": "0.08" },
+    "seed": 123
+  },
+  "evaluation": {
+    "metric": "mse", "definition": "polynomial-v1", "unit": "MSE", "denominator": 48,
+    "aggregation": "mean", "interval": "last", "direction": "lower", "source": "measured"
+  },
+  "required_outputs": ["checkpoint.json", "observations.jsonl"]
+}

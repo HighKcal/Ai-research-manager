@@ -1,0 +1,363 @@
+/* The request is the single prominent action. Results and history share an axis. */
+:is(.priorities, .observations, .recent) > .spread {
+  min-height: 36px;
+  margin-bottom: 8px;
+}
+button.jump {
+  color: var(--quiet);
+  font-size: 13px;
+  margin-right: -7px;
+  gap: 3px;
+}
+.jump svg,
+.cta svg {
+  width: 16px;
+  height: 16px;
+}
+:is(.focus-request, .additional, .activity-link, .finding, .project-tile) {
+  display: grid;
+  width: 100%;
+  text-align: left;
+  justify-content: stretch;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  gap: 12px;
+  line-height: 1.5;
+  padding: 14px 10px;
+  background: none;
+  font-size: var(--body);
+  font-weight: 400;
+}
+:is(.additional, .activity-link, .finding, .project-tile) > svg:last-child {
+  color: var(--quiet);
+  width: 16px;
+}
+.focus-request {
+  background: #edf7f3;
+  border: none;
+  border-radius: 11px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px 22px;
+  padding: 21px 24px;
+}
+.focus-request:hover:enabled {
+  background: #e4f3ed;
+}
+.focus-request:hover:enabled .cta {
+  background: var(--dark);
+}
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .focus-request .cta {
+    transition: background-color 100ms ease;
+  }
+}
+.request-kind,
+.deadline,
+.cta,
+.numbers,
+.finding strong,
+.finding small {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.request-kind {
+  color: var(--quiet);
+  font-size: 14px;
+  font-weight: 500;
+}
+.request-kind svg {
+  color: var(--green);
+  width: 17px;
+  height: 17px;
+}
+.focus-request strong {
+  font-size: 1.34rem;
+  line-height: 1.48;
+  letter-spacing: -0.035em;
+  white-space: pre-wrap;
+}
+.focus-request .deadline {
+  grid-column: 1;
+}
+.deadline {
+  color: var(--caution);
+  font-weight: 600;
+  font-size: 13px;
+  gap: 5px;
+}
+.deadline svg {
+  width: 15px;
+  height: 15px;
+}
+.cta {
+  min-height: 44px;
+  grid-column: 2;
+  grid-row: 1/4;
+  border-radius: var(--radius);
+  padding: 9px 15px;
+  gap: 6px;
+  font-size: 15px;
+  font-weight: 600;
+  justify-content: center;
+}
+.additional {
+  grid-template-columns: auto minmax(0, 1fr) auto 18px;
+  padding: 13px 12px;
+  font-size: 14px;
+}
+.additional > :first-child {
+  color: var(--quiet);
+}
+.priorities > .quiet {
+  padding-block: 12px;
+  border-top: 1px solid var(--line);
+}
+.findings {
+  display: grid;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+  border-block: 1px solid var(--line);
+}
+.finding {
+  grid-template-columns: 22px minmax(0, 1fr) 16px;
+  border: 0;
+  padding: 17px 16px 17px 10px;
+  gap: 12px;
+}
+.finding:only-child {
+  grid-column: 1/-1;
+}
+.finding + .finding {
+  border-left: 1px solid var(--line);
+  padding-left: 24px;
+}
+.finding strong {
+  font-size: 1.08rem;
+  gap: 5px 12px;
+  letter-spacing: -0.02em;
+}
+.finding small {
+  gap: 4px;
+  margin-top: 3px;
+}
+.finding small svg {
+  width: 13px;
+  height: 13px;
+}
+.finding > svg:first-child {
+  width: 20px;
+  height: 20px;
+  color: var(--green);
+}
+.finding.issue > svg:first-child,
+.issue b {
+  color: var(--warn);
+}
+.numbers {
+  gap: 6px;
+}
+.numbers svg {
+  width: 16px;
+  height: 16px;
+}
+.recent > .spread {
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 12px;
+  margin-bottom: 0;
+}
+.activity-link {
+  grid-template-columns: 84px 22px minmax(0, 1fr) minmax(130px, 25%) 72px 16px;
+  gap: 14px;
+  min-height: 56px;
+  padding: 12px 10px;
+}
+.activity-link time {
+  font-size: 13px;
+  color: var(--quiet);
+}
+.activity-link strong,
+.project-tile strong {
+  font-weight: 600;
+}
+.activity-link small {
+  margin: 0;
+}
+.activity-link > svg {
+  color: var(--quiet);
+}
+.activity-link .badge {
+  justify-self: end;
+}
+.project-tile {
+  grid-template-columns:
+    24px minmax(0, 1fr) minmax(160px, 30%) minmax(100px, 19%)
+    70px 16px;
+  padding-block: 16px;
+}
+.project-tile > svg:first-child {
+  color: var(--green);
+}
+.projects {
+  border-top: 1px solid var(--line);
+}
+.project-tile .branch {
+  font-family: var(--mono);
+  color: var(--quiet);
+  font-size: 13px;
+}
+.project-tile .branch svg {
+  width: 14px;
+  height: 14px;
+  margin-right: 6px;
+  vertical-align: middle;
+}
+.project-tile .badge {
+  justify-self: end;
+}
+.find-project {
+  width: min(240px, 100%);
+}
+@media (max-width: 1100px) {
+  .finding {
+    gap: 8px;
+    padding: 14px 10px;
+  }
+  .finding + .finding {
+    padding-left: 14px;
+  }
+  .activity-link {
+    grid-template-columns: 72px 19px minmax(0, 1fr) minmax(110px, 25%) 65px 16px;
+    gap: 11px;
+  }
+}
+@media (max-width: 760px) {
+  .findings {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .finding,
+  .finding + .finding {
+    padding: 15px 3px;
+    gap: 10px;
+  }
+  .finding + .finding {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+  .activity-link {
+    grid-template-columns: 54px minmax(0, 1fr) auto 16px;
+    gap: 4px 10px;
+    padding: 14px 3px;
+  }
+  .activity-link > svg:first-of-type {
+    display: none;
+  }
+  .activity-link > svg:last-child {
+    grid-column: 4;
+    grid-row: 1/3;
+  }
+  .activity-link small {
+    grid-column: 2/4;
+    grid-row: 2;
+  }
+  .activity-link time {
+    font-size: 12px;
+    align-self: start;
+    line-height: 22px;
+  }
+  .activity-link .badge {
+    align-self: start;
+    line-height: 22px;
+  }
+  .project-tile {
+    grid-template-columns: 22px minmax(0, 1fr) auto 16px;
+    gap: 6px 9px;
+    padding: 16px 2px;
+  }
+  .project-tile .branch,
+  .project-tile > small {
+    grid-column: 2/5;
+  }
+  .project-tile .badge {
+    grid-column: 3;
+    grid-row: 1;
+  }
+  .project-tile > svg:last-child {
+    grid-column: 4;
+    grid-row: 1;
+  }
+}
+@media (max-width: 580px) {
+  .page-home .surface {
+    gap: 18px;
+  }
+  .page-home .canvas > .view-heading {
+    margin-bottom: 8px;
+  }
+  :is(.priorities, .observations, .recent) > .spread {
+    margin-bottom: 4px;
+  }
+  .recent > .spread {
+    margin-bottom: 0;
+  }
+  .request-kind {
+    font-size: 13px;
+    gap: 5px;
+  }
+  .focus-request {
+    padding: 16px;
+    gap: 9px;
+  }
+  .focus-request .request-kind,
+  .focus-request strong {
+    grid-column: 1/-1;
+  }
+  .focus-request strong {
+    font-size: 1.17rem;
+  }
+  .cta {
+    grid-row: 3;
+    padding: 9px 12px;
+  }
+  .finding {
+    grid-template-columns: 20px minmax(0, 1fr) 14px;
+  }
+  .finding strong {
+    font-size: 1rem;
+    gap: 4px 8px;
+  }
+  .finding small {
+    font-size: 12px;
+  }
+  .additional {
+    grid-template-columns: minmax(0, 1fr) 18px;
+    padding: 12px 4px;
+    gap: 4px;
+    font-size: 13px;
+  }
+  .additional > svg:last-child {
+    grid-column: 2;
+    grid-row: 1/4;
+  }
+  .activity-link {
+    grid-template-columns: 48px minmax(0, 1fr) auto;
+    gap: 4px 8px;
+  }
+  .activity-link > svg:last-child {
+    display: none;
+  }
+  .activity-link strong {
+    font-size: 14px;
+  }
+  .activity-link small,
+  .activity-link .badge {
+    font-size: 12px;
+  }
+  .project-tile {
+    gap: 5px;
+  }
+  .find-project {
+    flex: 1 1 150px;
+  }
+}

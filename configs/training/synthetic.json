@@ -1,0 +1,1 @@
+{"schema":1,"name":"affine-v1","train":128,"validation":32,"target":[1.75,-0.5,0.25],"start":[0.125,-0.125,0.0]}

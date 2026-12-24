@@ -1,0 +1,247 @@
+"""Synthetic local selection metadata. No account, client, or outbound requests."""
+
+import base64
+import os
+import subprocess
+import sys
+
+import pytest
+
+from airm import codex_account, codex_isolation, live
+from airm.common import PLATFORM, Problem, decode, encode, now
+from airm.protocol import ProtocolError, Scope, Stdio
+from airm.secrets import create_secret
+
+from .test_live import trial
+
+
+def synthetic(lab, *, plan="pro", user="offline", **changes):
+    home = lab.store.root / "secrets/codex-home"
+    home.mkdir(mode=0o700)
+    data = encode(
+        {
+            "email": "dummy@example.invalid",
+            "https://api.openai.com/auth": {
+                "chatgpt_plan_type": plan,
+                "chatgpt_user_id": user,
+                "chatgpt_account_id": codex_isolation.PROBE_ID,
+            },
+        }
+    ).encode()
+    payload = base64.urlsafe_b64encode(data).decode().rstrip("=")
+    fake = {
+        "auth_mode": "chatgpt",
+        "tokens": {
+            "access_token": "test-only",
+            "id_token": f"fixture.{payload}.not-a-signature",
+            "account_id": codex_isolation.PROBE_ID,
+        },
+    }
+    create_secret(home / "auth.json", encode(fake | changes).encode())
+    return home / "auth.json"
+
+
+def cli(lab, *args):
+    return subprocess.run(
+        [sys.executable, "-BEs", "-m", "airm", *args],
+        check=False,
+        cwd=PLATFORM / "server",
+        env={"AIRM_HOME": str(lab.store.root), "HOME": str(lab.path)},
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+
+
+def test_pc_selection_local_only_and_draft_stays_disabled(lab, monkeypatch):
+    login = synthetic(lab)
+    info = cli(lab, "codex-account")
+    assert info.returncode == 0 and not info.stderr
+    data = decode(info.stdout)
+    assert set(data) == {"account_tag", "workspace_tag", "target", "plan_hint", "verified"}
+    assert data["verified"] is False and data["plan_hint"] == "pro"
+    assert data == codex_account.inspect(lab.store).public()
+    for text in ("test-only", "offline", codex_isolation.PROBE_ID, "@", "id_token"):
+        assert text not in info.stdout
+    grant = trial(lab)
+    path = lab.store.root / "secrets/codex.json"
+    path.unlink()
+    command = [
+        "codex-trial",
+        "--target",
+        data["target"],
+        "--model",
+        grant.model,
+        "--revision-id",
+        grant.revision_id,
+        "--project-id",
+        grant.project_id,
+        "--unnamed-workspace",
+        "--expires-at",
+        str(now() + 600000),
+    ]
+    assert cli(lab, *command, "--max-requests", "25").returncode == 2
+    assert not path.exists()
+    assert cli(lab, *command).returncode == 0
+    draft = decode(path.read_bytes())
+    assert (
+        draft["workspace"] is None
+        and draft["user_id"] == "offline"
+        and draft["workspace_id"] == codex_isolation.PROBE_ID
+    )
+    assert draft["enabled"] is draft["transmit"] is False
+    assert draft["max_tasks"] == 8 and draft["max_requests"] == 24
+    assert not path.stat().st_mode & 0o077
+    assert "test-only" not in path.read_text() and "id_token" not in path.read_text()
+    with pytest.raises(Problem, match="codex_disabled"):
+        live.load_permit(lab.store)
+    assert "already_configured" in cli(lab, *command).stderr and decode(path.read_bytes()) == draft
+    # Only this isolated fake login and stubbed preflight. Never start the server.
+    path.write_text(encode(draft | {"enabled": True, "transmit": True}))
+    monkeypatch.setattr(codex_isolation, "check_isolation", lambda *_: None)
+    active = codex_isolation.authorize(lab.store)
+    assert active.permit.user_id == grant.user_id and active.permit.workspace is None
+    assert codex_account.credential(lab.store, active.permit) == login
+    for field in ("user_id", "workspace_id"):
+        with pytest.raises(Problem, match="account_mismatch"):
+            codex_account.credential(lab.store, active.permit.model_copy(update={field: "changed"}))
+    with lab.store.tx() as db:
+        assert not db.execute("SELECT * FROM conversations").fetchall()
+        assert not db.execute("SELECT * FROM model_requests").fetchall()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing",
+        "bad",
+        "symlink",
+        "link",
+        "permissions",
+        "key",
+        "mismatch",
+        "alternate",
+        "other_user",
+    ],
+)
+def test_identity_never_uses_ambient_login(lab, case, monkeypatch):
+    settings = {}
+    if case == "key":
+        settings["OPENAI_API_KEY"] = "test-only"
+    if case == "alternate":
+        settings["auth_mode"] = "apiKey"
+    path = synthetic(lab, **settings)
+    original = lab.path / "auth.json"
+    monkeypatch.setenv("CODEX_HOME", str(lab.path))
+    original.write_bytes(path.read_bytes())
+    if case == "bad":
+        path.write_text('{"tokens":{"id_token":"test-only"}}')
+    if case in {"missing", "symlink", "link"}:
+        path.unlink()
+        if case == "symlink":
+            path.symlink_to(original)
+        if case == "link":
+            os.link(original, path)
+    if case == "permissions":
+        path.chmod(0o644)
+    if case == "mismatch":
+        value = decode(path.read_bytes())
+        value["tokens"]["account_id"] = "11111111-2222-4333-8444-555555555555"
+        path.write_text(encode(value))
+    if case == "other_user":
+        path.parent.chmod(0o755)
+    with pytest.raises(Problem, match="codex_login_required"):
+        codex_account.inspect(lab.store)
+    if case == "bad":
+        result = cli(lab, "codex-account")
+        assert result.returncode == 2 and "codex_login_required" in result.stderr
+        assert not result.stdout and "test-only" not in result.stderr
+
+
+def test_untrusted_metadata_cannot_supply_display_or_authorize_a_mismatch(lab, monkeypatch):
+    synthetic(lab, plan="secret data\nnot a plan", user="not_the_same")
+    grant = trial(lab)
+    assert codex_account.inspect(lab.store).public()["plan_hint"] == "unknown"
+    monkeypatch.setattr(codex_isolation, "check_isolation", lambda *_: None)
+    with pytest.raises(Problem, match="account_mismatch"):
+        codex_isolation.authorize(lab.store)
+    assert lab.pc.get("/me")["codex_failure"] == "account_mismatch"
+    assert lab.phone.get("/me")["codex_failure"] is None
+    with pytest.raises(Problem, match="account_mismatch"):
+        codex_account.draft(
+            lab.store,
+            target="something_else",
+            model=grant.model,
+            workspace_name=None,
+            project_id=grant.project_id,
+            revision_id=grant.revision_id,
+            expires_at=now() + 10000,
+        )
+
+
+def test_null_display_name_is_pinned_not_a_wildcard(monkeypatch):
+    response = {
+        "requiresOpenaiAuth": True,
+        "userId": "test",
+        "account": {"type": "chatgpt", "workspaceName": None},
+    }
+
+    def rpc(self, method, params, timeout):
+        assert timeout >= 15
+        assert method == "account/read" and params == {"refreshToken": False}
+        return response
+
+    monkeypatch.setattr(Stdio, "call", rpc)
+    scope = Scope("test", None, "model", "/work", workspace_id=codex_isolation.PROBE_ID)
+    peer = object.__new__(Stdio)
+    peer.account(scope)
+    for identity in (
+        Scope("test", None, "model", "/work"),
+        Scope("other", None, "model", "/work", workspace_id=scope.workspace_id),
+        Scope("test", "named", "model", "/work", workspace_id=scope.workspace_id),
+    ):
+        with pytest.raises(ProtocolError, match="account_mismatch"):
+            peer.account(identity)
+    response["account"] = {"type": "chatgpt", "workspaceName": "other"}
+    with pytest.raises(ProtocolError, match="account_mismatch"):
+        peer.account(scope)
+
+
+@pytest.mark.parametrize(
+    "case", ["ready", "change", "wrongPlan", "wrongMode", "rpc", "duplicate", "late"]
+)
+def test_only_initial_routing_ready_is_covered_by_verified_read(monkeypatch, case):
+    from collections import deque
+
+    scope = Scope("test", None, "model", "/work", workspace_id=codex_isolation.PROBE_ID)
+    peer = object.__new__(Stdio)
+    notice = {
+        "method": "account/updated",
+        "params": {
+            "authMode": "apikey" if case == "wrongMode" else "chatgpt",
+            "reason": "unknown" if case == "change" else "workspaceRoutingReady",
+            "planType": "free" if case == "wrongPlan" else "pro",
+        },
+    }
+    before = {"method": "remoteControl/status/changed", "params": {"status": "disabled"}}
+    if case == "rpc":
+        notice["id"] = 0
+    peer.pending = deque([before, notice] + ([notice] if case == "duplicate" else []))
+    monkeypatch.setattr(
+        Stdio,
+        "call",
+        lambda *_, **kw: {
+            "requiresOpenaiAuth": True,
+            "userId": "test",
+            "account": {"type": "chatgpt", "planType": "pro", "workspaceName": None},
+        },
+    )
+    if case == "ready":
+        peer.account(scope, initial=True)
+        assert list(peer.pending) == [before]
+    elif case == "late":
+        peer.account(scope)
+        assert list(peer.pending) == [before, notice]
+    else:
+        with pytest.raises(ProtocolError, match="account_changed"):
+            peer.account(scope, initial=True)

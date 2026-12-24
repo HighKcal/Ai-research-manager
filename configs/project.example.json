@@ -1,0 +1,16 @@
+{
+  "name": "야간 조건 비교",
+  "root": "/absolute/path/to/isolated/project",
+  "cwd": ".",
+  "simulation": true,
+  "files": ["cpu_example.py", "line.txt"],
+  "entry": "cpu_example.py",
+  "parameters": {"case": [1, 2, 3, 4, 5, 6]},
+  "dataset": "fixture-v1",
+  "split": "validation",
+  "evaluation": {
+    "metric": "loss", "definition": "1", "unit": "loss", "denominator": 100,
+    "aggregation": "mean", "interval": "full", "direction": "lower", "source": "simulated"
+  },
+  "required_outputs": ["result.txt"]
+}
