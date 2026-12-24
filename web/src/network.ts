@@ -6,6 +6,33 @@ const labels: Record<string, string> = {
   codex_config: "PC의 계정·워크스페이스·모델 범위를 확인하세요.",
   codex_expired: "전송 동의 기한이 지났습니다.",
   codex_login_required: "전용 홈에서 관리 로그인을 확인하세요.",
+  codex_catalog:
+    "선택한 설치판 모델에서 직접 파일 패치 도구를 확인하지 못했습니다.",
+  codex_relay_tls: "격리된 대화의 로컬 HTTPS 연결을 검증하지 못했습니다.",
+  codex_routing:
+    "워크스페이스 경로를 확인하지 못했습니다. PC의 연결 상태를 확인하세요.",
+  codex_routing_401: "전용 홈에서 ChatGPT 로그인을 다시 확인하세요.",
+  codex_routing_403: "워크스페이스 접근이 거부됐습니다.",
+  codex_routing_429: "계정 확인 요청 한도에 도달했습니다.",
+  codex_model_400:
+    "Codex가 요청 형식을 거부했습니다. 설치판과 모델 설정을 확인하세요.",
+  codex_model_401: "모델 인증에 실패했습니다. 전용 로그인을 확인하세요.",
+  codex_model_403: "허용된 계정에서 모델 사용이 거부됐습니다.",
+  codex_model_404: "모델 경로나 모델을 찾지 못했습니다.",
+  codex_model_422: "모델이 입력 형식을 처리하지 못했습니다.",
+  codex_model_426: "설치판 호환 여부를 다시 검증하세요.",
+  codex_model_429:
+    "모델 사용 한도를 확인하세요. 자동으로 추가 구매하지 않습니다.",
+  codex_model_upstream: "모델 서버가 정상 응답을 반환하지 않았습니다.",
+  codex_model_stream: "모델의 첫 응답 형식을 확인하지 못했습니다.",
+  codex_model_transport:
+    "모델 연결이 끊겼습니다. 전송 내역과 사본을 확인하세요.",
+  codex_warning:
+    "Codex가 대화에 주의 사항을 보냈습니다. 모델과 실행 결과를 확인하세요.",
+  model_input: "허용되지 않은 형식의 모델 입력을 차단했습니다.",
+  model_scope: "허용한 모델 또는 전송 범위와 일치하지 않습니다.",
+  model_route: "허용한 모델 경로 또는 인증 형식과 다릅니다.",
+  unapproved_tool: "허용된 도구 계약을 확인하지 못해 전송을 중단했습니다.",
   codex_binary: "검증한 설치판과 다릅니다. 버전과 스키마를 다시 대조하세요.",
   codex_tool_isolation: "도구 격리 검사 실패 · 실제 연결이 차단됐습니다.",
   codex_namespace_denied:
@@ -29,6 +56,10 @@ const labels: Record<string, string> = {
   unverified_requirements: "로그인·로컬 실행 정책을 확인하지 못했습니다.",
   account_mismatch: "로그인한 계정 또는 워크스페이스가 다릅니다.",
   account_changed: "계정이 변경되어 기존 대화를 잠갔습니다.",
+  incomplete_terminal:
+    "작업은 끝났지만 항목 종료 또는 요청 해제 기록이 빠졌습니다. PC에서 종료 확인 후 봉인하세요.",
+  unconfirmed_terminal:
+    "종료 기록을 이력과 대조하지 못했습니다. PC에서 종료와 사본을 확인하세요.",
   effective_policy: "모델 또는 권한이 바뀌어 기존 대화를 잠갔습니다.",
   trial_instruction: "격리 시험에서는 지정된 한 줄 변경 지시만 전송합니다.",
   trial_pc_only: "실제 연동 시험은 PC 관리 화면에서만 진행할 수 있습니다.",

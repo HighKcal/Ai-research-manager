@@ -716,3 +716,82 @@ def test_thread_warning_does_not_resolve_or_replace_a_request(demo):
     demo.choose("decline")
     demo.until(lambda: demo.t()["state"] == "completed")
     assert demo.marker() == "first\n"
+
+
+@pytest.mark.parametrize("cause", ["cancel", "expire", "changed", "unresolved"])
+def test_interrupted_without_item_needs_verified_seal(demo, cause):
+    d = demo
+    d.begin("/no-final-item")
+    r = d.waiting()
+    if cause == "expire":
+        with d.lab.store.tx(True) as db:
+            db.execute("UPDATE requests SET expires_at=created_at WHERE request_id=?", (d.rid,))
+    else:
+        d.lab.pc.post(f"/tasks/{d.tid}/interrupt", r["control_version"], project_id=d.p)
+    d.until(lambda: d.t()["state"] == "interrupted" and d.req()["closed_at"])
+    assert d.req()["item_state"] is None and d.req()["effect"] == "unverified"
+    d.until(lambda: d.c()["state"] == "blocked")
+    assert d.c()["reason"] == "incomplete_terminal"
+    assert d.req()["delivery"] == "none" and not d.req()["decided_at"]
+    assert d.marker() == "first\n"
+    if cause == "changed":
+        (d.lab.store.root / "work" / d.cid / "line.txt").write_text("different\n")
+    if cause == "unresolved":
+        with d.lab.store.tx(True) as db:
+            db.execute("UPDATE requests SET closed_at=NULL WHERE request_id=?", (d.rid,))
+    d.lab.pc.post(f"/conversations/{d.cid}/close", d.c()["version"], project_id=d.p)
+    d.until(lambda: d.c()["state"] == "closed")
+    end = d.req()
+    assert end["item_state"] is None and end["delivery"] == "none"
+    assert not end["attempted_at"] and not end["written_at"]
+    assert end["state"] == ("expired" if cause == "expire" else "cancelled")
+    assert end["effect"] == {"changed": "mismatch", "unresolved": "unverified"}.get(
+        cause, "matched"
+    )
+
+
+def test_account_notice_does_not_keep_a_finished_turn_active(demo, monkeypatch):
+    d = demo
+    d.begin("/no-final-item")
+    r = d.waiting()
+    d.lab.pc.post(f"/tasks/{d.tid}/interrupt", r["control_version"], project_id=d.p)
+    d.until(lambda: d.t()["state"] == "interrupted" and d.req()["closed_at"])
+    peer = d.actor.peer
+    original = peer.account
+    calls = []
+
+    def notify(scope):
+        original(scope)
+        calls.append(scope)
+        peer.pending.append({"method": "account/rateLimits/updated", "params": {}})
+
+    monkeypatch.setattr(peer, "account", notify)
+    d.until(lambda: d.c()["state"] == "blocked")
+    assert len(calls) == 1 and d.c()["reason"] == "incomplete_terminal"
+    assert d.req()["delivery"] == "none" and not d.req()["written_at"]
+
+
+def test_provider_error_uses_safe_label_and_preserves_interrupt(demo):
+    from airm.events import observe
+
+    d = demo
+    d.begin()
+    r = d.waiting()
+    c, t = d.c(), d.t()
+    msg = {
+        "method": "error",
+        "params": {
+            "threadId": c["thread_id"],
+            "turnId": t["turn_id"],
+            "willRetry": False,
+            "error": {"message": "provider detail to withhold"},
+        },
+    }
+    observe(d.lab.store, d.cid, c["epoch"], msg, provider_failure="codex_model_stream")
+    assert d.t()["reason"] == "codex_model_stream" and "provider detail" not in str(d.t())
+    d.lab.pc.post(f"/tasks/{d.tid}/interrupt", r["control_version"], project_id=d.p)
+    observe(d.lab.store, d.cid, c["epoch"], msg, provider_failure="codex_model_429")
+    assert d.t()["reason"] == "user_interrupt"
+    d.until(lambda: d.t()["state"] == "interrupted")
+    observe(d.lab.store, d.cid, c["epoch"], msg, provider_failure="codex_model_429")
+    assert d.t()["reason"] == "user_interrupt"

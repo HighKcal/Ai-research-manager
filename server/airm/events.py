@@ -98,6 +98,42 @@ def expected_files(db: DB, t: Record) -> Record:
     return expected
 
 
+def verify_interrupted_copy(db: DB, c: Record, files: Record):
+    """Use a sealed copy as effect evidence, never as a missing item/receipt.
+
+    The installed peer may end the turn and resolve the callback on interrupt
+    without a fileChange completion. Only the last turn can use the final tree.
+    """
+    t = db.execute(
+        "SELECT * FROM tasks WHERE conversation_id=? ORDER BY rowid DESC LIMIT 1",
+        (c["conversation_id"],),
+    ).fetchone()
+    if not t or t["state"] != "interrupted" or not t["ended_at"] or t["after"] is None:
+        return
+    for r in all_rows(
+        db,
+        "SELECT * FROM requests WHERE task_id=? AND epoch=? AND kind='file' "
+        "AND delivery='none' AND closed_at IS NOT NULL AND item_state IS NULL "
+        "AND state IN ('cancelled','expired') AND effect='unverified' "
+        "AND decided_at IS NULL AND attempted_at IS NULL AND written_at IS NULL",
+        t["task_id"],
+        c["epoch"],
+    ):
+        targets = r["target"].get("files")
+        if not targets:
+            continue
+        intact = files == t["after"] == t["before"] and all(
+            files.get(f["name"]) == f["before_hash"] for f in targets
+        )
+        change(
+            db,
+            "request",
+            r,
+            observed_json=encode(files),
+            effect="matched" if intact else "mismatch",
+        )
+
+
 def check_item(db: DB, item: Record, body: Record, actual: Record):
     for r in all_rows(db, "SELECT * FROM requests WHERE item_id=?", item["item_id"]):
         effect = "unverified"
@@ -260,7 +296,9 @@ def item_event(db: DB, t: Record, method: str, params: Record, actual: Record):
         raise ProtocolError("unhandled_item")
 
 
-def observe(store: Store, cid: str, epoch: str, msg: Record):
+def observe(
+    store: Store, cid: str, epoch: str, msg: Record, *, provider_failure: str | None = None
+):
     method = msg["method"]
     params = msg.get("params", {})
     work = store.root / "work" / cid
@@ -345,6 +383,13 @@ def observe(store: Store, cid: str, epoch: str, msg: Record):
                 )
                 reconcile_turn(db, c, t, actual)
         elif method == "error":
-            change(db, "task", t, reason="remote_retry" if params["willRetry"] else "remote_error")
+            if t["state"] != "interrupting" and not t["ended_at"]:
+                change(
+                    db,
+                    "task",
+                    t,
+                    reason=provider_failure
+                    or ("remote_retry" if params["willRetry"] else "remote_error"),
+                )
         else:
             raise ProtocolError("unsupported_event")

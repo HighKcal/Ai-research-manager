@@ -22,7 +22,7 @@ from .conversations import (
     task_change,
 )
 from .db import DB, Store, all_rows, one
-from .events import observe
+from .events import observe, verify_interrupted_copy
 from .files import atomic, hash_tree, materialize, read, root_handle
 from .isolate import simulator_command
 from .live import Active
@@ -301,6 +301,7 @@ class Actor:
                 ).fetchone(),
                 "unsealed_callback",
             )
+            verify_interrupted_copy(db, c, files)
             check(
                 not db.execute(
                     "SELECT 1 FROM intents WHERE conversation_id=? AND intent_id!=? "
@@ -351,7 +352,13 @@ class Actor:
                 "account/login/completed",
             ):
                 raise ProtocolError("effective_policy")
-            observe(self.store, self.cid, peer.epoch, frame)
+            observe(
+                self.store,
+                self.cid,
+                peer.epoch,
+                frame,
+                provider_failure=self.relay.failure if self.relay else None,
+            )
             self.hook(frame["method"])
         return True
 
@@ -360,6 +367,38 @@ class Actor:
             if not self.live:
                 raise ProtocolError("codex_worker_required")
             self.live.validate(db, c)
+
+    def check_terminal(self, peer: Stdio, c: Record, ended: Record):
+        # A terminal turn without a final item or resolution must not strand
+        # the only conversation slot. Check the same generation's history once,
+        # then stop it and require an explicit PC seal. Never replay a response.
+        if not peer.scope:
+            raise ProtocolError("account_missing")
+
+        def still_incomplete() -> bool:
+            # An account or history read may itself produce notifications.
+            # A late completion can release the turn while that RPC is in flight.
+            self.drain(peer)
+            with self.store.tx() as db:
+                current = conversation(db, self.cid)
+                return (
+                    current["state"] == "active"
+                    and current["epoch"] == peer.epoch
+                    and current["version"] == c["version"]
+                )
+
+        peer.account(peer.scope)
+        if not still_incomplete():
+            return
+        found = False
+        for record in peer.history(c["thread_id"]):
+            remote = record["entry"]
+            if remote.get("id") == ended["turn_id"]:
+                check(remote.get("status") == ended["state"], "conflicting_terminal")
+                found = True
+                break
+        if still_incomplete():
+            self.block("incomplete_terminal" if found else "unconfirmed_terminal")
 
     def transmit_intent(self, peer: Stdio, key: str):
         files = hash_tree(self.work)
@@ -501,6 +540,11 @@ class Actor:
         if c["state"] == "idle":
             return
         with self.store.tx() as db:
+            latest = db.execute(
+                "SELECT turn_id, state, ended_at FROM tasks WHERE conversation_id=? "
+                "ORDER BY rowid DESC LIMIT 1",
+                (self.cid,),
+            ).fetchone()
             pending = all_rows(
                 db,
                 "SELECT * FROM requests WHERE epoch=? AND delivery='none' AND "
@@ -513,6 +557,10 @@ class Actor:
                 "ORDER BY rowid LIMIT 1",
                 (self.cid,),
             ).fetchone()
+        if latest and latest["ended_at"]:
+            if now() - latest["ended_at"] >= 2000:
+                self.check_terminal(peer, c, latest)
+            return
         for r in pending:
             if r["state"] == "pending" and expired(r):
                 with self.store.tx(True) as db:

@@ -275,6 +275,14 @@ def handle(message: Message) -> None:
         due = time.monotonic() + 0.1
     elif method == "turn/interrupt" and params["turnId"] == turn_id:
         respond()
+        if mode == "/no-final-item" and callback is not None:
+            cancelled = callback
+            finish("interrupted")
+            emit(
+                method="serverRequest/resolved",
+                params={"threadId": thread_id, "requestId": cancelled},
+            )
+            return
         if callback is not None:
             emit(
                 method="serverRequest/resolved",
