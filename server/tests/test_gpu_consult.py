@@ -400,6 +400,34 @@ def test_t19_no_dispatch_outside_explicit_scope(lab, monkeypatch, issue):
         assert not db.execute("SELECT 1 FROM intents").fetchone()
 
 
+@pytest.mark.parametrize("with_text", [False, True])
+def test_t19_source_file_selection_cannot_cross_into_advice(lab, monkeypatch, with_text):
+    from airm.common import digest
+
+    _, _, _, conv = opened(lab, monkeypatch)
+    monkeypatch.setattr(gpu_advice, "simulate", lambda _: pytest.fail("unexpected delivery"))
+    # Even a valid selection for an ordinary task must not reach either actor
+    # through the GPU route, including when all ordinary task fields are present.
+    selection = {"train.py": digest(SOURCE.encode())}
+    operation = uid()
+    reply = start(
+        lab.phone,
+        conv,
+        422,
+        op_id=operation,
+        source_files=selection,
+        **({"text": PRIVATE} if with_text else {}),
+    )
+    assert PRIVATE not in encode(reply) and selection["train.py"] not in encode(reply)
+    current = read(lab.phone, conv)
+    assert current["state"] == "ready" and current["requests_left"] == 1
+    assert current["consent_hash"] == conv["consent_hash"]
+    with lab.store.tx() as db:
+        assert not db.execute("SELECT 1 FROM operations WHERE op_id=?", (operation,)).fetchone()
+        assert not db.execute("SELECT 1 FROM gpu_advice WHERE task_id IS NOT NULL").fetchone()
+    unchanged(lab)
+
+
 def test_t19_competing_devices_and_duplicate_delivery(lab, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
