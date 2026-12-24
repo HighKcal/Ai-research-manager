@@ -1,5 +1,5 @@
 import type { GpuSummary } from "./types";
-import type { Failure, Pressure } from "./gpu";
+import type { ControlEvidence, Failure, Pressure } from "./gpu";
 
 const quality = {
   complete: "관측 기준 충족",
@@ -69,9 +69,11 @@ export function FailureInfo({ failure: f }: { failure?: Failure | null }) {
 }
 export function PressureInfo({
   pressure: p,
+  online = false,
   live = false,
 }: {
   pressure?: Pressure | null;
+  online?: boolean;
   live?: boolean;
 }) {
   if (
@@ -92,10 +94,60 @@ export function PressureInfo({
       {p.external_jump_b != null && (
         <>외부 점유 증가 최대 {memory(p.external_jump_b)} </>
       )}
-      이 경고만으로 실행을 중지하지 않습니다.
+      {!online && "이 경고만으로 실행을 중지하지 않습니다."}
     </p>
   );
 }
+export function ControlInfo({ data }: { data?: ControlEvidence }) {
+  const c = data?.control;
+  if (!c) return null;
+  const a = c.ack;
+  const saving = c.action === "save_and_exit";
+  return (
+    <section aria-label="모의 도중 조절">
+      <strong>모의 도중 조절 · {saving ? "저장 후 종료" : "배치 축소"}</strong>
+      {c.state === "idle" ? (
+        <p>요청이 없어 처음 조합을 유지했습니다.</p>
+      ) : c.state === "applied" && a?.seq === 1 && a.applied_update != null ? (
+        <>
+          <p>
+            요청 {a.seq} ·{" "}
+            {saving
+              ? `${a.applied_update}회 갱신 직후 저장`
+              : `${a.applied_update}회차부터 축소`}
+          </p>
+          {data?.segments?.map((part, i) => {
+            const units = data.segment_work?.[i];
+            return (
+              <p key={part.start}>
+                {part.start}~{part.end}회 · {part.pair.join(" × ")}
+                {units && (
+                  <>
+                    {" "}
+                    · {units.samples}개 샘플 ·{" "}
+                    {units.tokens.toLocaleString("ko-KR")}토큰
+                  </>
+                )}
+              </p>
+            );
+          })}
+        </>
+      ) : c.state === "rejected" ? (
+        <p>
+          적용 거절 ·{" "}
+          {a?.reason === "expired"
+            ? "갱신 기한이 지났습니다."
+            : "수신 내용이 계획과 다릅니다."}
+        </p>
+      ) : (
+        <p>
+          요청과 응답을 확인할 수 없어 적용 여부와 처리량을 확정하지 않았습니다.
+        </p>
+      )}
+    </section>
+  );
+}
+
 export function GpuObservation({ summary: s }: { summary: GpuSummary }) {
   const d = s.details;
   return (
@@ -119,8 +171,9 @@ export function GpuObservation({ summary: s }: { summary: GpuSummary }) {
           </p>
         </details>
       )}
+      <ControlInfo data={d.report} />
       <FailureInfo failure={d.failure} />
-      <PressureInfo pressure={d.pressure} />
+      <PressureInfo pressure={d.pressure} online={!!d.report?.control} />
       {d.reason ? (
         <p>
           {reasons[d.reason] ??

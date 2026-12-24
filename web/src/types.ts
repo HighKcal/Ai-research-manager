@@ -412,7 +412,7 @@ export interface GpuSummary {
     external_peak_b?: number | null;
     pressure?: import("./gpu").Pressure;
     failure?: import("./gpu").Failure;
-    report?: {
+    report?: import("./gpu").ControlEvidence & {
       checkpoint?: import("./gpu").Checkpoint;
       status?: string;
       first_update?: number;

@@ -9,7 +9,12 @@ import {
   type GPUPlan,
   type PlanPage,
 } from "./gpu";
-import { memory, FailureInfo, PressureInfo } from "./GpuObservation";
+import {
+  memory,
+  FailureInfo,
+  PressureInfo,
+  ControlInfo,
+} from "./GpuObservation";
 import { reasonText, source } from "./comparison";
 
 const states: Record<string, string> = {
@@ -54,7 +59,8 @@ function AttemptRow({ w, a }: { w: Workspace; a: Attempt }) {
     <section className="gpu-candidate">
       <div className="spread">
         <b>
-          {a.ordinal}. {purposeName(a)} · {s.pair.join(" × ")}
+          {a.ordinal}. {purposeName(a)} · {m.segments && "시작 "}
+          {s.pair.join(" × ")}
         </b>
         <small>
           {label(a.state)} · {state(a.verdict)}
@@ -98,15 +104,25 @@ function AttemptRow({ w, a }: { w: Workspace; a: Attempt }) {
       {m.quality === "invalid" && (
         <p>관측 기록을 확인할 수 없어 측정값을 제외했습니다.</p>
       )}
+      {s.fixed_reason === "no_smaller_probe" && (
+        <p>통과한 더 작은 조합이 없어 처음 조합을 유지합니다.</p>
+      )}
+      <ControlInfo data={m} />
+      {s.control_probe && (
+        <details>
+          <summary>축소 후보의 사전 시험</summary>
+          <code>{s.control_probe}</code>
+        </details>
+      )}
       <FailureInfo failure={m.failure} />
-      <PressureInfo pressure={m.pressure} />
+      <PressureInfo pressure={m.pressure} online={!!m.control} />
       <p>
         {state(s.reason)} ·{" "}
         {s.timeout_s ? s.timeout_s + "초 한도" : "시간 한도 없음"}
       </p>
       <small>
         {m.source ? source(m.source) : "미측정"} · {duration(m.duration_ms)} ·
-        피크 {memory(m.peak_b)} ·{" "}
+        피크 {memory(m.peak_b)} · {m.segments && "전체 구간 "}
         {m.throughput != null
           ? m.throughput.toFixed(1) + " " + m.unit + "/s"
           : "처리량 미측정"}
@@ -285,14 +301,25 @@ function Plan({ w, plan: p, reopen }: PlanProps & { plan: GPUPlan }) {
           : String(g.limits.vram_limit_mib) + " MiB"}{" "}
         · 시작 하한 {String(g.limits.min_vram_mib)} MiB
       </p>
+      {g.online && (
+        <p>
+          <strong>모의 도중 조절 최대 1회</strong> · 여유{" "}
+          {memory(g.online.headroom_b)} 미만이 세 번 연속 관측되면
+          {g.online.action === "save_and_exit"
+            ? " 4회 갱신 직후에만 저장하고 종료합니다. 요청 없이 계속되면 추가 실행은 없습니다."
+            : " 1~9회 갱신 경계에서 같은 계획의 시험을 통과한 더 작은 조합으로 바꿉니다. 이용 가능한 조합이 없으면 유지합니다."}
+        </p>
+      )}
       {policy.reuse === "checkpoint" && g.checkpoint && (
         <p>
-          <strong>저장 후 재개 최대 {policy.max_extra_runs}건</strong> · 본
-          실행은 {g.checkpoint.pause_at}회 갱신 후 종료합니다. 원본을 보존한 채
-          새 ID로 같은 조합을 {g.checkpoint.pause_at + 1}회차부터 재개합니다.
-          복원이 불가능하면 처음부터 시작하지 않습니다. 복사 상한{" "}
-          {g.checkpoint.max_copy_b.toLocaleString("ko-KR")} B · 추가 RAM{" "}
-          {memory(g.checkpoint.additional_ram_b)} · 추가 VRAM{" "}
+          <strong>저장 후 재개 최대 {policy.max_extra_runs}건</strong> ·{" "}
+          {!g.online && (
+            <>본 실행은 {g.checkpoint.pause_at}회 갱신 후 종료합니다. </>
+          )}
+          원본을 보존한 채 새 ID로 같은 조합을 {g.checkpoint.pause_at + 1}
+          회차부터 재개합니다. 복원이 불가능하면 처음부터 시작하지 않습니다.
+          복사 상한 {g.checkpoint.max_copy_b.toLocaleString("ko-KR")} B · 추가
+          RAM {memory(g.checkpoint.additional_ram_b)} · 추가 VRAM{" "}
           {memory(g.checkpoint.additional_vram_b)}
         </p>
       )}

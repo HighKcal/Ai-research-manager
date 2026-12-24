@@ -141,6 +141,7 @@ export const initialBudget = {
   unmeasured: false,
   restart: false,
   checkpoint: false,
+  online: "off" as "off" | "shrink_next" | "save_and_exit",
   goal: "throughput" as "throughput" | "memory",
 };
 export type BudgetInput = typeof initialBudget;
@@ -163,6 +164,12 @@ export function planPolicy(
   if (mode === "reproduce")
     return { ...base, mode, pairs: [], allow: [], valid_for_s };
   if (
+    (limits.online !== "off" &&
+      (limits.restart ||
+        limits.checkpoint ||
+        base.headroom_mib === 0 ||
+        (limits.online === "shrink_next" &&
+          (base.pairs.length < 2 || !Number(limits.probes))))) ||
     (limits.restart && (limits.checkpoint || base.pairs.length < 2)) ||
     !integer(limits.probes, 0, 32) ||
     !integer(limits.timeout, 1, 86400) ||
@@ -170,20 +177,18 @@ export function planPolicy(
     (Number(limits.probes) > 0 && Number(limits.total) < Number(limits.timeout))
   )
     return;
+  const pause = limits.checkpoint || limits.online === "save_and_exit";
   return {
     ...base,
     mode,
+    ...(limits.online !== "off" && { online_change: true }),
     goal: limits.goal,
     max_probes: Number(limits.probes),
     probe_timeout_s: Number(limits.timeout),
     probe_total_s: Number(limits.total),
     allow_unmeasured_probe: Number(limits.probes) > 0 && limits.unmeasured,
-    max_extra_runs: limits.restart || limits.checkpoint ? 1 : 0,
-    reuse: limits.restart
-      ? "from_start"
-      : limits.checkpoint
-        ? "checkpoint"
-        : "none",
+    max_extra_runs: limits.restart || pause ? 1 : 0,
+    reuse: limits.restart ? "from_start" : pause ? "checkpoint" : "none",
     valid_for_s,
   };
 }
@@ -226,6 +231,21 @@ export type Checkpoint = {
   manifest_hash: string;
   bytes: number;
 };
+export type ControlEvidence = {
+  control?: {
+    state: "applied" | "rejected" | "unknown" | "idle";
+    action: "save_and_exit" | "shrink_next";
+    ack?: {
+      seq: number | null;
+      after_update: number;
+      applied_update: number | null;
+      reason: string | null;
+    } | null;
+    request_hash?: string | null;
+  } | null;
+  segments?: { start: number; end: number; pair: Pair }[] | null;
+  segment_work?: { updates: number; samples: number; tokens: number }[] | null;
+};
 export type Attempt = AttemptTag & {
   run_id: string;
   retry_of?: string | null;
@@ -245,8 +265,10 @@ export type Attempt = AttemptTag & {
     estimated_s: [number, number] | null;
     reason: string;
     timeout_s: number | null;
+    fixed_reason?: string;
+    control_probe?: string;
   };
-  measurement: {
+  measurement: ControlEvidence & {
     duration_ms: number | null;
     source: string | null;
     quality: string | null;
@@ -299,6 +321,12 @@ export type GPUPlan = {
     argv: string[];
     locked: string[];
     original_micro: number;
+    online?: {
+      action: "save_and_exit" | "shrink_next";
+      headroom_b: number;
+      valid_until_update: number;
+      source: "simulated";
+    };
     checkpoint?: {
       pause_at: number;
       max_copy_b: number;

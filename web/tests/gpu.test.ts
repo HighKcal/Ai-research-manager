@@ -194,3 +194,50 @@ test("a checkpoint allowance is explicit, single-use and incompatible with from_
     expect(planPolicy(mode, base, chosen)).not.toHaveProperty("reuse");
   }
 });
+
+test("a boundary command needs opt-in and a compatible automatic plan", async () => {
+  const { initialBudget, planPolicy } = await import("../src/gpu");
+  const base = {
+    allow: ["micro_accum_pair"] as "micro_accum_pair"[],
+    pairs: [
+      [4, 4],
+      [2, 8],
+    ] as [number, number][],
+    headroom_mib: 768,
+    independent: [],
+  };
+  expect(initialBudget.online).toBe("off");
+  const opts = {
+    ...initialBudget,
+    probes: "2",
+    online: "shrink_next" as const,
+  };
+  expect(planPolicy("auto", base, initialBudget)).not.toHaveProperty(
+    "online_change",
+  );
+  expect(planPolicy("auto", base, opts)).toMatchObject({
+    online_change: true,
+    reuse: "none",
+    max_extra_runs: 0,
+  });
+  expect(
+    planPolicy("auto", base, { ...opts, online: "save_and_exit" }),
+  ).toMatchObject({
+    online_change: true,
+    reuse: "checkpoint",
+    max_extra_runs: 1,
+  });
+  for (const conflict of [
+    { checkpoint: true },
+    { restart: true },
+    { probes: "0" },
+  ]) {
+    expect(planPolicy("auto", base, { ...opts, ...conflict })).toBeUndefined();
+  }
+  for (const change of [{ pairs: base.pairs.slice(1) }, { headroom_mib: 0 }]) {
+    expect(planPolicy("auto", { ...base, ...change }, opts)).toBeUndefined();
+  }
+  for (const mode of ["reproduce", "recommend"] as const) {
+    expect(planPolicy(mode, base, opts)).not.toHaveProperty("online_change");
+  }
+});

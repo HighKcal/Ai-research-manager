@@ -426,6 +426,10 @@ export function GpuAdvisor({
     currentRead(result.data, w.snap, w.snap.as_of_seq)
       ? result.data
       : undefined;
+  const canAdjust =
+    preview?.budget.source === "simulated" &&
+    preview.level === "L3" &&
+    preview.draft_blocked === null;
   async function calculate() {
     if (
       !policy ||
@@ -629,6 +633,7 @@ export function GpuAdvisor({
                         unmeasured: false,
                         restart: false,
                         checkpoint: false,
+                        online: "off",
                       })
                     }
                   />
@@ -676,6 +681,7 @@ export function GpuAdvisor({
                       <input
                         type="checkbox"
                         checked={limits.checkpoint}
+                        disabled={limits.online !== "off"}
                         onChange={(e) =>
                           editLimits({
                             ...limits,
@@ -701,12 +707,62 @@ export function GpuAdvisor({
                 )}
               </div>
               {profile?.spec.level === "L3" &&
-                profile.spec.restart === "checkpoint" && (
+                profile.spec.restart === "checkpoint" &&
+                (limits.checkpoint || limits.online === "save_and_exit") && (
                   <p>
                     합성 예제에서만 선택할 수 있습니다. 저장 후 종료한 실행을
                     보존하고 새 ID로 같은 조합을 5회차부터 이어갑니다. 추가
                     시작은 한 건이며 복원할 수 없으면 중단합니다.
                   </p>
+                )}
+              {profile?.spec.level === "L3" &&
+                profile.spec.restart === "checkpoint" &&
+                (canAdjust || limits.online !== "off") && (
+                  <>
+                    <label>
+                      모의 실행 중 조절
+                      <select
+                        value={limits.online}
+                        disabled={limits.checkpoint}
+                        onChange={(e) =>
+                          editLimits({
+                            ...limits,
+                            online: e.target.value as typeof limits.online,
+                          })
+                        }
+                      >
+                        <option value="off">끄기 · 실행 사이에서만 선택</option>
+                        <option
+                          value="shrink_next"
+                          disabled={
+                            !canAdjust ||
+                            allowed.length < 2 ||
+                            !(Number(limits.probes) > 0) ||
+                            !(Number(space) > 0)
+                          }
+                        >
+                          여유 부족 시 배치 축소
+                        </option>
+                        <option
+                          value="save_and_exit"
+                          disabled={!canAdjust || !(Number(space) > 0)}
+                        >
+                          여유 부족 시 저장 후 한 번 재개
+                        </option>
+                      </select>
+                    </label>
+                    {limits.online !== "off" && (
+                      <p>
+                        모의 장치 전용입니다. 여유 메모리가 기준 미만인 표본이
+                        세 번 이어지면
+                        {limits.online === "save_and_exit"
+                          ? " 4회 갱신 직후에만 저장하고 종료합니다. 늦은 요청은 무시합니다."
+                          : " 1~9회 갱신 직후 다음 묶음부터 한 번만 축소합니다. 같은 계획에서 통과한 더 작은 조합이 없으면 유지합니다."}
+                        {!preview &&
+                          " 변경한 조건으로 계획을 다시 미리 보세요."}
+                      </p>
+                    )}
+                  </>
                 )}
               {profile?.spec.restart === "from_start" && (
                 <p>
@@ -752,6 +808,7 @@ export function GpuAdvisor({
                         ...limits,
                         restart: false,
                         checkpoint: false,
+                        online: "off",
                       });
                       permit(
                         e.target.checked

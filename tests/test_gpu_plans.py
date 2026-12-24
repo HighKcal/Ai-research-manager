@@ -1,5 +1,6 @@
 """Chrome exercises the real receipts with synthetic hardware and no worker service."""
 
+import pytest
 from fastapi.testclient import TestClient
 from playwright.sync_api import expect
 from test_gpu_recommend import enter, intercept_gpu
@@ -724,3 +725,199 @@ def test_t17_t21_t22_skip_unconfirmed_combined_speed(lab, services, browser, mon
         expect(plan).to_contain_text("갱신 5~10회")
         expect(plan.get_by_role("button", name="실행 상세")).to_have_count(4)
         within_viewport(page)
+
+
+def test_t18_t22_separate_simulated_consent(lab, services, browser, monkeypatch):
+    from tests.test_gpu_plans import enable
+    from tests.test_gpu_resume import L3
+
+    p, _, _ = example(lab, monkeypatch, props=L3)
+    pid = p["project_id"]
+    enable(lab)
+    with (
+        TestClient(build(Boundary(lab.store, services.origin)), base_url=services.origin) as api,
+        browser.new_context(
+            viewport={"width": 320, "height": 800},
+            is_mobile=True,
+            has_touch=True,
+            service_workers="block",
+        ) as ctx,
+    ):
+        page = ctx.new_page()
+        writes = []
+        intercept_gpu(page, services.origin, api, pid, writes)
+        enter(page, services, lab.mobile_secret, pid)
+        page.get_by_role("button", name="새 묶음").click()
+        page.get_by_label("mb", exact=True).select_option("4")
+        page.get_by_label("ga", exact=True).select_option("4")
+        page.get_by_role("combobox", name="비교 기준", exact=True).select_option("")
+        page.get_by_text("GPU 설정 검토", exact=True).click()
+        mode = page.get_by_role("combobox", name="실행 방식", exact=True)
+        mode.select_option("auto")
+        page.get_by_label("시험 횟수 상한").fill("2")
+        page.get_by_label("미측정 후보 시험 허용").check()
+        control = page.get_by_role("combobox", name="모의 실행 중 조절")
+        expect(control).to_have_count(0)
+        preview = page.get_by_role("button", name="계획 미리보기", exact=True)
+        draft = page.get_by_role("button", name="GPU 계획 초안 만들기")
+        preview.click()
+        expect(control).to_have_value("off")
+        control.select_option("shrink_next")
+        expect(draft).to_have_count(0)
+        from airm import devices, gpu_profiles
+
+        for choice in ("save_and_exit", "shrink_next"):
+            expect(control.locator(f'option[value="{choice}"]')).to_be_disabled()
+        inspect = gpu_profiles.inspect_context
+        with monkeypatch.context() as local:
+            local.setattr(
+                gpu_profiles,
+                "inspect_context",
+                lambda *a, **kw: inspect(*a, **kw) | {"level": "L0"},
+            )
+            preview.click()
+            expect(page.get_by_role("alert")).to_be_visible()
+            for choice in ("save_and_exit", "shrink_next"):
+                expect(control.locator(f'option[value="{choice}"]')).to_be_disabled()
+            expect(draft).to_have_count(0)
+            control.select_option("off")
+            expect(control).to_have_count(0)
+        preview.click()
+        expect(control).to_have_value("off")
+        control.select_option("shrink_next")
+        device = devices.probe
+        with monkeypatch.context() as local:
+            local.setattr(
+                devices, "probe", lambda *a, **kw: device(*a, **kw) | {"source": "measured"}
+            )
+            preview.click()
+            expect(
+                page.get_by_role("alert").filter(has_text="도중 조절은 모의 장치")
+            ).to_be_visible()
+            expect(control.locator('option[value="save_and_exit"]')).to_be_disabled()
+            expect(control.locator('option[value="shrink_next"]')).to_be_disabled()
+            expect(draft).to_have_count(0)
+        checkbox = page.get_by_label("4회 갱신 후 저장하고 한 번 재개")
+        expect(checkbox).to_be_disabled()
+        control.select_option("off")
+        expect(control).to_have_count(0)
+        expect(checkbox).to_be_enabled()
+        preview.click()
+        control.select_option("shrink_next")
+        mode.select_option("reproduce")
+        expect(control).to_have_count(0)
+        mode.select_option("auto")
+        page.get_by_label("시험 횟수 상한").fill("2")
+        page.get_by_label("미측정 후보 시험 허용").check()
+        preview.click()
+        expect(control).to_have_value("off")
+        control.select_option("save_and_exit")
+        expect(draft).to_have_count(0)
+        preview.click()
+        draft.click()
+        plan = page.locator(".gpu-plan")
+        plan.locator("summary").first.click()
+        expect(plan).to_contain_text("모의 도중 조절 최대 1회")
+        expect(plan).to_contain_text("요청 없이 계속되면 추가 실행은 없습니다.")
+        expect(plan).not_to_contain_text("본 실행은 4회 갱신 후 종료합니다.")
+        expect(plan).to_contain_text("저장 후 재개 최대 1건")
+        within_viewport(page)
+        plan.screenshot(path=lab.path / "online-consent-320.png")
+        with lab.store.tx() as db:
+            saved = db.execute("SELECT policy_json,state,grant_json FROM gpu_plans").fetchone()
+            assert saved["state"] == "draft" and saved["policy"]["online_change"]
+            assert saved["grant"]["online"]["action"] == "save_and_exit"
+            assert not db.execute("SELECT 1 FROM runs").fetchone()
+
+
+def test_t18_t22_segments_are_visible_in_plan_and_run(lab, services, browser, monkeypatch):
+    from tests.test_gpu_online import SHRINK, pressure_plan
+
+    p = pressure_plan(lab, monkeypatch, SHRINK).run()
+    assert p["state"] == "completed"
+    for width in (1280, 390, 375, 320):
+        with browser.new_context(
+            viewport={"width": width, "height": 850},
+            is_mobile=width < 600,
+            has_touch=width < 600,
+            service_workers="block",
+        ) as ctx:
+            page = ctx.new_page()
+            errors = []
+            page.on("pageerror", lambda e, errors=errors: errors.append(str(e)))
+            enter(
+                page,
+                services,
+                lab.mobile_secret if width < 600 else lab.admin_secret,
+                p["project_id"],
+            )
+            page.locator(".gpu-plan > summary").click()
+            plan = page.locator(".gpu-plan")
+            expect(plan).to_contain_text("모의 도중 조절 최대 1회")
+            expect(plan).to_contain_text("3회차부터 축소")
+            expect(plan).to_contain_text("1~2회 · 4 × 4 · 32개 샘플")
+            expect(plan).to_contain_text("3~10회 · 2 × 8 · 128개 샘플")
+            within_viewport(page)
+            plan.locator(".gpu-candidate").last.screenshot(path=lab.path / f"segments-{width}.png")
+            plan.get_by_role("button", name="실행 상세").last.click()
+            summary = page.get_by_label("전체 실행 GPU 요약")
+            expect(summary).to_contain_text("3회차부터 축소")
+            expect(summary).to_contain_text("3~10회 · 2 × 8 · 128개 샘플")
+            within_viewport(page)
+            assert not errors
+
+
+def test_t18_t22_unknown_response_has_no_applied_label(lab, services, browser, monkeypatch):
+    from tests.test_gpu_online import SHRINK, pressure_plan
+
+    p = pressure_plan(lab, monkeypatch, SHRINK, acknowledge=False).run()
+    assert p["state"] == "review"
+    with browser.new_context(
+        viewport={"width": 320, "height": 850},
+        is_mobile=True,
+        has_touch=True,
+        service_workers="block",
+    ) as ctx:
+        page = ctx.new_page()
+        enter(page, services, lab.mobile_secret, p["project_id"])
+        page.locator(".gpu-plan > summary").click()
+        plan = page.locator(".gpu-plan")
+        evidence = plan.get_by_label("모의 도중 조절")
+        expect(evidence).to_contain_text("적용 여부와 처리량을 확정하지 않았습니다.")
+        expect(evidence).not_to_contain_text("회차부터 축소")
+        within_viewport(page)
+
+
+@pytest.mark.parametrize("save", [False, True])
+def test_t18_t22_save_is_conditional_on_pressure(lab, services, browser, monkeypatch, save):
+    from tests.test_gpu_online import SAVE, pressure_plan
+    from tests.test_gpu_resume import L3
+
+    rig = (
+        pressure_plan(lab, monkeypatch, SAVE)
+        if save
+        else Rig(lab, monkeypatch, policy=SAVE, profile=L3)
+    )
+    p = rig.run()
+    assert p["state"] == "completed" and len(rig.starts) == (4 if save else 3)
+    with browser.new_context(
+        viewport={"width": 320, "height": 850},
+        is_mobile=True,
+        has_touch=True,
+        service_workers="block",
+    ) as ctx:
+        page = ctx.new_page()
+        enter(page, services, lab.mobile_secret, p["project_id"])
+        page.locator(".gpu-plan > summary").click()
+        plan = page.locator(".gpu-plan")
+        if save:
+            assert p["attempts"][-1]["measurement"]["combined"]["updates"] == 10
+            expect(plan).to_contain_text("4회 갱신 직후 저장")
+            expect(plan).to_contain_text("갱신 5~10회")
+            expect(plan).to_contain_text("연속 10회 갱신")
+        else:
+            expect(plan).to_contain_text("요청이 없어 처음 조합을 유지했습니다.")
+            expect(plan).to_contain_text("갱신 1~10회")
+            expect(plan).not_to_contain_text("연속 10회 갱신")
+        within_viewport(page)
+        plan.locator(".gpu-candidate").last.screenshot(path=lab.path / f"save-{save}-320.png")
