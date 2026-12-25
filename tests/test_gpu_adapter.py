@@ -195,3 +195,104 @@ def test_t15_metrics_save_failure_preserves_model_but_not_success(tmp_path):
     assert result["status"] == "failed" and "throughput" not in result
     assert result["failure"]["phase"] == "save" and result["failure"]["code"] == "storage"
     assert result["updates"] == 10 and result["model_hash"] == files["model.json"]["sha256"]
+
+
+def test_t11_t13_t20_real_service_preserves_manual_recipe(lab, services):
+    """The registered example must run unchanged on the ordinary research path."""
+    import math
+    import shutil
+
+    import pytest
+    from test_queue import clean_exit, wait_for
+
+    from airm.catalog import Specification, register_root
+    from airm.common import digest
+
+    project = lab.path / "masked"
+    project.mkdir()
+    entry = project / "adapter.py"
+    shutil.copyfile(ROOT / "adapter.py", entry)
+    cfg = decode((ROOT / "project.example.json").read_bytes())
+    cfg["root"] = str(project)
+    cfg["research"]["venv"] = str(PYTHON.parent.parent)
+    pid = lab.pc.register(register_root(lab.store, Specification.model_validate(cfg)))
+    revision = lab.pc.revision(pid)
+    p = lab.pc.view(pid)["project"]
+    seed = "18446744073709551615"
+    pairs = [(4, 4), (2, 8)]
+    conditions = [
+        {
+            "name": f"CPU {mb} x {ga}",
+            "form_version": 1,
+            "revision_id": revision,
+            "device": "cpu",
+            "seed": seed,
+            "parameters": {"mb": mb, "ga": ga, "phase": "train"},
+        }
+        for mb, ga in pairs
+    ]
+    keys = lab.phone.post(
+        f"/projects/{pid}/batches",
+        p["version"],
+        title="ordinary CPU adapter",
+        scope_hash=p["scope_hash"],
+        conditions=conditions,
+        code=201,
+    )["run_ids"]
+    assert len(set(keys)) == 2
+    services.start("worker")
+    for key in keys:
+        wait_for(lab, key, {"succeeded"}, 60)
+    clean_exit(lab, keys)
+    previous = 0
+    reference = None
+    for key, (mb, ga) in zip(keys, pairs, strict=True):
+        r = lab.pc.get("/runs/" + key)
+        plan, actual = r["plan"], r["actual"]
+        assert r["state"] == "succeeded" and r["exit_code"] == 0 and r["collection"] == "valid"
+        assert r["actual_revision_id"] == revision and r["cleaned_at"]
+        assert previous <= r["started_ns"] < r["ended_ns"]
+        previous = r["ended_ns"]
+        assert plan["device"] == actual["env"]["AIRM_BACKEND"] == "cpu"
+        assert actual["env"]["AIRM_SEED"] == seed and "AIRM_GPU_SPEC" not in actual["env"]
+        assert not plan.get("gpu") and not r.get("gpu_attempt")
+        assert actual["argv"] == plan["argv"]
+        assert plan["argv"][-6:] == ["--mb", str(mb), "--ga", str(ga), "--phase", "train"]
+        out = lab.store.root / "runs" / key / "out"
+        report = decode((out / "airm-report.json").read_bytes())
+        model = decode((out / "model.json").read_bytes())
+        assert report["device"] == "cpu" and report["framework"]["version"].endswith("+cpu")
+        assert report["run_id"] == key and report["plan_hash"] is None
+        assert (
+            report["actual_config"]["pair"] == [mb, ga] and report["actual_config"]["seed"] == seed
+        )
+        assert report["status"] == "complete" and report["updates"] == model["update"] == 10
+        assert report["samples"] == 160 and report["tokens"] > 0
+        assert report["allocated_peak_b"] is report["reserved_peak_b"] is None
+        assert {a["name"] for a in r["artifacts"]} >= set(cfg["required_outputs"])
+        for a in r["artifacts"]:
+            assert a["sha256"] == digest((out / a["name"]).read_bytes())
+        steps = [decode(line) for line in (out / "airm-steps.jsonl").read_bytes().splitlines()]
+        order = [s["sample_hash"] for s in steps if s["optimizer_applied"]]
+        assert len(order) == 10 and all(s["run_id"] == key for s in steps)
+        # Recompute validation MSE from the saved weights and fixed inputs
+        # without asking the adapter or the training library for an answer.
+        residual = [a - b for a, b in zip(model["weights"], [0.5, -0.2, 0.7, 1.2], strict=True)]
+        score = (
+            sum(
+                sum(math.sin(i + j) * v for j, v in enumerate(residual)) ** 2
+                for i in range(0, 1024, 4)
+            )
+            / 256
+        )
+        assert r["metrics"]["source"] == "measured"
+        assert r["metrics"]["value"] == pytest.approx(score, rel=1e-6, abs=1e-7)
+        if reference is None:
+            reference = (order, report["tokens"], score)
+        else:
+            assert (order, report["tokens"]) == reference[:2]
+            assert score == pytest.approx(reference[2], rel=1e-6, abs=1e-7)
+    assert entry.read_bytes() == (ROOT / "adapter.py").read_bytes()
+    with lab.store.tx() as db:
+        assert not db.execute("SELECT 1 FROM gpu_plans").fetchone()
+        assert not db.execute("SELECT 1 FROM gpu_attempts").fetchone()
