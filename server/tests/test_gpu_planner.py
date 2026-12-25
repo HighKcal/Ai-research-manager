@@ -546,9 +546,7 @@ def test_t06_known_budgets_survive_probe_failure_and_ties(lab, monkeypatch):
     assert best_candidate(candidates["candidates"], 4, "throughput") == candidates["candidates"][1]
 
 
-def submitted(lab, p, row, profile):
-    result = preview(lab, p, row, profile)
-    item = result["candidates"][-1]
+def choose_candidate(lab, p, row, profile, result, item, *, code):
     return lab.phone.post(
         f"/projects/{p['project_id']}/batches",
         p["version"],
@@ -565,8 +563,14 @@ def submitted(lab, p, row, profile):
                 "selected_candidate_id": item["candidate_id"],
             }
         ],
-        code=201,
-    )["run_ids"][0]
+        code=code,
+    )
+
+
+def submitted(lab, p, row, profile):
+    result = preview(lab, p, row, profile)
+    receipt = choose_candidate(lab, p, row, profile, result, result["candidates"][-1], code=201)
+    return receipt["run_ids"][0]
 
 
 def test_t07_t21_history_partition_and_archive_evidence(lab, monkeypatch):
@@ -1008,3 +1012,95 @@ def test_t06_t11_recent_manual_peak_survives_twenty_delegated_runs(lab, monkeypa
         old = candidate()
         assert old["eligible"] and old["prediction"]["reusable"]
         assert key not in old["prediction"]["observation_ids"]
+
+
+def test_t06_t11_history_cap_excludes_the_faster_candidate(lab, monkeypatch):
+    from airm import gpu_profiles
+    from tests.test_gpu_plans import AUTO, example
+
+    p, row, profile = example(lab, monkeypatch)
+    row["research"] = {"min_vram_mib": 4096, "vram_limit_mib": 6000}
+    # Exercise the measured-history branch with synthetic rows and an injected device.
+    busy = IDLE | {
+        "state": "busy",
+        "utilization_percent": 98,
+        "free_bytes": 7000 * MIB,
+        "compute": {"100": 200 * MIB},
+    }
+    monkeypatch.setattr(devices, "probe", lambda *args, **kw: busy.copy())
+    policy = AUTO | {"pairs": [[2, 8], [4, 4]], "max_probes": 0, "allow_unmeasured_probe": False}
+    original = preview(lab, p, row, profile, policy)
+    history = {}
+    for c in original["candidates"]:
+        micro, _ = c["pair"]
+        peak = {2: 4900, 4: 5600}[micro] * MIB
+        history[c["history_key"]] = [
+            {
+                "run_id": uid(),
+                "source": "measured",
+                "purpose": "train",
+                "valid": True,
+                "peak_b": peak,
+                "reserved_b": 4000 * MIB,
+                "throughput": 100 * micro,
+            }
+            for _ in range(3)
+        ]
+    monkeypatch.setattr(gpu_profiles, "observations", lambda *_: history)
+    view = preview(lab, p, row, profile, policy)
+    assert view["budget"]["admitted"] and view["budget"]["capacity_b"] == 6000 * MIB
+    small, fast = view["candidates"]
+    assert all(c["prediction"]["reusable"] for c in (small, fast))
+    assert small["prediction"]["upper_b"] == 5390 * MIB and small["eligible"]
+    assert fast["prediction"]["upper_b"] == 6160 * MIB and not fast["eligible"]
+    assert fast["reason"] == "capacity"
+    assert view["recommended_id"] == small["candidate_id"]
+    # Use the same preview inputs on the two sides of the headroom boundary.
+    busy["free_bytes"] = (5390 + 768) * MIB
+    assert preview(lab, p, row, profile, policy)["recommended_id"] == small["candidate_id"]
+    busy["free_bytes"] -= 1
+    assert preview(lab, p, row, profile, policy)["recommended_id"] is None
+    with lab.store.tx() as db:
+        assert not db.execute("SELECT 1 FROM runs").fetchone()
+        assert not db.execute("SELECT 1 FROM gpu_plans").fetchone()
+
+
+def test_t05_t07_t16_state_or_longest_input_exceeds_the_limit(lab, monkeypatch):
+    p, row = project_case(lab, monkeypatch)
+    pid = p["project_id"]
+    large = MODEL | {"total": 400_000_000, "trainable": 400_000_000}
+    shape = PROFILE["shape"] | {
+        "unit": "tokens",
+        "fixed_groups": True,
+        "tokens_max": 4096,
+        "vocab": 128000,
+        "logit_dtype": "fp32",
+    }
+    for spec in (PROFILE | {"model": large}, PROFILE | {"shape": shape}):
+        profile = register_profile(lab, p, row, spec)["profile_id"]
+        result = preview(lab, p, row, profile)
+        assert result["budget"]["capacity_b"] == 6000 * MIB
+        one, two, four = result["candidates"]
+        if spec["model"] == large:
+            assert one["memory"]["state_b"] == 6_400_000_000
+            assert not any(c["eligible"] for c in result["candidates"])
+            assert result["recommended_id"] is None
+        else:
+            assert four["memory"]["state_b"] == 1_600_000_000
+            assert four["memory"]["logits_b"] == 8000 * MIB
+            assert one["eligible"] and two["eligible"] and not four["eligible"]
+            assert result["recommended_id"] == one["candidate_id"]
+        assert four["reason"] == "capacity"
+        assert four["condition"]["parameters"] == row["parameters"]
+        # A client cannot turn the ineligible original into a reviewed recommendation.
+        reply = choose_candidate(lab, p, row, profile, result, four, code=409)
+        assert reply["code"] == "candidate_changed"
+        with lab.store.tx() as db:
+            assert not db.execute("SELECT 1 FROM batches").fetchone()
+            assert not db.execute("SELECT 1 FROM gpu_choices").fetchone()
+            assert not db.execute("SELECT 1 FROM runs").fetchone()
+        saved = lab.phone.get(f"/projects/{pid}/gpu-profiles")["profiles"]
+        stored = next(s["spec"] for s in saved if s["profile_id"] == profile)
+        assert stored["model"]["total"] == spec["model"]["total"]
+        assert stored["model"]["autocast"] == spec["model"]["autocast"]
+        assert stored["shape"]["tokens_max"] == spec["shape"]["tokens_max"]
