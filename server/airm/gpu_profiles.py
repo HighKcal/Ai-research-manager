@@ -236,7 +236,13 @@ def context(
     )
     require(len(encode(c.model_dump()).encode()) <= 65536, "gpu_preview_size")
     profile = active(db, p, c.revision_id, profile_id) if profile_id else None
-    return Context(p, revision(db, p, c.revision_id), profile, c, policy)
+    rev = revision(db, p, c.revision_id)
+    # Check the requested training argv against every current reservation on
+    # preview, draft, acceptance, issue and consumption. Use the declared form
+    # only here. Runtime inspection and the worker's recheck remain separate.
+    declared = {"research": p["spec"]["research_environment"]}
+    jobs.check_training_purpose(db, p, rev, jobs.plan_for(p, rev, c, declared))
+    return Context(p, rev, profile, c, policy)
 
 
 def history_key(plan: Record, profile_hash: str, driver: str | None) -> str:

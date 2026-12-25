@@ -844,6 +844,133 @@ def test_t13_editable_duplicate_purpose_rejected_before_issuing(lab, monkeypatch
     submit(["--unrelated", "probe"], 201)
 
 
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize("mode", ["recommend", "reproduce"])
+def test_t07_t13_l1_cannot_offer_a_reserved_probe(lab, monkeypatch, pinned, mode):
+    from tests.test_gpu_planner import POLICY, PROFILE, preview, project_case, register_profile
+
+    if pinned:
+        p, row, old = example(lab, monkeypatch)
+        lab.pc.post("/gpu-profiles/" + old + "/retire")
+    else:
+        p, row = project_case(lab, monkeypatch)
+        register_profile(lab, p, row, PROFILE | {"level": "L2", "report": "airm-training-v1"})
+        row["research"]["min_vram_mib"] = 3000
+    profile = register_profile(lab, p, row, PROFILE | {"bindings": {"micro": "mb", "accum": "ga"}})
+    policy = POLICY if mode == "recommend" else {"mode": mode}
+    enable(lab)
+    assert preview(lab, p, row, profile["profile_id"], policy)["candidates"]
+    probe = row | {"parameters": row["parameters"] | {"phase": "probe"}}
+    response = preview(lab, p, probe, profile["profile_id"], policy, code=422)
+    assert response["code"] == "gpu_probe_reserved"
+    with lab.store.tx() as db:
+        assert not db.execute("SELECT 1 FROM gpu_plans").fetchone()
+        assert not db.execute("SELECT 1 FROM runs").fetchone()
+
+
+@pytest.mark.parametrize("at", ["draft", "accept"])
+def test_t09_t13_new_reservation_invalidates_l1_before_consent(lab, monkeypatch, at):
+    from tests.test_gpu_planner import PROFILE, preview, project_case, register_profile
+
+    p, row = project_case(lab, monkeypatch)
+    row["research"]["min_vram_mib"] = 3000
+    row["parameters"]["phase"] = "probe"
+    policy = {"mode": "reproduce"}
+    profile = register_profile(lab, p, row, PROFILE | {"bindings": {"micro": "mb", "accum": "ga"}})
+    enable(lab)
+    key = profile["profile_id"]
+    view = preview(lab, p, row, key, policy)
+    assert view["draft_blocked"] is None
+    existing = draft(lab, p, row, key, policy) if at == "accept" else None
+    register_profile(lab, p, row, PROFILE | {"level": "L2", "report": "airm-training-v1"})
+    if existing:
+        response = decision(lab.phone, existing, code=422)
+    else:
+        response = lab.phone.post(
+            f"/projects/{p['project_id']}/gpu-plans",
+            p["version"],
+            scope_hash=p["scope_hash"],
+            condition=row,
+            profile_id=key,
+            policy=policy,
+            preview_hash=view["preview_hash"],
+            code=422,
+        )
+    assert response["code"] == "gpu_probe_reserved"
+    with lab.store.tx() as db:
+        assert [r["state"] for r in db.execute("SELECT state FROM gpu_plans")] == (
+            ["draft"] if existing else []
+        )
+        assert not db.execute("SELECT 1 FROM runs").fetchone()
+
+
+@pytest.mark.parametrize("stage", ["issue", "before", "after"])
+def test_t10_t13_active_purpose_is_rechecked_until_l1_start(lab, monkeypatch, stage):
+    from tests.test_gpu_planner import PROFILE, register_profile
+
+    rig = Rig(lab, monkeypatch, {"mode": "reproduce"}, l1=True)
+
+    def reserve(at, *_):
+        if stage == at:
+            project = lab.pc.view(rig.p["project_id"])["project"]
+            register_profile(
+                lab,
+                project,
+                rig.row,
+                PROFILE
+                | {
+                    "level": "L2",
+                    "report": "airm-training-v1",
+                    "probe_value": "train",
+                    "train_value": "probe",
+                },
+            )
+
+    reserve("issue")
+    rig.hook = reserve
+    plan = rig.run()
+    assert len(rig.starts) == int(stage == "after")
+    assert plan["issued"] == int(stage != "issue")
+    if stage == "issue":
+        assert plan["reason"] == "gpu_probe_reserved" and plan["state"] == "review"
+        assert not rig.probes
+    elif stage == "after":
+        assert plan["state"] == "completed"
+    assert not rig.services
+    with lab.store.tx() as db:
+        assert not jobs.slot(db)["run_id"]
+        gpu_plans.check_records(db)
+
+
+def test_t13_ordinary_retry_checks_current_purpose_without_changing_the_old_run(lab, monkeypatch):
+    from tests.test_gpu_planner import PROFILE, project_case, register_profile
+
+    p, row = project_case(lab, monkeypatch)
+    row["parameters"]["phase"] = "probe"
+    key = lab.pc.post(
+        "/projects/" + p["project_id"] + "/batches",
+        p["version"],
+        scope_hash=p["scope_hash"],
+        title="manual",
+        conditions=[row],
+    )["run_ids"][0]
+    lab.pc.post("/runs/" + key + "/cancel")
+    original = lab.pc.get("/runs/" + key)
+    p = lab.pc.view(p["project_id"])["project"]
+    profile = register_profile(lab, p, row, PROFILE | {"level": "L2", "report": "airm-training-v1"})
+    path = "/runs/" + key + "/retry"
+    data = {"project_version": p["version"], "plan_hash": original["plan_hash"]}
+    response = lab.pc.post(path, original["version"], code=422, **data)
+    assert response["code"] == "gpu_probe_reserved"
+    with lab.store.tx() as db:
+        assert db.execute("SELECT run_id, state FROM runs").fetchall() == [
+            {"run_id": key, "state": "cancelled"}
+        ]
+    lab.pc.post("/gpu-profiles/" + profile["profile_id"] + "/retire", profile["version"])
+    new = lab.pc.post(path, original["version"], code=201, **data)["run_ids"][0]
+    assert new != key and lab.pc.get("/runs/" + new)["retry_of"] == key
+
+
 def test_t07_t13_retiring_a_wrong_binding_restores_ordinary_training(lab, monkeypatch):
     from tests.test_gpu_planner import PROFILE, project_case, register_profile
 

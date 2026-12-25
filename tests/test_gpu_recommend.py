@@ -384,3 +384,63 @@ def test_t05_t06_t22_history_is_visible_without_authorizing_a_probe(
         with lab.store.tx() as db:
             assert not db.execute("SELECT 1 FROM runs").fetchone()
             assert not db.execute("SELECT 1 FROM gpu_plans").fetchone()
+
+
+def test_t07_t13_t22_reserved_probe_has_no_l1_choice_or_draft(lab, services, browser, monkeypatch):
+    from tests.test_gpu_planner import register_profile
+    from tests.test_gpu_plans import enable, example
+
+    p, row, _ = example(lab, monkeypatch)
+    pid = p["project_id"]
+    l1 = register_profile(lab, p, row, PROFILE | {"bindings": {"micro": "mb", "accum": "ga"}})
+    enable(lab)
+    with (
+        TestClient(build(Boundary(lab.store, services.origin)), base_url=services.origin) as api,
+        browser.new_context(
+            viewport={"width": 320, "height": 800},
+            has_touch=True,
+            is_mobile=True,
+            service_workers="block",
+        ) as ctx,
+    ):
+        page = ctx.new_page()
+        requests = []
+        intercept_gpu(page, services.origin, api, pid, requests)
+        enter(page, services, lab.mobile_secret, pid)
+        page.get_by_role("button", name="새 묶음").click()
+        page.get_by_label("mb", exact=True).select_option("4")
+        page.get_by_label("ga", exact=True).select_option("4")
+        phase = page.get_by_label("phase", exact=True)
+        page.get_by_text("GPU 설정 검토", exact=True).click()
+        page.get_by_role("combobox", name="프로필", exact=True).select_option(l1["profile_id"])
+        card = page.get_by_label("GPU 후보와 예산")
+        compute = page.get_by_role("button", name="추천 계산", exact=True)
+        compute.click()
+        expect(card).to_be_visible()
+        phase.select_option("probe")
+        expect(card).to_have_count(0)
+        alert = page.get_by_text("시험 목적 인자는 위임된 계획 안에서만 사용할 수 있습니다.")
+        draft = page.get_by_role("button", name="GPU 계획 초안 만들기")
+        preview = page.get_by_role("button", name="계획 미리보기")
+        for prepare in (False, True):
+            if prepare:
+                page.get_by_role("combobox", name="실행 방식", exact=True).select_option(
+                    "reproduce"
+                )
+                page.get_by_role("combobox", name="비교 기준", exact=True).select_option("")
+            with page.expect_response("**/gpu-preview") as reply:
+                (preview if prepare else compute).click()
+            assert reply.value.status == 422
+            expect(alert).to_be_visible()
+            expect(card).to_have_count(0)
+            expect(draft).to_have_count(0)
+        assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+        alert.screenshot(path=lab.path / "reserved-320.png")
+        phase.select_option("train")
+        preview.click()
+        expect(draft).to_be_enabled()
+        expect(alert).to_have_count(0)
+        assert len(requests) == 4 and all(r.endswith("/gpu-preview") for r in requests)
+        with lab.store.tx() as db:
+            assert not db.execute("SELECT 1 FROM gpu_plans").fetchone()
+            assert not db.execute("SELECT 1 FROM runs").fetchone()

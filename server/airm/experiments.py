@@ -17,7 +17,18 @@ from .common import Problem, Record, boot_id, decode, now, require, uid
 from .db import DB, all_rows, available, control, event, expect, one
 from .evidence import for_run
 from .files import beneath, read_fd, root_handle, stream_hash
-from .jobs import TERMINAL, Batch, add_batch, batch_summary, run_row, runtime, slot, submit, update
+from .jobs import (
+    TERMINAL,
+    Batch,
+    add_batch,
+    batch_summary,
+    check_training_purpose,
+    run_row,
+    runtime,
+    slot,
+    submit,
+    update,
+)
 from .results import compare
 
 router = APIRouter()
@@ -146,6 +157,7 @@ def retry(key: str, body: Retry, api: Api):
         )
         if r["state"] == "cancelled":
             require(a["role"] == "admin", "admin_only", 403)
+        check_training_purpose(db, p, gpu_profiles.revision(db, p, r["revision_id"]), r["plan"])
         return add_batch(
             db,
             p,

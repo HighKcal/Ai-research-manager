@@ -304,6 +304,23 @@ def is_probe(db: DB, key: str) -> bool:
     )
 
 
+def check_training_purpose(db: DB, p: Record, revision: Record, plan: Record):
+    """An ordinary request cannot claim an active probe, even through another profile."""
+    # The pinned adapter has its own fixed flag in either form, even
+    # without a profile. Other scripts keep their ordinary arguments.
+    entry = "code/" + p["spec"]["entry"]
+    if revision["manifest"]["files"].get(entry) == gpu_reports.ENTRY_HASH:
+        check_probe_flag(plan["argv"][3:], "--phase", "probe")
+    if p["spec"].get("research"):
+        for profile in all_rows(
+            db,
+            "SELECT spec_json FROM gpu_profiles WHERE project_id=? AND revision_id=? AND retired_at IS NULL",
+            p["project_id"],
+            revision["revision_id"],
+        ):
+            regular_purpose(p["spec"]["research"]["arguments"], plan, profile["spec"])
+
+
 def submit(
     db: DB,
     project_id: str,
@@ -326,19 +343,7 @@ def submit(
             project_id,
         )
         plan = plan_for(p, revision, c, env)
-        # The pinned adapter has its own fixed flag in either form, even
-        # without a profile. Other scripts keep their ordinary arguments.
-        entry = "code/" + p["spec"]["entry"]
-        if revision["manifest"]["files"].get(entry) == gpu_reports.ENTRY_HASH:
-            check_probe_flag(plan["argv"][3:], "--phase", "probe")
-        if p["spec"].get("research"):
-            for profile in all_rows(
-                db,
-                "SELECT spec_json FROM gpu_profiles WHERE project_id=? AND revision_id=? AND retired_at IS NULL",
-                project_id,
-                c.revision_id,
-            ):
-                regular_purpose(p["spec"]["research"]["arguments"], plan, profile["spec"])
+        check_training_purpose(db, p, revision, plan)
         if isinstance(c.baseline, int):
             require(1 <= c.baseline <= len(ids), "invalid_baseline")
             baseline = ids[c.baseline - 1]
