@@ -1,8 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { memory } from "./GpuObservation";
 import { AdviceRecord, GpuConsultation } from "./GpuConsultation";
 import {
   adviceLink,
+  selectCandidate,
+  validMargin,
+  type BatchReview,
   permittedPairs,
   grade,
   initialBudget,
@@ -10,7 +13,7 @@ import {
   canDraft,
 } from "./gpu";
 import type { Candidate, Choice, Policy, Preview, Selection } from "./gpu";
-import type { Comparison, Condition, Workspace } from "./types";
+import type { Comparison, Condition, Read, Workspace } from "./types";
 import { api, currentRead, Fault, explain } from "./network";
 import { short, time } from "./ui";
 
@@ -347,6 +350,9 @@ export function GpuAdvisor({
   row,
   selected,
   apply,
+  share,
+  observe,
+  floor,
   mode,
   changeMode,
   prior,
@@ -361,6 +367,9 @@ export function GpuAdvisor({
   done: () => void;
   row: Condition;
   selected?: Selection;
+  observe: (view: Read) => void;
+  floor: number;
+  share?: (row: Condition, review: BatchReview) => () => void;
   apply: (row: Condition, decision?: Selection) => void;
 }) {
   const p = w.snap.project!;
@@ -395,13 +404,14 @@ export function GpuAdvisor({
   const [attachment, attach] = useState<string>();
   const optional = p.spec.simulation && mode !== "reproduce";
   const advice = optional && consult;
+  const margin = /^\d+$/.test(space) ? Number(space) : Number.NaN;
   const local = planPolicy(
     mode,
     {
       allow: ["micro_accum_pair"],
       pairs: permittedPairs(pairs, allowed),
       independent: locked,
-      headroom_mib: Number(space),
+      headroom_mib: margin,
     },
     limits,
   );
@@ -443,11 +453,19 @@ export function GpuAdvisor({
     issue("");
   }, [stamp]);
   const preview =
-    result?.stamp === stamp &&
-    currentRead(result.data, w.snap, w.snap.as_of_seq)
+    result?.stamp === stamp && currentRead(result.data, w.snap, floor)
       ? result.data
       : undefined;
   const linked = adviceLink(preview, attachment);
+  const profileId = profile?.profile_id;
+  useLayoutEffect(() => {
+    if (share && preview && profileId && !selected && !planning)
+      return share(row, {
+        view: preview,
+        profile_id: profileId,
+        ...adviceLink(preview, attachment),
+      });
+  }, [share, preview, profileId, selected, planning, row, attachment]);
   const canAdjust =
     preview?.budget.source === "simulated" &&
     preview.level === "L3" &&
@@ -480,6 +498,7 @@ export function GpuAdvisor({
         data.profile_hash !== (profile?.profile_hash ?? null)
       )
         throw new Fault(409, "stale");
+      observe(data);
       show({ data, stamp, serial: ++previewNumber.current });
     } catch (e) {
       if (!controller.signal.aborted) {
@@ -584,9 +603,16 @@ export function GpuAdvisor({
             type="text"
             inputMode="numeric"
             value={space}
+            aria-invalid={!validMargin(margin)}
             onChange={(e) => headroom(e.target.value)}
           />
         </label>
+        {!validMargin(margin) && (
+          <small role="alert">
+            추천을 계산하려면 남길 여유를 0~2,147,483,648 사이의 정수로
+            입력하세요.
+          </small>
+        )}
       </div>
       {available && (
         <label>
@@ -764,14 +790,14 @@ export function GpuAdvisor({
                             !canAdjust ||
                             allowed.length < 2 ||
                             !(Number(limits.probes) > 0) ||
-                            !(Number(space) > 0)
+                            !(margin > 0)
                           }
                         >
                           여유 부족 시 배치 축소
                         </option>
                         <option
                           value="save_and_exit"
-                          disabled={!canAdjust || !(Number(space) > 0)}
+                          disabled={!canAdjust || !(margin > 0)}
                         >
                           여유 부족 시 저장 후 한 번 재개
                         </option>
@@ -895,13 +921,7 @@ export function GpuAdvisor({
       )}
       <button
         type="button"
-        disabled={
-          pending ||
-          w.busy ||
-          !policy ||
-          !/^\d+$/.test(space) ||
-          (planning && !allowedPlan)
-        }
+        disabled={pending || w.busy || !policy || (planning && !allowedPlan)}
         onClick={() => void calculate()}
       >
         {pending ? "확인 중…" : planning ? "계획 미리보기" : "추천 계산"}
@@ -955,15 +975,18 @@ export function GpuAdvisor({
                   disabled={!c.eligible || !profile || w.busy}
                   onClick={() => {
                     if (profile && !document.hidden && navigator.onLine)
-                      apply(c.condition, {
-                        version: p.version,
-                        profile_id: profile.profile_id,
-                        original_condition: row,
-                        selected_candidate_id: c.candidate_id,
-                        preview_hash: preview.preview_hash,
-                        ...linked,
-                        policy,
-                      });
+                      apply(
+                        c.condition,
+                        selectCandidate(
+                          row,
+                          {
+                            view: preview,
+                            profile_id: profile.profile_id,
+                            ...linked,
+                          },
+                          c,
+                        ),
+                      );
                   }}
                 >
                   {c.pair.join(" × ")} 선택

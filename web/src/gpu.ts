@@ -1,3 +1,4 @@
+import { currentRead } from "./network";
 import type { Condition, Read } from "./types";
 export type Pair = [number, number];
 export type Profile = {
@@ -200,6 +201,88 @@ export type Selection = {
   selected_candidate_id: string;
   policy: Policy;
 };
+export type BatchReview = {
+  view: Preview;
+  profile_id: string;
+  advice_hash?: string;
+};
+
+export function selectCandidate(
+  original_condition: Condition,
+  { view, profile_id, advice_hash }: BatchReview,
+  item: Candidate,
+): Selection {
+  return {
+    version: view.project_version,
+    profile_id,
+    original_condition,
+    preview_hash: view.preview_hash,
+    selected_candidate_id: item.candidate_id,
+    policy: view.policy,
+    ...adviceLink(view, advice_hash),
+  };
+}
+
+// A snapshot belongs to the exact edited row. A clone, an edited condition
+// and a later project generation all need their own calculation.
+export function commonChoices(
+  rows: Condition[],
+  reviews: ReadonlyMap<Condition, BatchReview>,
+  latest: Read,
+  version: number,
+) {
+  const groups = new Map<Condition, BatchReview>();
+  let sequence: number | undefined;
+  for (const row of rows) {
+    if (row.device !== "gpu") continue;
+    const review = reviews.get(row);
+    if (!review) return;
+    const { view } = review;
+    sequence ??= view.as_of_seq;
+    if (
+      view.as_of_seq !== sequence ||
+      view.policy.mode !== "recommend" ||
+      !view.profile_hash ||
+      view.project_version !== version ||
+      !currentRead(view, latest, latest.as_of_seq)
+    )
+      return;
+    groups.set(row, review);
+  }
+  if (groups.size < 2) return;
+  const first = groups.values().next().value!;
+  const choices = [];
+  for (const { pair } of first.view.candidates) {
+    const [mb, ga] = pair;
+    const matches = ([m, g]: Pair) => m === mb && g === ga;
+    const selected = new Map<Condition, Selection>();
+    const replacements = new Map<Condition, Condition>();
+    let unanimous = true;
+    for (const [row, review] of groups) {
+      const { view } = review;
+      const item = view.candidates.find((c) => matches(c.pair));
+      if (
+        !item?.eligible ||
+        !view.policy.pairs.some(matches) ||
+        item.condition.device !== "gpu" ||
+        item.condition.revision_id !== row.revision_id
+      )
+        break;
+      unanimous &&= item.candidate_id === view.recommended_id;
+      replacements.set(row, item.condition);
+      selected.set(item.condition, selectCandidate(row, review, item));
+    }
+    if (selected.size === groups.size)
+      choices.push({
+        pair,
+        unanimous,
+        rows: rows.map((row) => replacements.get(row) ?? row),
+        selected,
+      });
+  }
+  return choices;
+}
+
 export type Choice = {
   profile_id: string;
   requested: Condition;
@@ -254,6 +337,8 @@ export const initialBudget = {
   goal: "throughput" as "throughput" | "memory",
 };
 export type BudgetInput = typeof initialBudget;
+export const validMargin = (mib: number) =>
+  Number.isInteger(mib) && mib >= 0 && mib <= 2 ** 31;
 export function planPolicy(
   mode: Policy["mode"],
   base: Pick<Policy, "allow" | "pairs" | "headroom_mib" | "independent">,
@@ -261,12 +346,7 @@ export function planPolicy(
 ): Policy | undefined {
   const integer = (s: string, min: number, max: number) =>
     /^\d+$/.test(s) && Number(s) >= min && Number(s) <= max;
-  if (
-    !Number.isInteger(base.headroom_mib) ||
-    base.headroom_mib < 0 ||
-    base.headroom_mib > 2 ** 31
-  )
-    return;
+  if (!validMargin(base.headroom_mib)) return;
   if (mode === "recommend") return { ...base, mode };
   if (!integer(limits.valid, 1, 604800)) return;
   const valid_for_s = Number(limits.valid);

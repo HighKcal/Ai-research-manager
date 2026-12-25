@@ -1,9 +1,12 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
+import { currentRead } from "./network";
 import { Applied, GpuAdvisor } from "./GpuAdvisor";
 import {
   finalRun,
   activeChoice,
   choicePayload,
+  commonChoices,
+  type BatchReview,
   type Selection,
   isProbe,
   type Policy,
@@ -12,6 +15,7 @@ import { Check, Copy, Plus, Trash2 } from "lucide-react";
 import type {
   Condition,
   DeviceKind,
+  Read,
   ResearchOptions,
   Specification,
   Workspace,
@@ -269,6 +273,41 @@ export function BatchEditor({
   }
   const [confirmed, review] = useState<number>();
   const [selected, select] = useState(new Map<Condition, Selection>());
+  const [reviews, setReviews] = useState(new Map<Condition, BatchReview>());
+  // Removing or changing the newest row must not revive older previews.
+  const [latestReview, mark] = useState<Read>();
+  const observe = useCallback(
+    ({ generation, as_of_seq, server_time }: Read) => {
+      mark((old) =>
+        old?.generation === generation && old.as_of_seq >= as_of_seq
+          ? old
+          : { generation, as_of_seq, server_time },
+      );
+    },
+    [],
+  );
+  const latest =
+    latestReview && currentRead(latestReview, w.snap, w.snap.as_of_seq)
+      ? latestReview
+      : w.snap;
+  const share = useCallback((row: Condition, item: BatchReview) => {
+    setReviews((old) => new Map(old).set(row, item));
+    return () =>
+      setReviews((old) => {
+        if (old.get(row) !== item) return old;
+        const next = new Map(old);
+        next.delete(row);
+        return next;
+      });
+  }, []);
+  const together =
+    research &&
+    !delegated &&
+    !selected.size &&
+    rows.filter((r) => r.device === "gpu").length > 1;
+  const common = together
+    ? commonChoices(rows, reviews, latest, p.version)
+    : undefined;
   const choicesValid = rows.every((r) => {
     const choice = selected.get(r);
     return (
@@ -647,6 +686,9 @@ export function BatchEditor({
               w={w}
               row={r}
               selected={selected.get(r)}
+              share={together ? share : undefined}
+              observe={observe}
+              floor={latest.as_of_seq}
               mode={mode}
               changeMode={setMode}
               prior={
@@ -744,6 +786,58 @@ export function BatchEditor({
           )}
         </section>
       ))}
+      {together && (
+        <section className="panel stack" aria-label="GPU 조건 공통 조합">
+          <h3>GPU 조건 공통 조합</h3>
+          {!common ? (
+            <p>
+              각 GPU 조건의 추천을 계산하면 함께 허용한 조합을 확인할 수
+              있습니다.
+            </p>
+          ) : !common.length ? (
+            <p>
+              공통으로 허용된 조합이 없습니다. 조건별 잠금과 예산을 확인하세요.
+            </p>
+          ) : (
+            <>
+              <p>
+                전체 GPU 조건의 마이크로배치와 누적 횟수를 맞춥니다. 그 밖의
+                설정은 각 조건에 유지됩니다. 다음 화면에서 차이와 명령을 확인한
+                뒤 등록하세요.
+              </p>
+              {common.map((option) => (
+                <div className="spread" key={option.pair.join("×")}>
+                  <small>
+                    {option.unanimous
+                      ? "모든 조건에서 추천"
+                      : "모든 조건에서 허용"}
+                  </small>
+                  <button
+                    type="button"
+                    disabled={
+                      w.busy || rows.some((r) => missingArguments(r).length > 0)
+                    }
+                    onClick={(e) => {
+                      if (
+                        w.busy ||
+                        document.hidden ||
+                        !navigator.onLine ||
+                        !e.currentTarget.form?.reportValidity()
+                      )
+                        return;
+                      select(option.selected);
+                      set(option.rows);
+                      review(p.version);
+                    }}
+                  >
+                    {option.pair.join(" × ")}로 맞추고 명령 확인
+                  </button>
+                </div>
+              ))}
+            </>
+          )}
+        </section>
+      )}
       {delegated && (
         <div className="alert">
           GPU 계획을 작성하고 있습니다. 실험 등록은 초안을 수락한 뒤에

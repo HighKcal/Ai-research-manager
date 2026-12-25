@@ -1,5 +1,14 @@
 import { expect, test } from "vitest";
-import { choicePayload, grade, activeChoice, permittedPairs } from "../src/gpu";
+import {
+  choicePayload,
+  grade,
+  activeChoice,
+  permittedPairs,
+  commonChoices,
+  type BatchReview,
+  type Preview,
+  type Pair,
+} from "../src/gpu";
 import type { Selection } from "../src/gpu";
 import type { Condition } from "../src/types";
 
@@ -288,4 +297,138 @@ test("an opt-in reference is bound to a verified result on the current preview",
       new Map([[changed, { ...picked, ...adviceLink(view, hash) }]]),
     ),
   ).toMatchObject({ gpu_choices: [{ advice_hash: hash }] });
+});
+
+test("shared recommendations intersect only fresh, explicitly allowed GPU pairs and preserve CPU rows", () => {
+  const a: Condition = { ...original, device: "gpu", revision_id: "r1" };
+  const b: Condition = { ...a, seed: "42" };
+  const cpu: Condition = { ...a, device: "cpu" };
+  const rows = [a, cpu, b];
+  const now = { as_of_seq: 6, generation: "g", server_time: 100 };
+  const review = (row: Condition, id: string, pairs: Pair[]): BatchReview => ({
+    profile_id: id,
+    view: {
+      ...now,
+      profile_hash: id + "h",
+      project_version: 4,
+      level: "L1",
+      preview_hash: "preview" + id,
+      policy: {
+        mode: "recommend",
+        pairs,
+        allow: ["micro_accum_pair"],
+        independent: [],
+        headroom_mib: 768,
+      },
+      requested: row,
+      locked: ["seed"],
+      argv: [],
+      warnings: [],
+      observed_at: 100,
+      budget: {
+        free_b: 6000,
+        minimum_b: 0,
+        headroom_b: 768,
+        limit_b: null,
+        capacity_b: 5232,
+        source: "simulated",
+        availability: "available",
+      },
+      host: { ram_b: null, disk_b: null, ancestors_checked: false },
+      static: { source: "estimated", locations: [] },
+      recommended_id: id + "2",
+      candidates: pairs.map(([mb, ga]) => ({
+        pair: [mb, ga],
+        eligible: true,
+        candidate_id: id + mb,
+        condition: { ...row, parameters: { ...row.parameters, mb, ga } },
+        differences: {},
+        reason: "estimate_only",
+        memory: { state_b: 4, floor_b: 4, logits_b: null, activation_b: null },
+        prediction: {
+          ids: [],
+          observation_ids: [],
+          observed_lower_b: null,
+          upper_b: null,
+          reusable: false,
+          throughput: null,
+          range: null,
+        },
+      })),
+    },
+  });
+  const first = review(a, "a", [
+    [1, 16],
+    [2, 8],
+    [4, 4],
+  ]);
+  const second = {
+    ...review(b, "b", [
+      [4, 4],
+      [2, 8],
+    ]),
+    advice_hash: "b".repeat(64),
+  };
+  second.view.policy.advice = "agent";
+  second.view.requested = b;
+  second.view.advisory = {
+    state: "verified",
+    input_hash: "input",
+    result_hash: second.advice_hash,
+    summary: {
+      preview_hash: second.view.preview_hash,
+      revision_id: b.revision_id,
+    },
+    result: { input_hash: "input", revision_id: b.revision_id },
+  } as Preview["advisory"];
+  second.view.candidates[0].eligible = false;
+  const views = new Map([
+    [a, first],
+    [b, second],
+  ]);
+  const options = commonChoices(rows, views, now, 4)!;
+  expect(options.map((x) => x.pair)).toEqual([[2, 8]]);
+  expect(options[0].unanimous).toBe(true);
+  expect(options[0].rows[1]).toBe(cpu);
+  expect(options[0].rows.map((r) => r.seed)).toEqual([
+    a.seed,
+    cpu.seed,
+    b.seed,
+  ]);
+  const { gpu_choices } = choicePayload(options[0].rows, options[0].selected);
+  expect(gpu_choices).toMatchObject([
+    {
+      position: 1,
+      profile_id: "a",
+      selected_candidate_id: "a2",
+      original_condition: a,
+    },
+    {
+      position: 3,
+      profile_id: "b",
+      selected_candidate_id: "b2",
+      original_condition: b,
+      advice_hash: "b".repeat(64),
+    },
+  ]);
+  expect(gpu_choices![0]).not.toHaveProperty("advice_hash");
+  expect(a.parameters.mb).toBe(4);
+  expect(commonChoices([a, b], views, now, 5)).toBeUndefined();
+  expect(commonChoices([a, { ...b }], views, now, 4)).toBeUndefined();
+  expect(
+    commonChoices(rows, views, { ...now, as_of_seq: 7 }, 4),
+  ).toBeUndefined();
+  expect(
+    commonChoices(rows, views, { ...now, generation: "other" }, 4),
+  ).toBeUndefined();
+  // A newer preview can arrive before the regular workspace poll.
+  second.view.as_of_seq = 7;
+  expect(commonChoices(rows, views, now, 4)).toBeUndefined();
+  expect(commonChoices([b, cpu, a], views, now, 4)).toBeUndefined();
+  first.view.as_of_seq = 7;
+  expect(commonChoices(rows, views, now, 4)).toHaveLength(1);
+  second.view.policy.pairs = [[4, 4]];
+  expect(commonChoices(rows, views, now, 4)).toEqual([]);
+  second.view.policy.mode = "auto";
+  expect(commonChoices(rows, views, now, 4)).toBeUndefined();
 });

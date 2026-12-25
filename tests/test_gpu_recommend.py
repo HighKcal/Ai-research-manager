@@ -1,5 +1,6 @@
 """Real web editor and receipt writes. GPU reads are intercepted in-process."""
 
+import pytest
 from fastapi.testclient import TestClient
 from playwright.sync_api import expect
 from test_browser import sign_in
@@ -11,7 +12,16 @@ from tests.test_gpu_planner import PROFILE, project_case
 
 
 def intercept_gpu(
-    page, origin, api, pid, requests, *, lose_accept=False, consult=False, lose_task=False
+    page,
+    origin,
+    api,
+    pid,
+    requests,
+    *,
+    lose_accept=False,
+    consult=False,
+    lose_task=False,
+    hold_first=None,
 ):
     def route_gpu(route):
         request = route.request
@@ -24,6 +34,10 @@ def intercept_gpu(
             if k in ("origin", "cookie", "x-csrf-token", "content-type")
         }
         reply = api.post(path, content=request.post_data_buffer, headers=headers)
+        if hold_first is not None and not hold_first and path.endswith("/gpu-preview"):
+            assert reply.status_code == 200
+            hold_first.append((route, reply.json()))
+            return
         if (lose_accept and path.endswith("/accept")) or (lose_task and path.endswith("/tasks")):
             assert reply.status_code == 202
             route.abort("failed")
@@ -115,3 +129,195 @@ def test_t07_t22_gpu_choice_scope_and_editing(lab, services, browser, monkeypatc
                     page.locator(".run-row").first.click()
                     expect(page.get_by_text("추천 선택 근거", exact=True)).to_be_visible()
                     assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+
+
+def test_t07_t08_t22_common_pair_uses_every_current_gpu_row(lab, services, browser, monkeypatch):
+    from tests.test_gpu_planner import register_profile
+
+    p, row = project_case(lab, monkeypatch)
+    register_profile(lab, p, row)
+    pid = p["project_id"]
+    with (
+        TestClient(build(Boundary(lab.store, services.origin)), base_url=services.origin) as api,
+        browser.new_context(
+            viewport={"width": 320, "height": 800},
+            has_touch=True,
+            is_mobile=True,
+            service_workers="block",
+        ) as ctx,
+    ):
+        page = ctx.new_page()
+        requests = []
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        intercept_gpu(page, services.origin, api, pid, requests)
+        enter(page, services, lab.mobile_secret, pid)
+
+        def button(label):
+            return page.get_by_role("button", name=label, exact=True)
+
+        button("새 묶음").click()
+        page.get_by_label("묶음 이름").fill("controlled comparison")
+        page.get_by_label("mb", exact=True).select_option("4")
+        page.get_by_label("ga", exact=True).select_option("4")
+        page.get_by_label("시드", exact=True).fill("18446744073709551615")
+        button("복제").click()
+        page.get_by_label("lr", exact=True).last.fill("0.001")
+        for i in range(2):
+            page.get_by_text("GPU 설정 검토", exact=True).nth(i).click()
+            page.get_by_label("8×2", exact=True).nth(i).uncheck()
+            page.get_by_label(["1×16", "4×4"][i], exact=True).nth(i).uncheck()
+        panel = page.get_by_role("region", name="GPU 조건 공통 조합", exact=True)
+        lock = button("2 × 8로 맞추고 명령 확인")
+        button("추천 계산").first.click()
+        expect(page.get_by_label("GPU 후보와 예산")).to_have_count(1)
+        expect(lock).to_have_count(0)
+        button("추천 계산").last.click()
+        expect(page.get_by_label("GPU 후보와 예산")).to_have_count(2)
+        expect(panel).to_be_visible()
+        expect(panel.get_by_role("button")).to_have_count(1)
+        expect(lock).to_be_enabled()
+        margin = page.get_by_label("남길 여유 (MiB)", exact=True).last
+        for invalid, valid in (("7.68e2", "0"), ("", "768")):
+            margin.fill(invalid)
+            expect(button("추천 계산").last).to_be_disabled()
+            expect(lock).to_have_count(0)
+            expect(page.get_by_label("GPU 후보와 예산")).to_have_count(1)
+            expect(button("순서와 명령 확인")).to_be_enabled()
+            margin.fill(valid)
+            expect(lock).to_have_count(0)
+            button("추천 계산").last.click()
+            expect(lock).to_be_enabled()
+        page.get_by_label("2×8", exact=True).last.uncheck()
+        expect(lock).to_have_count(0)
+        button("추천 계산").last.click()
+        expect(panel).to_contain_text("공통으로 허용된 조합이 없습니다")
+        page.get_by_label("2×8", exact=True).last.check()
+        button("추천 계산").last.click()
+        expect(lock).to_be_enabled()
+        page.get_by_label("tag", exact=True).last.fill("  preserve  ")
+        expect(lock).to_have_count(0)
+        button("추천 계산").last.click()
+        expect(lock).to_be_enabled()
+        panel.screenshot(path=lab.path / "common-320.png")
+        assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+        lock.click()
+        expect(page.get_by_text("추천 적용됨", exact=True)).to_have_count(2)
+        assert not any(x.endswith("/batches") for x in requests)
+        button("2건 등록").evaluate("b=>{b.click();b.click()}")
+        expect(page.locator(".run-row")).to_have_count(2)
+        assert sum(x.endswith("/batches") for x in requests) == 1 and not errors
+        with lab.store.tx() as db:
+            runs = db.execute("SELECT run_id,plan_json FROM runs ORDER BY position").fetchall()
+            assert len(runs) == 2 and not db.execute("SELECT 1 FROM gpu_plans").fetchone()
+            for index, run in enumerate(runs):
+                params = run["plan"]["parameters"]
+                assert [params["mb"], params["ga"]] == [2, 8]
+                assert str(run["plan"]["seed"]) == "18446744073709551615"
+                assert params["lr"] == ["0.01", "0.001"][index]
+                assert params["tag"] == [" keep me ", "  preserve  "][index]
+                choice = db.execute(
+                    "SELECT requested_json,basis_json FROM gpu_choices WHERE run_id=?",
+                    (run["run_id"],),
+                ).fetchone()
+                assert choice["requested"]["parameters"]["mb"] == 4
+                assert choice["basis"]["selected"]["pair"] == [2, 8]
+
+
+def confirm_newest_choice(lab, page, newest, earlier, latest, requests):
+    route, data = earlier
+    assert data["generation"] == latest["generation"] and data["as_of_seq"] < latest["as_of_seq"]
+    newest.get_by_role("button", name="2 × 8 선택", exact=True).click()
+    expect(page.get_by_text("추천 적용됨", exact=True)).to_have_count(1)
+    route.fulfill(json=data, status=200)
+    expect(page.get_by_role("button", name="추천 계산", exact=True)).to_have_count(2)
+    expect(page.get_by_label("GPU 후보와 예산")).to_have_count(0)
+    page.get_by_role("button", name="순서와 명령 확인", exact=True).click()
+    expect(page.get_by_text("추천 적용됨", exact=True)).to_have_count(1)
+    assert all(p.endswith("/gpu-preview") for p in requests)
+    page.get_by_role("button", name="3건 등록", exact=True).click()
+    expect(page.locator(".run-row")).to_have_count(3)
+    assert sum(p.endswith("/batches") for p in requests) == 1
+    with lab.store.tx() as db:
+        runs = db.execute("SELECT run_id,plan_json FROM runs ORDER BY position").fetchall()
+        assert [r["plan"]["parameters"]["mb"] for r in runs] == [4, 4, 2]
+        assert [r["plan"]["parameters"]["ga"] for r in runs] == [4, 4, 8]
+        choices = db.execute("SELECT run_id,preview_hash FROM gpu_choices").fetchall()
+        assert choices == [{"run_id": runs[2]["run_id"], "preview_hash": latest["preview_hash"]}]
+
+
+@pytest.mark.parametrize("action", ["cpu", "remove", "late"])
+def test_t07_t22_a_newer_preview_survives_row_changes_and_late_replies(
+    lab, services, browser, monkeypatch, action
+):
+    from tests.test_gpu_planner import register_profile
+
+    p, row = project_case(lab, monkeypatch)
+    register_profile(lab, p, row)
+    pid = p["project_id"]
+    with (
+        TestClient(build(Boundary(lab.store, services.origin)), base_url=services.origin) as api,
+        browser.new_context(
+            viewport={"width": 1280, "height": 850}, service_workers="block"
+        ) as ctx,
+    ):
+        page = ctx.new_page()
+        requests = []
+        held = [] if action == "late" else None
+        intercept_gpu(page, services.origin, api, pid, requests, hold_first=held)
+        enter(page, services, lab.mobile_secret, pid)
+        page.get_by_role("button", name="새 묶음").click()
+        page.get_by_label("묶음 이름").fill("concurrent reviews")
+        page.get_by_label("mb", exact=True).select_option("4")
+        page.get_by_label("ga", exact=True).select_option("4")
+        for _ in range(2):
+            page.get_by_role("button", name="복제", exact=True).first.click()
+        for i in range(3):
+            page.get_by_text("GPU 설정 검토", exact=True).nth(i).click()
+        compute = page.get_by_role("button", name="추천 계산", exact=True)
+        choices = page.get_by_role("region", name="GPU 조건 공통 조합", exact=True).get_by_role(
+            "button"
+        )
+        if held is not None:
+            compute.first.click()
+            expect(compute).to_have_count(2)
+            compute.first.click()
+            expect(page.get_by_label("GPU 후보와 예산")).to_have_count(1)
+            assert len(held) == 1
+        else:
+            for i in range(2):
+                compute.nth(i).click()
+                expect(page.get_by_label("GPU 후보와 예산")).to_have_count(i + 1)
+        # Another device writes between two preview reads. Hold the regular
+        # poll so the third preview knows more than the snapshot.
+        pending = []
+        page.route("**/changes?*", lambda route: pending.append(route))
+        lab.pc.post("/gpu-control", enabled=True)
+        with page.expect_response(lambda r: r.url.endswith("/gpu-preview")) as received:
+            compute.last.click()
+        assert received.value.status == 200
+        newest = (
+            page.locator("section.panel")
+            .filter(has=page.get_by_role("button", name="조건 3 삭제"))
+            .get_by_label("GPU 후보와 예산")
+        )
+        expect(newest).to_be_visible()
+        expect(choices).to_have_count(0)
+        if held is not None:
+            confirm_newest_choice(lab, page, newest, held[0], received.value.json(), requests)
+        else:
+            if action == "remove":
+                page.get_by_role("button", name="조건 3 삭제").click()
+            else:
+                page.get_by_role("combobox", name="장치", exact=True).last.select_option("cpu")
+            expect(compute).to_have_count(2)
+            assert choices.count() == 0
+            expect(page.get_by_label("GPU 후보와 예산")).to_have_count(0)
+            for i in range(2):
+                compute.nth(i).click()
+                expect(page.get_by_label("GPU 후보와 예산")).to_have_count(i + 1)
+            expect(choices.first).to_be_enabled()
+            assert all(p.endswith("/gpu-preview") for p in requests)
+        page.unroute("**/changes?*")
+        for route in pending:
+            route.continue_()
