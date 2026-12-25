@@ -727,3 +727,284 @@ def test_t07_duplicate_choice_and_revalidation_outside_write(lab, monkeypatch):
         url, p["version"], **args, gpu_choices=[entry, entry | {"position": 2}], code=201
     )
     assert checked == [row["revision_id"]]
+
+
+def test_t06_t15_calibration_uses_only_independent_frozen_predictions():
+    from airm.gpu_planner import predict
+    from airm.gpu_profiles import historical
+
+    def record(key, peak, upper, fault=None):
+        return historical(
+            {
+                "run_id": key,
+                "purpose": "train",
+                "source": "measured",
+                "quality": "complete",
+                "state": "failed" if fault else "succeeded",
+                "verdict": "failed" if fault else "completed",
+                "collection": "valid",
+                "metrics": {"source": "measured"},
+                "run_peak_b": (peak - 5) * MIB,
+                "selection": {"prediction": {"upper_b": upper * MIB if upper else None}},
+                "details": {
+                    "failure": {"class": fault} if fault else None,
+                    "report": {
+                        "status": "failed" if fault else "verified",
+                        "reserved_b": peak * MIB,
+                    },
+                },
+            }
+        )
+
+    a = record("a", 5300, 5000)
+    b = record("b", 4600, 4700)
+    c = record("c", 4500, None)
+    oom = record("oom", 3000, 2000, "cuda_oom_confirmed")
+    host = record("host", 4000, 6000, "host_oom")
+    trial = a | {"purpose": "probe", "run_id": "probe"}
+    mock = a | {"source": "simulated", "run_id": "simulation"}
+    manual = {
+        "peak_b": 7000 * MIB,
+        "valid": False,
+        "source": "measured",
+        "run_id": "manual",
+        "purpose": "manual",
+    }
+    data = predict(0, [a, b, oom, a, c, host, mock, trial, manual])
+    assert data["calibration"] == {
+        "run_ids": ["a", "b", "oom", "c", "host"],
+        "verified": 3,
+        "comparisons": 2,
+        "underestimates": 1,
+        "confirmed_oom": 1,
+        "median_absolute_error_b": 200 * MIB,
+        "max_excess_b": 300 * MIB,
+    }
+    assert data["upper_b"] == 5830 * MIB and not data["reusable"]
+    assert data["observed_lower_b"] == 7000 * MIB
+    assert "calibration" not in predict(0, [trial, mock, manual])
+    empty = predict(0, [c, oom])["calibration"]
+    assert empty["comparisons"] == 0 and empty["max_excess_b"] is None
+    assert empty["median_absolute_error_b"] is None
+    perfect = predict(0, [record("equal", 4000, 4000)])["calibration"]
+    assert perfect["max_excess_b"] == perfect["median_absolute_error_b"] == 0
+    recent = predict(0, [a | {"run_id": str(i)} for i in range(20)] + [oom])
+    assert len(recent["calibration"]["run_ids"]) == 20
+    assert recent["calibration"]["confirmed_oom"] == 0
+
+
+def calibration_case(lab, monkeypatch, *, kernels=True, tensors=None):
+    """Synthetic records at the history boundary. No device reads, launches or trained models."""
+    from airm import gpu_profiles
+    from airm.common import decode
+    from tests.test_gpu_plans import AUTO, ROOT, example
+
+    shape = decode((ROOT / "profile.example.json").read_bytes())["shape"]
+    if kernels:
+        shape["kernel_bucket"] = "reference_fp32"
+    if tensors:
+        shape["tensors"] = tensors
+    p, row, profile = example(lab, monkeypatch, props={"shape": shape})
+    row = row | {"seed": 42}  # Match the editor's JSON number, not a string seed.
+    monkeypatch.setattr(devices, "probe", lambda *args, **kw: IDLE.copy())
+    prior = preview(lab, p, row, profile, AUTO)
+    keys = {c["pair"][0]: c["history_key"] for c in prior["candidates"]}
+    history = {
+        keys[m]: [
+            {
+                "run_id": str(m) * 32,
+                "purpose": "train",
+                "source": "measured",
+                "valid": True,
+                "peak_b": peak * MIB,
+                "reserved_b": (peak - 8) * MIB,
+                "upper_b": (peak + 32) * MIB,
+                "throughput": 10.5,
+            }
+        ]
+        for m, peak in [(1, 2048), (4, 2816)]
+    }
+    monkeypatch.setattr(
+        gpu_profiles,
+        "observations",
+        lambda db, ctx, gpu, keys: {
+            k: v
+            for k, v in history.items()
+            if k in keys and gpu.get("source", "measured") == "measured"
+        },
+    )
+    return p, row, profile, keys, history, prior
+
+
+def test_t05_t06_t11_interpolation_is_probe_guidance_only(lab, monkeypatch):
+    from airm import gpu_advice, gpu_selection
+    from tests.test_gpu_plans import AUTO
+
+    p, row, profile, keys, history, prior = calibration_case(lab, monkeypatch)
+    view = preview(lab, p, row, profile, AUTO)
+    assert view["preview_hash"] == prior["preview_hash"]
+    one, mid, four = view["candidates"]
+    assert "probe_estimate" not in one and "probe_estimate" not in four
+    assert mid["probe_estimate"] == {
+        "peak_b": 2304 * MIB,
+        "points": [
+            {"micro": 1, "peak_b": 2048 * MIB, "run_id": "1" * 32},
+            {"micro": 4, "peak_b": 2816 * MIB, "run_id": "4" * 32},
+        ],
+    }
+    assert not mid["prediction"]["reusable"] and mid["prediction"]["upper_b"] is None
+    assert gpu_selection.needed(mid) == mid["memory"]["floor_b"] < 2304 * MIB
+    assert one["prediction"]["calibration"]["comparisons"] == 1
+    assert all(
+        "probe_estimate" not in c and "calibration" not in c
+        for c in gpu_advice.summary(view)["candidates"]
+    )
+    assert all(
+        "probe_estimate" not in c
+        for c in preview(lab, p, row | {"seed": "43"}, profile, AUTO)["candidates"]
+    )
+    for altered in (
+        {"valid": False},
+        {"peak_b": 4096 * MIB, "upper_b": 5000 * MIB},
+        {"upper_b": 2000 * MIB},
+        {"source": "simulated"},
+    ):
+        old = history[keys[1]][0]
+        history[keys[1]][0] = old | altered
+        assert "probe_estimate" not in preview(lab, p, row, profile, AUTO)["candidates"][1]
+        history[keys[1]][0] = old
+    with lab.store.tx() as db:
+        for table in ("runs", "gpu_plans", "gpu_attempts", "gpu_choices"):
+            assert not db.execute(f"SELECT 1 FROM {table}").fetchone()
+
+
+def test_t05_kernel_group_is_optional_and_required_for_interpolation(lab, monkeypatch):
+    from tests.test_gpu_plans import AUTO
+
+    p, row, profile, _, _, _ = calibration_case(lab, monkeypatch, kernels=False)
+    spec = lab.pc.get("/projects/" + p["project_id"] + "/gpu-profiles")["profiles"][0]["spec"]
+    assert "kernel_bucket" not in spec["shape"]
+    assert all("probe_estimate" not in c for c in preview(lab, p, row, profile, AUTO)["candidates"])
+
+
+def test_t05_interpolation_does_not_count_activation_twice(lab, monkeypatch):
+    from tests.test_gpu_plans import AUTO
+
+    activations = [{"start": 0, "end": 1, "elements": 134217728, "dtype": "fp32"}]
+    p, row, profile, keys, history, _ = calibration_case(lab, monkeypatch, tensors=activations)
+    for m, peak in ((1, 640), (4, 2176)):
+        history[keys[m]][0].update(
+            peak_b=peak * MIB, reserved_b=(peak - 8) * MIB, upper_b=(peak + 32) * MIB
+        )
+    c = preview(lab, p, row, profile, AUTO)["candidates"][1]
+    assert c["memory"]["state_b"] == 48 and c["memory"]["floor_b"] == 1024 * MIB + 16
+    assert c["probe_estimate"]["peak_b"] == 1152 * MIB
+    # A measured point below its own declared floor invalidates the model.
+    history[keys[4]][0].update(peak_b=920 * MIB, reserved_b=910 * MIB)
+    assert "probe_estimate" not in preview(lab, p, row, profile, AUTO)["candidates"][1]
+
+
+def test_t06_t11_recent_manual_peak_survives_twenty_delegated_runs(lab, monkeypatch):
+    from airm import gpu_planner, gpu_profile, gpu_profiles, jobs
+    from airm.common import encode
+    from tests.test_gpu_plans import example
+
+    p, row, profile = example(lab, monkeypatch)
+    gpu = IDLE | {"free_bytes": 5768 * MIB}
+    monkeypatch.setattr(devices, "probe", lambda *a: gpu.copy())
+    key = submitted(lab, p, row, profile)
+    with lab.store.tx(True) as db:
+        # Exercise the production joins against private SQLite fixture tables.
+        # No previous run or profile is reclassified in the underlying store.
+        for table in ("runs", "gpu_attempts", "gpu_plans", "gpu_observations"):
+            db.execute(f"CREATE TEMP TABLE {table} AS SELECT * FROM main.{table}")
+        ctx = gpu_profiles.context(
+            db,
+            p,
+            jobs.Condition.model_validate(row),
+            profile,
+            gpu_planner.Policy.model_validate(POLICY),
+        )
+        manual = jobs.run_row(db, key)
+        base = manual["plan"]
+        db.execute(
+            "UPDATE runs SET started_at=100,actual_revision_id=revision_id,state='succeeded',collection='valid' WHERE run_id=?",
+            (key,),
+        )
+        device = {"driver": gpu["driver"], "uuid": UUID}
+        details = device | {
+            "report": {"reserved_b": 3900 * MIB, "status": "verified", "throughput": 12}
+        }
+
+        def observe(run, peak, info, stamp):
+            db.execute(
+                "INSERT INTO gpu_observations(run_id,project_id,quality,source,run_peak_b,details_json,collected_at) VALUES(?,?,'complete','measured',?,?,?)",
+                (run, p["project_id"], peak * MIB, encode(info), stamp),
+            )
+
+        observe(key, 5500, device, 100)
+        assert ctx.profile and isinstance(gpu["driver"], str)
+        recipe = gpu_profiles.history_key(base, ctx.profile["profile_hash"], gpu["driver"])
+        selection = {"history_key": recipe, "prediction": {"upper_b": 4400 * MIB}}
+        plan = base | {"gpu": {"prediction_hash": fingerprint(selection)}}
+        actual = {"device": device, "env": {"AIRM_EVALUATION": encode(plan["evaluation"])}}
+        launches = []
+        for i in range(1, 22):
+            run, parent = uid(), uid()
+            launches.append(run)
+            db.execute(
+                "INSERT INTO runs(run_id,project_id,revision_id,actual_revision_id,started_at,state,collection,plan_json,plan_hash,actual_json,metrics_json) VALUES (?,?,?,?,?,'succeeded','valid',?,?,?,?)",
+                (
+                    run,
+                    p["project_id"],
+                    row["revision_id"],
+                    row["revision_id"],
+                    i,
+                    encode(plan),
+                    fingerprint(plan),
+                    encode(actual),
+                    encode({"source": "measured"}),
+                ),
+            )
+            db.execute(
+                "INSERT INTO gpu_plans(gpu_plan_id,project_id,profile_id,grant_json) VALUES (?,?,?,'{}')",
+                (parent, p["project_id"], profile),
+            )
+            observe(run, 4000, details, i)
+            db.execute(
+                "INSERT INTO gpu_attempts(run_id,gpu_plan_id,project_id,issued_at,processed_at,purpose,verdict,selection_json,prediction_hash,result_hash) VALUES (?,?,?,?,?,'train','completed',?,?,?)",
+                (
+                    run,
+                    parent,
+                    p["project_id"],
+                    i,
+                    i,
+                    encode(selection),
+                    fingerprint(selection),
+                    fingerprint(gpu_profile.raw_observation(db, run)),
+                ),
+            )
+
+        def candidate():
+            history = gpu_profiles.observations(db, ctx, gpu, {recipe})
+            view = gpu_profiles.describe(
+                ctx, base["environment"], gpu, {}, {"source": "unknown"}, history
+            )
+            assert view["budget"]["capacity_b"] == 5000 * MIB
+            item = view["candidates"][-1]
+            info = item["prediction"]
+            assert info["calibration"]["run_ids"] == launches[::-1][:20]
+            assert info["calibration"]["comparisons"] == 20
+            assert info["upper_b"] == 4400 * MIB
+            return item
+
+        newest = candidate()
+        assert key in newest["prediction"]["observation_ids"]
+        assert newest["prediction"]["observed_lower_b"] == 5500 * MIB
+        assert not newest["eligible"] and newest["reason"] == "capacity"
+        # A manual observation leaves the recent window after 20 newer starts.
+        db.execute("UPDATE runs SET started_at=0 WHERE run_id=?", (key,))
+        db.execute("UPDATE gpu_observations SET collected_at=0 WHERE run_id=?", (key,))
+        old = candidate()
+        assert old["eligible"] and old["prediction"]["reusable"]
+        assert key not in old["prediction"]["observation_ids"]

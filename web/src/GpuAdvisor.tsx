@@ -3,6 +3,7 @@ import { memory } from "./GpuObservation";
 import { AdviceRecord, GpuConsultation } from "./GpuConsultation";
 import {
   adviceLink,
+  calibrationRates,
   selectCandidate,
   validMargin,
   type BatchReview,
@@ -279,6 +280,54 @@ export function Applied({
     </div>
   );
 }
+function HistoryEvidence({ candidate }: { candidate: Candidate }) {
+  const { prediction, probe_estimate: estimate } = candidate;
+  const c = prediction.calibration;
+  if (estimate)
+    return (
+      <div>
+        <p>시험 순서 참고 · 내삽값 {memory(estimate.peak_b)}</p>
+        <small>
+          같은 입력·커널 구간으로 지정한 두 개 이상 크기의 관측값을
+          이용했습니다. 실행 허용량에는 반영하지 않습니다.
+        </small>
+        <details>
+          <summary>내삽 근거</summary>
+          {estimate.points.map((point) => (
+            <p key={point.run_id}>
+              마이크로배치 {point.micro} · {memory(point.peak_b)}
+              <br />
+              <code>{point.run_id}</code>
+            </p>
+          ))}
+        </details>
+      </div>
+    );
+  if (!c) return null;
+  return (
+    <div>
+      <p>
+        최근 본 학습 {c.run_ids.length}건 중 {c.verified}건의 측정값을
+        검증했습니다.
+      </p>
+      {calibrationRates(c).map((label) => (
+        <div key={label}>{label}</div>
+      ))}
+      {c.comparisons > 0 && (
+        <small>
+          최대 초과 {memory(c.max_excess_b)} · 절대 오차 중앙값{" "}
+          {memory(c.median_absolute_error_b)}
+        </small>
+      )}
+      {prediction.throughput != null && prediction.range && (
+        <p>
+          워밍업 제외 처리량 중앙값 {prediction.throughput.toFixed(1)} 유효
+          토큰/초 ({prediction.range.map((v) => v.toFixed(1)).join(" ~ ")})
+        </p>
+      )}
+    </div>
+  );
+}
 export function ChoiceRecord({ choice: c }: { choice: Choice }) {
   const { selected: s } = c.basis;
   return (
@@ -297,6 +346,7 @@ export function ChoiceRecord({ choice: c }: { choice: Choice }) {
         {memory(s.prediction.upper_b)}
       </p>
       <p>과거 관측 하한 {memory(s.prediction.observed_lower_b)}</p>
+      <HistoryEvidence candidate={s} />
       <details>
         <summary>원안과 잠금 내역</summary>
         <p>관측 실행 {s.prediction.observation_ids.join(", ") || "없음"}</p>
@@ -962,7 +1012,9 @@ export function GpuAdvisor({
                 {memory(c.prediction.observed_lower_b)} · 예측 이력{" "}
                 {c.prediction.ids.length}건
               </small>
-              {(c.prediction.ids.length > 0 ||
+              <HistoryEvidence candidate={c} />
+              {(c.prediction.calibration ||
+                c.prediction.ids.length > 0 ||
                 c.prediction.observation_ids.length > 0) && (
                 <details>
                   <summary>과거 실행과 예측 근거</summary>

@@ -321,3 +321,66 @@ def test_t07_t22_a_newer_preview_survives_row_changes_and_late_replies(
         page.unroute("**/changes?*")
         for route in pending:
             route.continue_()
+
+
+def test_t05_t06_t22_history_is_visible_without_authorizing_a_probe(
+    lab, services, browser, monkeypatch
+):
+    from tests.test_gpu_planner import calibration_case
+
+    p, _, _, keys, rows, _ = calibration_case(lab, monkeypatch)
+    pid = p["project_id"]
+    with (
+        TestClient(build(Boundary(lab.store, services.origin)), base_url=services.origin) as api,
+        browser.new_context(
+            viewport={"width": 320, "height": 800},
+            has_touch=True,
+            is_mobile=True,
+            service_workers="block",
+        ) as ctx,
+    ):
+        page = ctx.new_page()
+        requests = []
+        intercept_gpu(page, services.origin, api, pid, requests)
+        enter(page, services, lab.mobile_secret, pid)
+        page.get_by_role("button", name="새 묶음").click()
+        page.get_by_label("묶음 이름").fill("synthetic history")
+        page.get_by_label("mb", exact=True).select_option("4")
+        page.get_by_label("ga", exact=True).select_option("4")
+        page.get_by_label("시드", exact=True).fill("42")
+        page.get_by_text("GPU 설정 검토", exact=True).click()
+        calculate = page.get_by_role("button", name="추천 계산", exact=True)
+        with page.expect_response(lambda r: r.url.endswith("/gpu-preview")) as first:
+            calculate.click()
+        data = first.value.json()
+        assert data["requested"]["seed"] == 42
+        assert data["candidates"][0]["history_key"] == keys[1]
+        cards = page.locator(".gpu-candidate")
+        expect(cards.first).to_contain_text("과소 예측 0/1건 (0%)")
+        expect(cards.nth(1)).to_contain_text("예측 상단 미측정")
+        expect(cards.nth(1)).to_contain_text("시험 순서 참고")
+        expect(cards.nth(1)).to_contain_text("2304.0 MiB")
+        cards.nth(1).get_by_text("내삽 근거", exact=True).click()
+        expect(cards.nth(1)).to_contain_text("1" * 32)
+        expect(cards.nth(1)).to_contain_text("4" * 32)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        cards.nth(1).screenshot(path=lab.path / "interpolation-320.png")
+        a = rows[keys[1]][0]
+        rows[keys[1]].extend(
+            [
+                a | {"run_id": "2" * 32, "valid": False, "failure_class": "cuda_oom_confirmed"},
+                a | {"run_id": "3" * 32, "upper_b": a["peak_b"] - 100 * 2**20},
+            ]
+        )
+        calculate.click()
+        expect(cards.first).to_contain_text("과소 예측 1/2건 (50%)")
+        expect(cards.first).to_contain_text("CUDA 메모리 부족 확인 1/3건 (33.3%)")
+        expect(cards.first).to_contain_text("최대 초과 100.0 MiB")
+        expect(cards.first).to_contain_text("절대 오차 중앙값 66.0 MiB")
+        expect(page.get_by_text("내삽 근거", exact=True)).to_have_count(0)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        cards.first.screenshot(path=lab.path / "calibration-320.png")
+        assert len(requests) == 2 and all(s.endswith("/gpu-preview") for s in requests)
+        with lab.store.tx() as db:
+            assert not db.execute("SELECT 1 FROM runs").fetchone()
+            assert not db.execute("SELECT 1 FROM gpu_plans").fetchone()

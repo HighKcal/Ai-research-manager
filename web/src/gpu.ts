@@ -33,6 +33,33 @@ export type Policy = {
   online_change?: boolean;
   valid_for_s?: number;
 };
+type Calibration = {
+  run_ids: string[];
+  verified: number;
+  confirmed_oom: number;
+  comparisons: number;
+  underestimates: number;
+  median_absolute_error_b: number | null;
+  max_excess_b: number | null;
+};
+
+export function calibrationRates(
+  c: Pick<
+    Calibration,
+    "run_ids" | "comparisons" | "underestimates" | "confirmed_oom"
+  >,
+) {
+  const rate = (n: number, total: number) =>
+    `${n}/${total}건 (${Math.round((n * 1000) / total) / 10}%)`;
+  return [
+    c.comparisons
+      ? "과소 예측 " + rate(c.underestimates, c.comparisons)
+      : "비교할 예측 상단 없음",
+    c.run_ids.length
+      ? "CUDA 메모리 부족 확인 " + rate(c.confirmed_oom, c.run_ids.length)
+      : "확인할 본 학습 없음",
+  ];
+}
 export type Candidate = {
   candidate_id: string;
   pair: Pair;
@@ -46,7 +73,12 @@ export type Candidate = {
     logits_b: number | null;
     activation_b: number | null;
   };
+  probe_estimate?: {
+    peak_b: number;
+    points: { micro: number; peak_b: number; run_id: string }[];
+  };
   prediction: {
+    calibration?: Calibration;
     ids: string[];
     observation_ids: string[];
     observed_lower_b: number | null;

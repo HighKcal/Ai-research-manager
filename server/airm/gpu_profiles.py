@@ -311,6 +311,8 @@ def describe(
                     else "estimate_only"
                 ),
             )
+        if history and budget["source"] == "measured":
+            planner.probe_estimates(profile, candidates)
     stable = {
         "algorithm": planner.ALGORITHM,
         "project_id": p["project_id"],
@@ -373,6 +375,9 @@ def historical(row: Record) -> Record:
         "allocated_b": report.get("allocated_b"),
         "throughput": report.get("throughput"),
         "upper_b": row["selection"]["prediction"]["upper_b"],
+        "failure_class": (row["details"].get("failure") or {}).get("class")
+        if row["state"] == "failed"
+        else None,
         "valid": (
             row["state"] == "succeeded"
             and row["verdict"] == "completed"
@@ -396,12 +401,12 @@ def observations(db: DB, ctx: Context, gpu: Record, keys: set[str]) -> dict[str,
         return {}
     result: dict[str, list[Record]] = {}
     for row in db.execute(
-        "SELECT r.run_id,r.plan_json,r.plan_hash,r.actual_json,r.state,r.collection,r.metrics_json,o.details_json,"
+        "SELECT r.run_id,r.started_at,r.plan_json,r.plan_hash,r.actual_json,r.state,r.collection,r.metrics_json,o.details_json,"
         "o.run_peak_b,o.quality,o.source,a.selection_json,a.prediction_hash,a.purpose,a.verdict "
         "FROM gpu_attempts a JOIN gpu_plans p USING(gpu_plan_id,project_id) JOIN runs r USING(run_id,project_id) "
         "LEFT JOIN gpu_observations o USING(run_id,project_id) WHERE p.project_id=? AND p.profile_id=? "
         "AND a.processed_at IS NOT NULL AND a.purpose='train' AND r.started_at IS NOT NULL "
-        "AND r.actual_revision_id=r.revision_id ORDER BY a.issued_at DESC,a.rowid DESC",
+        "AND r.actual_revision_id=r.revision_id ORDER BY r.started_at DESC,a.rowid DESC",
         (ctx.project["project_id"], ctx.profile["profile_id"]),
     ):
         # A started child can lose its entire trace or exit record. Its
@@ -414,6 +419,9 @@ def observations(db: DB, ctx: Context, gpu: Record, keys: set[str]) -> dict[str,
             or row["source"] == "simulated"
         ):
             continue
+        key = history_key(row["plan"], ctx.profile["profile_hash"], gpu["driver"])
+        if key not in keys or len(result.get(key, [])) >= planner.HISTORY:
+            continue
         if (
             row["source"] != "measured"
             or row["quality"] != "complete"
@@ -425,10 +433,8 @@ def observations(db: DB, ctx: Context, gpu: Record, keys: set[str]) -> dict[str,
                 "run_peak_b": None,
                 "quality": "missing",
             }
-        key = history_key(row["plan"], ctx.profile["profile_hash"], gpu["driver"])
         if (
-            key not in keys
-            or row["details"].get("driver") != gpu["driver"]
+            row["details"].get("driver") != gpu["driver"]
             or row["details"].get("uuid") != ctx.project["spec"]["gpu_uuid"]
             or row["selection"].get("history_key") != key
             or row["prediction_hash"] != fingerprint(row["selection"])
@@ -436,15 +442,15 @@ def observations(db: DB, ctx: Context, gpu: Record, keys: set[str]) -> dict[str,
             or fingerprint(row["plan"]) != row["plan_hash"]
         ):
             continue
-        bucket = result.setdefault(key, [])
-        if len(bucket) < 20:
-            bucket.append(historical(row))
+        result.setdefault(key, []).append(historical(row) | {"started_at": row["started_at"]})
+    lower: dict[str, list[Record]] = {}
     for row in db.execute(
-        "SELECT r.run_id,r.plan_json,r.plan_hash,o.details_json,o.run_peak_b,o.source "
+        "SELECT r.run_id,r.plan_json,r.plan_hash,o.details_json,o.run_peak_b,o.source,"
+        "COALESCE(r.started_at,o.collected_at) AS observed_at "
         "FROM gpu_choices c JOIN runs r USING(run_id) JOIN gpu_observations o USING(run_id) "
         "WHERE c.project_id=? AND c.profile_id=? AND c.selected_hash=r.plan_hash "
         "AND o.source='measured' AND o.quality='complete' AND r.actual_revision_id=r.revision_id "
-        "AND r.state='succeeded' AND r.collection='valid' ORDER BY c.created_at DESC,c.rowid DESC",
+        "AND r.state='succeeded' AND r.collection='valid' ORDER BY observed_at DESC,c.rowid DESC",
         (ctx.project["project_id"], ctx.profile["profile_id"]),
     ):
         device = row["details"]
@@ -457,16 +463,24 @@ def observations(db: DB, ctx: Context, gpu: Record, keys: set[str]) -> dict[str,
         key = history_key(row["plan"], ctx.profile["profile_hash"], gpu["driver"])
         if key not in keys:
             continue
-        bucket = result.setdefault(key, [])
-        if len(bucket) < 20:
+        bucket = lower.setdefault(key, [])
+        if len(bucket) < planner.HISTORY:
             bucket.append(
                 {
                     "run_id": row["run_id"],
+                    "purpose": "manual",
+                    "started_at": row["observed_at"],
                     "peak_b": row["run_peak_b"],
                     "source": row["source"],
                     "valid": False,
                 }
             )
+    # Keep all recent delegated starts for calibration. Manual readings
+    # compete for the recent observation window, not the calibration budget.
+    for key, extra in lower.items():
+        result[key] = sorted(
+            extra + result.get(key, []), key=lambda r: r["started_at"], reverse=True
+        )
     return result
 
 

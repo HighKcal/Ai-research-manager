@@ -20,6 +20,7 @@ from .research import TOKEN
 
 MIB = 1 << 20
 ALGORITHM = "airm-gpu-v1"
+HISTORY = 20
 type Count = Annotated[int, Field(ge=1, le=10**14)]
 type Width = Annotated[int, Field(ge=1, le=10**7)]
 type Name = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z_0-9.-]{0,95}$")]
@@ -84,6 +85,9 @@ class Shape(Input):
     tensors: list[Activation] = Field(default_factory=list, max_length=1024)
     fixed_groups: bool = False
     bucket: Name | None = None
+    # Opt-in annotation for an unchanged kernel across the declared pairs.
+    # Omission keeps the serialized shape and existing profile hashes stable.
+    kernel_bucket: Name | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class Bindings(Input):
@@ -286,18 +290,30 @@ def predict(floor: int, rows: list[Record]) -> Record:
     seen = set()
     error = 0
     invalid = False
+    runs: list[str] = []
+    residuals: list[int] = []
+    confirmed_oom = 0
     for r in rows:
         key = r["run_id"]
-        if key in seen or r.get("source") != "measured" or r.get("purpose", "train") != "train":
+        purpose = r.get("purpose", "train")
+        if key in seen or r.get("source") != "measured" or purpose not in ("train", "manual"):
             continue
-        if len(seen) >= 20:
+        if len(runs) >= HISTORY:
             break
+        if purpose == "manual" and len(seen) >= HISTORY:
+            continue
         seen.add(key)
+        # Manual choices provide only an observed lower bound. Count failed
+        # main runs in the OOM denominator even if they lack usable peaks.
+        if purpose == "train":
+            runs.append(key)
+            confirmed_oom += r.get("failure_class") == "cuda_oom_confirmed"
         peak, reserved = r.get("peak_b"), r.get("reserved_b")
         if type(peak) is int and peak > 0 and r.get("attributed", True):
             measured[key] = peak
         if (
-            not r.get("valid")
+            purpose == "manual"
+            or not r.get("valid")
             or type(peak) is not int
             or type(reserved) is not int
             or min(peak, reserved) <= 0
@@ -306,7 +322,9 @@ def predict(floor: int, rows: list[Record]) -> Record:
             continue
         p = max(peak, reserved)
         if r.get("upper_b") is not None:
-            error = max(error, p - r["upper_b"])
+            residual = p - r["upper_b"]
+            error = max(error, residual)
+            residuals.append(residual)
         ids.append(key)
         peaks.append(p)
         speed = r.get("throughput")
@@ -317,7 +335,7 @@ def predict(floor: int, rows: list[Record]) -> Record:
         maximum = max(peaks)
         margin = max(256 * MIB, (maximum + 9) // 10, error)
         upper = ((max(floor, maximum) + margin + MIB - 1) // MIB) * MIB
-    return {
+    result: Record = {
         "ids": ids,
         "observation_ids": list(measured),
         "observed_lower_b": max(measured.values(), default=None),
@@ -329,9 +347,24 @@ def predict(floor: int, rows: list[Record]) -> Record:
         "range": [min(speeds), max(speeds)] if speeds else None,
         "recheck": invalid or error > 0,
     }
+    if runs:
+        result["calibration"] = {
+            "run_ids": runs,
+            "verified": len(peaks),
+            "confirmed_oom": confirmed_oom,
+            "comparisons": len(residuals),
+            "underestimates": sum(r > 0 for r in residuals),
+            "median_absolute_error_b": statistics.median(map(abs, residuals))
+            if residuals
+            else None,
+            "max_excess_b": max(0, max(residuals)) if residuals else None,
+        }
+        if peaks:
+            result["historical_peak_id"] = ids[peaks.index(max(peaks))]
+    return result
 
 
-def interpolate(points: dict[int, int], micro: int, floor: int) -> int | None:
+def interpolate(points: dict[int, int], micro: int, state_b: int) -> int | None:
     """Within one shape/kernel bucket. Display and probe ordering only."""
     xs = sorted(points)
     if len(xs) < 2 or not xs[0] < micro < xs[-1] or micro in points:
@@ -340,8 +373,40 @@ def interpolate(points: dict[int, int], micro: int, floor: int) -> int | None:
     if min(slopes) <= 0:
         return None
     b = statistics.median(slopes)
-    a = max(floor, max(points[x] - b * x for x in xs))
+    a = max(state_b, max(points[x] - b * x for x in xs))
     return math.ceil(a + b * micro)
+
+
+def probe_estimates(profile: Profile, candidates: list[Record]):
+    """Only annotate a single view's exact-history candidates, never their upper bounds."""
+    if (
+        profile.level == "L1"
+        or not profile.shape.bucket
+        or not profile.shape.kernel_bucket
+        or any(c["prediction"]["recheck"] for c in candidates)
+    ):
+        return
+    points = []
+    for c in sorted(candidates, key=lambda item: item["pair"][0]):
+        pred = c["prediction"]
+        if pred.get("historical_peak_id"):
+            if pred["max_peak_b"] < c["memory"]["floor_b"]:
+                return
+            points.append(
+                {
+                    "micro": c["pair"][0],
+                    "peak_b": pred["max_peak_b"],
+                    "run_id": pred["historical_peak_id"],
+                }
+            )
+    if len(points) < 2:
+        return
+    peaks = {point["micro"]: point["peak_b"] for point in points}
+    for c in candidates:
+        # The slope already includes batch-dependent activations and logits.
+        estimate = interpolate(peaks, c["pair"][0], c["memory"]["state_b"])
+        if estimate is not None and c["memory"]["floor_b"] <= estimate < 2**53:
+            c["probe_estimate"] = {"peak_b": estimate, "points": points}
 
 
 def aggregate_loss(parts: list[tuple[float, int]]) -> float:

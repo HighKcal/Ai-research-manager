@@ -5,6 +5,7 @@ import {
   activeChoice,
   permittedPairs,
   commonChoices,
+  calibrationRates,
   type BatchReview,
   type Preview,
   type Pair,
@@ -431,4 +432,26 @@ test("shared recommendations intersect only fresh, explicitly allowed GPU pairs 
   expect(commonChoices(rows, views, now, 4)).toEqual([]);
   second.view.policy.mode = "auto";
   expect(commonChoices(rows, views, now, 4)).toBeUndefined();
+});
+
+test("separate comparable predictions and all training starts, including no comparison", () => {
+  const history = {
+    run_ids: ["good", "high", "oom", "missing"],
+    comparisons: 2,
+    underestimates: 1,
+    confirmed_oom: 1,
+  };
+  expect(calibrationRates(history)).toEqual([
+    "과소 예측 1/2건 (50%)",
+    "CUDA 메모리 부족 확인 1/4건 (25%)",
+  ]);
+  expect(
+    calibrationRates({ ...history, comparisons: 0, underestimates: 0 })[0],
+  ).toBe("비교할 예측 상단 없음");
+  expect(calibrationRates({ ...history, underestimates: 0 })[0]).toBe(
+    "과소 예측 0/2건 (0%)",
+  );
+  expect(calibrationRates({ ...history, comparisons: 3 })[0]).toBe(
+    "과소 예측 1/3건 (33.3%)",
+  );
 });
