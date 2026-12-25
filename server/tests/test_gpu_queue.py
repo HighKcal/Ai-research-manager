@@ -844,6 +844,122 @@ def test_t13_editable_duplicate_purpose_rejected_before_issuing(lab, monkeypatch
     submit(["--unrelated", "probe"], 201)
 
 
+def test_t07_t13_retiring_a_wrong_binding_restores_ordinary_training(lab, monkeypatch):
+    from tests.test_gpu_planner import PROFILE, project_case, register_profile
+
+    p, row = project_case(lab, monkeypatch)
+    config = PROFILE | {"level": "L2", "report": "airm-training-v1"}
+    wrong = register_profile(lab, p, row, config | {"probe_value": "train", "train_value": "probe"})
+    url = "/projects/" + p["project_id"] + "/batches"
+    body = {"title": "free", "scope_hash": p["scope_hash"], "conditions": [row]}
+    assert lab.pc.post(url, p["version"], **body, code=422)["code"] == "gpu_probe_reserved"
+    lab.pc.post("/gpu-profiles/" + wrong["profile_id"] + "/retire", wrong["version"])
+    right = register_profile(lab, p, row, config)
+    probe = row | {"parameters": row["parameters"] | {"phase": "probe"}}
+    assert (
+        lab.pc.post(url, p["version"], **(body | {"conditions": [probe]}), code=422)["code"]
+        == "gpu_probe_reserved"
+    )
+    receipt = lab.pc.post(url, p["version"], **body, code=201)
+    with lab.store.tx() as db:
+        assert db.execute(
+            "SELECT profile_id FROM gpu_profiles WHERE retired_at IS NULL"
+        ).fetchall() == [{"profile_id": right["profile_id"]}]
+        assert db.execute("SELECT count(*) AS n FROM gpu_profiles").fetchone()["n"] == 2
+        runs = db.execute("SELECT run_id,plan_json FROM runs").fetchall()
+        assert [r["run_id"] for r in runs] == receipt["run_ids"] and len(runs) == 1
+        assert "gpu" not in runs[0]["plan"] and runs[0]["plan"]["parameters"]["phase"] == "train"
+
+
+def test_t13_fixed_adapter_reserves_real_probe_after_retirement(lab, monkeypatch):
+    p, row, profile_id = example(lab, monkeypatch)
+    lab.pc.post("/gpu-profiles/" + profile_id + "/retire")
+    url = "/projects/" + p["project_id"] + "/batches"
+    for probe, reason in (
+        (row | {"parameters": row["parameters"] | {"phase": "probe"}}, "gpu_probe_reserved"),
+        (
+            row
+            | {"research": {"arguments": p["spec"]["research"]["arguments"] + ["--phase=probe"]}},
+            "argument_scope",
+        ),
+    ):
+        result = lab.pc.post(
+            url,
+            p["version"],
+            title="probe",
+            scope_hash=p["scope_hash"],
+            conditions=[probe],
+            code=422,
+        )
+        assert result["code"] == reason
+    lab.pc.post(
+        url, p["version"], title="train", scope_hash=p["scope_hash"], conditions=[row], code=201
+    )
+    with lab.store.tx() as db:
+        assert db.execute("SELECT count(*) AS n FROM runs").fetchone()["n"] == 1
+        assert not db.execute("SELECT 1 FROM gpu_attempts").fetchone()
+
+
+def test_t13_renamed_adapter_reserves_real_probe_before_any_profile(lab, monkeypatch):
+    from tests.test_gpu_planner import project_case
+    from tests.test_gpu_plans import ROOT
+
+    p, row = project_case(lab, monkeypatch, source=(ROOT / "adapter.py").read_text())
+    url = "/projects/" + p["project_id"] + "/batches"
+    args = p["spec"]["research"]["arguments"] + ["--phase=probe"]
+    response = lab.pc.post(
+        url,
+        p["version"],
+        title="unregistered",
+        scope_hash=p["scope_hash"],
+        conditions=[row | {"research": {"arguments": args}}],
+        code=422,
+    )
+    assert response["code"] == "gpu_probe_reserved"
+    with lab.store.tx() as db:
+        assert not db.execute("SELECT 1 FROM runs").fetchone()
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_t13_legacy_probe_argument_depends_on_the_entry_hash(lab, pinned):
+    from airm.catalog import Specification, register_root
+    from tests.test_gpu_plans import ROOT
+
+    src = lab.path / "legacy"
+    src.mkdir()
+    (src / "main.py").write_bytes((ROOT / "adapter.py").read_bytes() if pinned else b"print(42)\n")
+    spec = Specification(
+        name="legacy",
+        root=str(src),
+        files=["main.py"],
+        entry="main.py",
+        parameters={"phase": ["probe", "train"], "mb": [4], "ga": [4]},
+    )
+    project = lab.pc.register(register_root(lab.store, spec))
+    rev = lab.pc.revision(project)
+    p = lab.pc.view(project)["project"]
+    row = {
+        "device": "cpu",
+        "name": "legacy",
+        "revision_id": rev,
+        "seed": 1,
+        "form_version": 1,
+        "parameters": {"phase": "probe", "mb": 4, "ga": 4},
+    }
+    receipt = lab.pc.post(
+        "/projects/" + project + "/batches",
+        p["version"],
+        title="old form",
+        scope_hash=p["scope_hash"],
+        conditions=[row],
+        code=422 if pinned else 201,
+    )
+    if pinned:
+        assert receipt["code"] == "gpu_probe_reserved"
+    with lab.store.tx() as db:
+        assert db.execute("SELECT count(*) AS n FROM runs").fetchone()["n"] == (0 if pinned else 1)
+
+
 def test_t11_expired_window_restarts_input_verification(lab, monkeypatch):
     rig = Rig(lab, monkeypatch)
     rig.s.gpu.advance()

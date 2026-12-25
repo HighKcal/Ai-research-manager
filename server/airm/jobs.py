@@ -8,15 +8,15 @@ from typing import Literal
 
 from pydantic import Field, field_serializer
 
+from . import gpu_reports, training
 from . import research as programs
-from . import training
 from .access import Id, Write
 from .catalog import Input, capture, project
 from .common import Problem, Record, boot_id, digest, encode, fingerprint, now, require, uid
 from .db import DB, Store, all_rows, control, event, expect, one
 from .files import hash_tree
 from .gpu_advice import Hash
-from .gpu_planner import Policy, regular_purpose
+from .gpu_planner import Policy, check_probe_flag, regular_purpose
 from .isolate import PYTHON
 from .results import summary
 
@@ -326,10 +326,15 @@ def submit(
             project_id,
         )
         plan = plan_for(p, revision, c, env)
+        # The pinned adapter has its own fixed flag in either form, even
+        # without a profile. Other scripts keep their ordinary arguments.
+        entry = "code/" + p["spec"]["entry"]
+        if revision["manifest"]["files"].get(entry) == gpu_reports.ENTRY_HASH:
+            check_probe_flag(plan["argv"][3:], "--phase", "probe")
         if p["spec"].get("research"):
             for profile in all_rows(
                 db,
-                "SELECT spec_json FROM gpu_profiles WHERE project_id=? AND revision_id=?",
+                "SELECT spec_json FROM gpu_profiles WHERE project_id=? AND revision_id=? AND retired_at IS NULL",
                 project_id,
                 c.revision_id,
             ):

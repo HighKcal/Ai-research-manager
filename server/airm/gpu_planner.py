@@ -541,18 +541,18 @@ def regular_purpose(template: list[str], plan: Record, profile: Record):
         None,
     )
     require(flag, "gpu_arguments")
-    args = plan["argv"][3:]
+    assert flag
+    require(plan["parameters"].get(name) != profile["probe_value"], "gpu_probe_reserved")
+    check_probe_flag(plan["argv"][3:], flag, profile["probe_value"])
+
+
+def check_probe_flag(args: list[str], flag: str, reserved: str):
     values = [
         word.split("=", 1)[1] if "=" in word else (args[i + 1] if i + 1 < len(args) else None)
         for i, word in enumerate(args)
         if word.split("=", 1)[0] == flag
     ]
-    require(
-        plan["parameters"].get(name) != profile["probe_value"]
-        and len(values) <= 1
-        and profile["probe_value"] not in values,
-        "gpu_probe_reserved",
-    )
+    require(len(values) <= 1 and reserved not in values, "gpu_probe_reserved")
 
 
 def variants(
