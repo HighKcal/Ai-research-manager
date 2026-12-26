@@ -379,6 +379,30 @@ def test_t19_static_summary_over_real_local_relay(lab, monkeypatch, case, expect
     assert len(fake.contacts) == n
 
 
+def test_t19_release_pair_still_needs_a_separate_pc_decision(lab, monkeypatch):
+    # Exercise the shipped table. Only the permit, CLI and upstream are doubles.
+    model = "gpt-6.2-sol"
+    c = Comparison(lab, monkeypatch, verified_pair=False, model=model)
+    fake = Fake(c, monkeypatch, "tier_auto")
+    c.open()
+    assert gpu_exchange.VERIFIED_TARGETS == {("0.180.0-alpha.5.1", model)}
+    assert decode(c.pre["wire"])["model"] == model
+    lab.phone.post(c.path + "/tasks", code=403, **c.task)
+    for key in ("agree_account_check", "agree_model", "agree_existing_plan"):
+        c.submit(403, **{key: False})
+    assert fake.run(c)["state"] == "ready"
+    assert not fake.contacts
+    c.check()
+
+    c.submit()
+    result = fake.run(c)
+    assert result["state"] == "verified" and result["result"]["candidate"] == "B"
+    c.submit(409)
+    assert c.preview()["advice"]["result_hash"] == result["result_hash"]
+    assert fake.contacts == [("GET", None), ("POST", c.pre["wire"].encode())]
+    c.check(1)
+
+
 def test_t19_stop_while_waiting_for_thread_never_begins_turn(lab, monkeypatch):
     c = Comparison(lab, monkeypatch).open()
     fake = Fake(c, monkeypatch, "delayed_start")

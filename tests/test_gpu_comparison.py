@@ -95,7 +95,18 @@ def test_t19_t22_pc_consent_rejection_and_lost_response(
     lab, simulated_api, browser, monkeypatch, width
 ):
     c = Comparison(lab, monkeypatch)
-    fake = Fake(c, monkeypatch)
+    review_on_pc(c, Fake(c, monkeypatch), simulated_api, browser, width)
+
+
+def test_t19_release_pair_on_pc_with_local_upstream(lab, simulated_api, browser, monkeypatch):
+    c = Comparison(lab, monkeypatch, verified_pair=False, model="gpt-6.2-sol")
+    fake = Fake(c, monkeypatch, "moderation")
+    review_on_pc(c, fake, simulated_api, browser, 1440)
+    assert fake.lite_headers == [None, "true"]
+
+
+def review_on_pc(c, fake, simulated_api, browser, width):
+    lab = c.lab
     posts = []
     errors = []
     c.pre = c.preview()

@@ -17,8 +17,9 @@ from .model_relay import Projection, Relay, Routing
 from .protocol import ProtocolError, Scope, Stdio
 
 # General Codex trials do not verify this separate, tool-free comparison payload.
-# Only release a CLI/model pair after a successful end-to-end comparison.
-VERIFIED_TARGETS: frozenset[tuple[str, str]] = frozenset()
+# Pin the tested pair explicitly so a CLI update never inherits this check.
+# Eligibility alone does not grant a project permit or consent to either contact.
+VERIFIED_TARGETS: frozenset[tuple[str, str]] = frozenset({("0.180.0-alpha.5.1", "gpt-6.2-sol")})
 REJECTED = "gpu_metrics_target"
 ERRORS = (
     OSError,
