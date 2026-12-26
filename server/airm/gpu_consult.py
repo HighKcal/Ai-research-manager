@@ -440,16 +440,14 @@ def public(db: DB, r: Record, a: Record) -> Record:
     info = receipt(db, r, a)
     if info["state"] == "verified":
         info.update(result=result, result_hash=r["result_hash"])
+    if metrics.external(r):
+        count, refusal = metrics.contacts(db, r)
+        info.update(wire=metrics.wire(r["summary"]).decode(), contacts=count, refusal=refusal)
     return info | {
         "summary": r["summary"],
         "limits": metrics.LIMITS if metrics.external(r) else LIMITS,
         "source_run_id": r["source_run_id"],
         "bytes": len(check_input(r)),
-        **(
-            {"wire": metrics.wire(r["summary"]).decode(), "contacts": metrics.stages(db, r)}
-            if metrics.external(r)
-            else {}
-        ),
         "requested_at": r["requested_at"],
     }
 

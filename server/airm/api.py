@@ -384,7 +384,8 @@ def changes(
             project(db, project_id)
         rows = all_rows(
             db,
-            "SELECT * FROM changes WHERE seq>? AND seq<=? AND "
+            # HTTP refusals belong only to the admin's comparison detail.
+            "SELECT * FROM changes WHERE seq>? AND seq<=? AND kind NOT GLOB 'gpu_http_*' AND "
             "(? IS NULL OR project_id=? OR project_id IS NULL) AND (kind!='device.changed' "
             "OR ? OR entity_id=?) ORDER BY seq LIMIT ?",
             after,

@@ -304,11 +304,23 @@ def last_contact(db: DB, row: Record) -> int:
 STAGES = ("gpu_metrics_route", "gpu_metrics_model")
 
 
-def stages(db: DB, row: Record) -> int:
+# Only relay-generated HTTP refusals, never diagnostics or upstream text.
+REFUSALS = {
+    f"gpu_http_{stage}_{status}": (stage, status)
+    for stage, codes in (
+        ("account", (401, 403, 429)),
+        ("model", (400, 401, 403, 404, 422, 426, 429)),
+    )
+    for status in codes
+}
+
+
+def contacts(db: DB, row: Record) -> tuple[int, Record | None]:
     events = list(
         db.execute(
             "SELECT kind,version,occurred_at,seq FROM changes WHERE project_id=? AND entity_id=? "
-            "AND kind IN ('gpu_metrics_route.changed','gpu_metrics_model.changed','gpu_advice_dispatch.changed','gpu_advice.changed') ORDER BY seq",
+            "AND (kind IN ('gpu_metrics_route.changed','gpu_metrics_model.changed','gpu_advice_dispatch.changed','gpu_advice.changed') "
+            "OR kind GLOB 'gpu_http_*') ORDER BY seq",
             (row["project_id"], row["conversation_id"]),
         )
     )
@@ -338,7 +350,30 @@ def stages(db: DB, row: Record) -> int:
         INVALID,
         409,
     )
-    return count
+    refused = [e for e in events if e["kind"].startswith("gpu_http_")]
+    if not refused:
+        return count, None
+    # Optional for older ledgers. A refusal and its terminal event commit together.
+    receipt = refused[0]
+    label = receipt["kind"].removesuffix(".changed")
+    require(label in REFUSALS and receipt["kind"] == label + ".changed", INVALID, 409)
+    stage, status = REFUSALS[label]
+    require(
+        refused == [events[-1]]
+        and count == (1 if stage == "account" else 2)
+        and row["state"] == ("limited" if status == 429 else "unknown")
+        and row["ended_at"] <= events[-2]["occurred_at"] <= receipt["occurred_at"]
+        and events[-2]["kind"] == "gpu_advice.changed"
+        and events[-2]["version"] == receipt["version"] == row["version"] == 3
+        and events[-2]["seq"] + 1 == receipt["seq"],
+        INVALID,
+        409,
+    )
+    return count, {"stage": stage, "status": status}
+
+
+def stages(db: DB, row: Record) -> int:
+    return contacts(db, row)[0]
 
 
 def check_source(db: DB, row: Record):
