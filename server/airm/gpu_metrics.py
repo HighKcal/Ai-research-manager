@@ -71,6 +71,32 @@ def external(row: Record) -> bool:
 
 
 def payload(candidates: list[Record], model: str) -> Record:
+    """Tool-free Responses input. No CLI instructions, item IDs or tool advertisements."""
+    return {
+        "model": model,
+        "store": False,
+        "stream": True,
+        "tool_choice": "none",
+        "parallel_tool_calls": False,
+        "reasoning": {},
+        "include": [],
+        "input": [
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": INSTRUCTIONS}],
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": encode(candidates)}],
+            },
+        ],
+    }
+
+
+def _legacy_payload(candidates: list[Record], model: str) -> Record:
+    """Reconstruct pre-Lite receipts only. Never upgrade a user's consent in place."""
     return {
         "model": model,
         "store": False,
@@ -89,13 +115,15 @@ def payload(candidates: list[Record], model: str) -> Record:
     }
 
 
-def wire(summary: Record) -> bytes:
+def wire(summary: Record, *, archive: bool = False) -> bytes:
     data = gpu_advice.parse(Summary, encode(summary).encode())
     a, b = data["candidates"]
     require(
         [(v["id"], v["micro"], v["accum"]) for v in (a, b)] == [("A", 1, 16), ("B", 16, 1)], INVALID
     )
     body = payload(data["candidates"], data["model"])
+    if archive and fingerprint(body) != data["wire_hash"]:
+        body = _legacy_payload(data["candidates"], data["model"])
     require(fingerprint(body) == data["wire_hash"], INVALID)
     return encode(body).encode()
 
@@ -114,15 +142,15 @@ def project_request(summary: Record, raw: bytes) -> bytes:
             for item in entries
         )
         and entries[-1].get("role") == "user"
-        and entries[-1].get("content") == decode(approved)["input"][0]["content"],
+        and entries[-1].get("content") == decode(approved)["input"][-1]["content"],
         INVALID,
         403,
     )
     return approved
 
 
-def validate(summary: Record, raw: bytes) -> Record:
-    wire(summary)
+def validate(summary: Record, raw: bytes, *, archive: bool = False) -> Record:
+    wire(summary, archive=archive)
     out = gpu_advice.parse(Reply, raw)
     first, other = summary["candidates"]
     if out["candidate"] == "B":
@@ -400,7 +428,7 @@ class BoundReply(Reply):
     peer_hash: Hash
 
 
-def checked_result(summary: Record, result: Record) -> Record:
+def checked_result(summary: Record, result: Record, *, archive: bool = False) -> Record:
     checked = gpu_advice.parse(BoundReply, encode(result).encode())
     proof = checked.pop("peer_hash")
-    return validate(summary, encode(checked).encode()) | {"peer_hash": proof}
+    return validate(summary, encode(checked).encode(), archive=archive) | {"peer_hash": proof}

@@ -144,6 +144,9 @@ def decision(db: DB, r: Record) -> tuple[str, int]:
         try:
             current(db, r)
             if state != "verified":
+                if metrics.external(r):
+                    # Old receipts are readable, but never authorize even an account check.
+                    metrics.wire(r["summary"])
                 require(
                     latest(db, r["project_id"], r["revision_id"]) == r["source_run_id"], STALE, 409
                 )
@@ -177,7 +180,7 @@ def check_input(r: Record) -> bytes:
         fingerprint(data) == r["input_hash"] and consent(r) == r["consent_hash"], INTEGRITY, 409
     )
     if metrics.external(r):
-        return metrics.wire(data)
+        return metrics.wire(data, archive=True)
     wire = encode(data).encode()
     data = advice.checked_input(wire)
     require(data["revision_id"] == r["revision_id"], INTEGRITY, 409)
@@ -187,7 +190,7 @@ def check_input(r: Record) -> bytes:
 def verified(r: Record) -> Record:
     check_input(r)
     if metrics.external(r):
-        result = metrics.checked_result(r["summary"], r["result"])
+        result = metrics.checked_result(r["summary"], r["result"], archive=True)
     else:
         result = advice.validate(r["summary"], encode(r["result"]).encode())
     require(
@@ -438,16 +441,17 @@ def source_observation(db: DB, key: str | None) -> Record | None:
 def public(db: DB, r: Record, a: Record) -> Record:
     result = check_record(db, r)
     info = receipt(db, r, a)
+    original = check_input(r)
     if info["state"] == "verified":
         info.update(result=result, result_hash=r["result_hash"])
     if metrics.external(r):
         count, refusal = metrics.contacts(db, r)
-        info.update(wire=metrics.wire(r["summary"]).decode(), contacts=count, refusal=refusal)
+        info.update(wire=original.decode(), contacts=count, refusal=refusal)
     return info | {
         "summary": r["summary"],
         "limits": metrics.LIMITS if metrics.external(r) else LIMITS,
         "source_run_id": r["source_run_id"],
-        "bytes": len(check_input(r)),
+        "bytes": len(original),
         "requested_at": r["requested_at"],
     }
 

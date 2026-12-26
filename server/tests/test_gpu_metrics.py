@@ -64,8 +64,28 @@ def test_t19_project_only_displayed_bytes_not_cli_context():
     approved = metrics.wire(data)
     body = decode(approved)
     model_relay.validate(approved, data["model"])
-    assert body["tools"] == [] and body["tool_choice"] == "none"
-    assert decode(body["input"][0]["content"][0]["text"]) == data["candidates"]
+    # A Lite request must not be rebuilt with legacy top-level tools or instructions.
+    assert body == {
+        "model": data["model"],
+        "stream": True,
+        "store": False,
+        "tool_choice": "none",
+        "parallel_tool_calls": False,
+        "reasoning": {},
+        "include": [],
+        "input": [
+            {
+                "type": "message",
+                "role": role,
+                "content": [{"type": "input_text", "text": text}],
+            }
+            for role, text in (
+                ("developer", metrics.INSTRUCTIONS),
+                ("user", encode(data["candidates"])),
+            )
+        ],
+    }
+    assert decode(body["input"][-1]["content"][0]["text"]) == data["candidates"]
     assert all(
         data[k].encode() not in approved
         for k in (
@@ -91,6 +111,7 @@ def test_t19_project_only_displayed_bytes_not_cli_context():
     for update in [
         {"model": "gpt-other"},
         {"input": body["input"][:1]},
+        {"input": [body["input"][-1] | {"content": body["input"][-2]["content"]}]},
         {"input": [{"type": "function_call"}, *body["input"]]},
     ]:
         with pytest.raises(Problem):
@@ -100,6 +121,63 @@ def test_t19_project_only_displayed_bytes_not_cli_context():
         changed["candidates"][0]["peak_mib"] = value
         with pytest.raises(Problem):
             metrics.wire(changed)
+
+
+def test_t19_project_native_messages_drops_context_offers_and_session_ids():
+    data = summary()
+    raw = encode(
+        {
+            "model": data["model"],
+            "stream": True,
+            "store": False,
+            "tool_choice": "auto",
+            "include": ["reasoning.encrypted_content"],
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "id": "at_private",
+                    "role": "developer",
+                    "tools": [{"type": "function", "name": "apply_patch"}],
+                },
+                {
+                    "type": "message",
+                    "id": "msg_private",
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": "private instructions"}],
+                },
+                {
+                    "type": "message",
+                    "id": "msg_private2",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": encode(data["candidates"])}],
+                },
+            ],
+        }
+    ).encode()
+    model_relay.validate(raw, data["model"])
+    approved = metrics.project_request(data, raw)
+    assert approved == metrics.wire(data)
+    assert b"private" not in approved and b"apply_patch" not in approved
+    assert "tools" not in decode(approved) and "instructions" not in decode(approved)
+
+
+def test_t19_exact_legacy_bytes_cannot_authorize_a_new_request():
+    data = summary()
+    data["model"] = "gpt-fake-v1"
+    data["wire_hash"] = "17116ec1d4502e8ed410f10cb3fc00e49a2fe373b6f66080429d950aba7deb23"
+    original = metrics.wire(data, archive=True)
+    assert len(original) == 805 and fingerprint(decode(original)) == data["wire_hash"]
+    with pytest.raises(Problem):
+        metrics.wire(data)
+    with pytest.raises(Problem):
+        metrics.validate(
+            data,
+            encode(
+                {"candidate": "B", "evidence": ["A", "B"], "reason": "higher_throughput"}
+            ).encode(),
+        )
+    with pytest.raises(Problem):
+        metrics.wire(data | {"wire_hash": "0" * 64}, archive=True)
 
 
 def test_t19_only_numerically_supported_closed_comparisons():
