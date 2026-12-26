@@ -95,6 +95,34 @@ def test_t02_missing_interval_and_zero_are_distinct():
     assert with_gap["missing_count"] == 1 and with_gap["quality"] == "partial"
 
 
+def test_t02_partial_window_excludes_clipped_rows_and_preserves_explicit_zero():
+    rows = [
+        trace_row(i, amounts={"101": 0} if i in (1, 4, 9) else {"101": 7} if i == 6 else {})
+        for i in range(1, 10)
+    ]
+    report = aggregate(rows, start=2 * TICK, end=8 * TICK)
+    assert report["quality"] == "partial" and report["missing_count"] == 5
+    assert report["run_peak_b"] == 7 and report["max_gap_ns"] == 2 * TICK
+    assert report["details"]["vram_window"] == {
+        "before_first": 2,
+        "between": 1,
+        "after_last": 2,
+        "first_ms": 800,
+        "last_ms": 1600,
+    }
+    single = aggregate(rows, start=5 * TICK, end=7 * TICK)
+    assert single["details"]["vram_window"] == {
+        "before_first": 1,
+        "between": 0,
+        "after_last": 1,
+        "first_ms": 400,
+        "last_ms": 400,
+    }
+    missing = aggregate(rows, start=7 * TICK, end=8 * TICK)
+    assert missing["run_peak_b"] is None and "vram_window" not in missing["details"]
+    assert "vram_window" not in aggregate([trace_row(1)])["details"]
+
+
 def test_t03_stream_rejects_contamination_without_publishing_a_peak():
     import io
 

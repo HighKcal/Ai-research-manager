@@ -403,6 +403,13 @@ export interface GpuSummary {
     reason?: string;
     duration_ms?: number;
     peak_offset_ms?: number | null;
+    vram_window?: {
+      before_first: number;
+      between: number;
+      after_last: number;
+      first_ms: number;
+      last_ms: number;
+    };
     before?: number;
     after?: number;
     errors?: Record<string, number>;

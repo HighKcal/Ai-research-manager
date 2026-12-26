@@ -150,6 +150,7 @@ export function ControlInfo({ data }: { data?: ControlEvidence }) {
 
 export function GpuObservation({ summary: s }: { summary: GpuSummary }) {
   const d = s.details;
+  const span = d.vram_window;
   return (
     <section className="gpu-observation" aria-label="전체 실행 GPU 요약">
       <header className="spread">
@@ -203,12 +204,26 @@ export function GpuObservation({ summary: s }: { summary: GpuSummary }) {
             실행 {elapsed(d.duration_ms)} · 구간 내 {s.sample_count}개 · 결측{" "}
             {s.missing_count}개 · 최대 공백 {elapsed(s.max_gap_ms)}
           </p>
+          {span ? (
+            <p>
+              실행 VRAM 결측 · 첫 관측 전 {span.before_first}개 · 관측 사이{" "}
+              {span.between}개 · 마지막 관측 후 {span.after_last}개
+            </p>
+          ) : s.sample_count > 0 && s.sample_count === s.missing_count ? (
+            <p>실행 프로세스의 VRAM을 확인한 표본이 없습니다.</p>
+          ) : null}
           <small>
             같은 시점의 실행 프로세스만 합산합니다. 표본 사이의 순간 최대는 더
             높을 수 있습니다.
           </small>
           <details>
             <summary>관측 근거와 제외 구간</summary>
+            {span && (
+              <p>
+                시작 후 첫 VRAM 관측 {elapsed(span.first_ms)} · 마지막 관측{" "}
+                {elapsed(span.last_ms)}
+              </p>
+            )}
             <p>
               시작 전 {d.before}개 · 종료 후 {d.after}개 제외 · 외부 계산 최대{" "}
               {d.external_count_max == null

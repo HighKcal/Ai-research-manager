@@ -185,6 +185,8 @@ def summarize(
         return empty("interval_missing")
     sha = hashlib.sha256()
     previous = count = missing = before = after = gap = offset = 0
+    first_valid = None
+    leading = trailing = 0
     last_valid = start
     peak = ram = low = cpu_start = cpu_end = ram_high = None
     external = external_peak = None
@@ -263,7 +265,12 @@ def summarize(
                 errors[issue if issue in KNOWN_ERRORS else "other"] += 1
             if amount is None:
                 missing += 1
+                trailing += 1
             else:
+                if first_valid is None:
+                    first_valid = stamp
+                    leading = missing
+                trailing = 0
                 gap = max(gap, stamp - last_valid)
                 last_valid = stamp
                 if peak is None or amount > peak:
@@ -296,6 +303,17 @@ def summarize(
         return empty(invalid or "empty_trace", "invalid" if invalid else "missing") | {
             "trace_hash": sha.hexdigest()
         }
+    # A late first PID reading and an internal gap are different evidence.
+    # Preserve the old quality gate and hashes of complete observations.
+    window = {}
+    if missing and first_valid is not None:
+        window["vram_window"] = {
+            "before_first": leading,
+            "between": missing - leading - trailing,
+            "after_last": trailing,
+            "first_ms": (first_valid - start) / 1e6,
+            "last_ms": (last_valid - start) / 1e6,
+        }
     gap = max(gap, end - last_valid)
     complete = (
         attributed
@@ -317,6 +335,7 @@ def summarize(
         "ram_peak_b": ram,
         "free_min_b": low,
         "details": {
+            **window,
             "duration_ms": (end - start) / 1e6,
             "peak_offset_ms": offset / 1e6 if peak is not None else None,
             "before": before,
