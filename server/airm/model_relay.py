@@ -495,6 +495,7 @@ def handler(grant: Record, reserve: Reserve, connect: Open, routing: Routing | N
                 projection = routing.projection if routing else None
                 if projection:
                     require(grant.get("trial") is False and not relay.failure, "model_scope", 403)
+                    require(headers.get(LITE) == "true", "model_route", 403)
                     data = projection.request(data)
                     require(0 < len(data) <= 16384, "model_size")
                     validate(data, grant["model"])
@@ -502,6 +503,7 @@ def handler(grant: Record, reserve: Reserve, connect: Open, routing: Routing | N
                     data = trial_proposal(data)
                     require(len(data) <= LIMIT, "model_size")
                 outgoing = {
+                    **({LITE: "true"} if projection else {}),
                     "Authorization": auth,
                     "ChatGPT-Account-Id": grant["workspace_id"],
                     "Accept": "text/event-stream",

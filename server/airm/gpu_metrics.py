@@ -78,8 +78,8 @@ def payload(candidates: list[Record], model: str) -> Record:
         "stream": True,
         "tool_choice": "none",
         "parallel_tool_calls": False,
-        # Responses Lite requires this even for one turn. The relay creates a
-        # fresh peer with just the two fixed messages below and no history ID.
+        # Match the installed Lite client's context setting. Only the two fixed
+        # messages below leave the relay, without history or cache identifiers.
         "reasoning": {"context": "all_turns"},
         "include": [],
         "input": [
