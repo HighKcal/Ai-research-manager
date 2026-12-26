@@ -323,6 +323,16 @@ function Plan({ w, plan: p, reopen }: PlanProps & { plan: GPUPlan }) {
           : String(g.limits.vram_limit_mib) + " MiB"}{" "}
         · 시작 하한 {String(g.limits.min_vram_mib)} MiB
       </p>
+      {g.adapter === "t23-transformer-8-v1" && (
+        <p>
+          <strong>T23 가변 길이 Transformer</strong> · 시드 179, 유효 배치 32,
+          FP32와 SGD를 유지합니다.{" "}
+          {p.policy.mode === "auto" &&
+            "후보마다 4회 갱신하고 여유가 큰 조합을 우선합니다. "}
+          본 학습 8회 갱신 · 64,512토큰 · 검증 7,680토큰. 초기값과 입력 순서,
+          갱신별 손실, 평가값이 기준과 맞아야 통과합니다.
+        </p>
+      )}
       {g.allocator_test && (
         <p>
           <strong>할당기 제한 시험</strong> · 후보 시험 한도 2,048 MiB, 본

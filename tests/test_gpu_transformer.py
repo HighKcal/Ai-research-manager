@@ -337,3 +337,70 @@ def test_t11_t12_t21_changed_probe_export_blocks_further_issues(lab, monkeypatch
         )
         with pytest.raises(Problem, match="archive_gpu_report"):
             gpu_plans.check_records(db)
+
+
+@pytest.mark.parametrize("error", ["none", "sign", "order", "weights", "probe_weights", "correct"])
+def test_t23_final_pc_readback_checks_every_export_and_the_sign_of_small_deltas(
+    lab, monkeypatch, cpu_runs, error
+):
+    from decimal import Decimal
+
+    from cuda_evidence import quality, transformer_export
+
+    responses = {}
+    for micro, key, purpose in [
+        (32, "base", "train"),
+        (8, "chosen", "train"),
+        (8, "small", "probe"),
+        (32, "large", "probe"),
+    ]:
+        root, row = cpu_runs[micro, purpose]
+        out = shutil.copytree(root, lab.store.root / "runs" / key / "out")
+        checked = gpu_reports.check(row, out, results.inventory(out, large=True)[0])
+        model = decode((out / "model.json").read_bytes())
+        if key == "large" and error == "correct":
+            model["correct"] += 1
+            (out / "model.json").write_text(encode(model))
+            checked["model_hash"] = fingerprint(model)
+        if (key == "small" and error == "probe_weights") or (
+            key == "chosen" and error == "weights"
+        ):
+            raw = out / "weights.f32"
+            data = raw.read_bytes()
+            raw.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        if purpose == "probe":
+            if (key, error) in {("small", "probe_weights"), ("large", "correct")}:
+                with pytest.raises(Problem, match="trial_transformer"):
+                    transformer_export(out, checked, 4)
+                return
+            transformer_export(out, checked, 4)
+            continue
+        if key == "chosen" and error == "order":
+            checked["input_hashes"].reverse()
+        responses["/runs/" + key] = {
+            "gpu_summary": {"details": {"report": checked}},
+            "metrics": row["plan"]["evaluation"] | {"value": model["loss"]},
+        }
+
+    a, b = [responses["/runs/" + k]["metrics"] for k in ("base", "chosen")]
+    change = float(Decimal(str(b["value"])) - Decimal(str(a["value"])))
+    assert change < 0
+    responses["/compare?baseline_id=base&target_id=chosen&metric=cross_entropy"] = {
+        "base": {"run_id": "base", "metrics": a},
+        "target": {"run_id": "chosen", "baseline_id": "base", "metrics": b},
+        "hypothesis": "unjudged",
+        "comparability": "qualified",
+        "reason": None,
+        "unit": "nats",
+        "delta": -change if error == "sign" else change,
+        "direction": "worse" if error == "sign" else "improved",
+    }
+    monkeypatch.setattr(lab.pc, "get", responses.__getitem__)
+    if error == "none":
+        quality(lab, "base", "chosen", transformer=True)
+        record = decode((lab.path / "quality.json").read_bytes())
+        assert record["maximum_weight_delta"] < 1e-5
+    else:
+        assert error in ("sign", "weights", "order")
+        with pytest.raises(Problem):
+            quality(lab, "base", "chosen", transformer=True)

@@ -39,7 +39,21 @@ def test_t23_stop_only_the_attached_disposable_process(lab, monkeypatch, status)
 
 
 @pytest.mark.parametrize(
-    "error", ["none", "last_input", "initial", "tokens", "score", "ledger", "late_loss"]
+    "error",
+    [
+        "none",
+        "last_input",
+        "initial",
+        "tokens",
+        "score",
+        "ledger",
+        "late_loss",
+        "wrong_delta",
+        "wrong_direction",
+        "wrong_unit",
+        "bool_delta",
+        "stale_value",
+    ],
 )
 def test_t23_both_full_runs_need_independent_agreement(lab, monkeypatch, error):
     from cuda_evidence import quality
@@ -76,7 +90,13 @@ def test_t23_both_full_runs_need_independent_agreement(lab, monkeypatch, error):
         }
         records["/runs/" + key] = {
             "gpu_summary": {"details": {"report": report}},
-            "metrics": {"value": 0, "denominator": 256},
+            "metrics": {
+                "value": 0,
+                "denominator": 256,
+                "metric": "mse",
+                "unit": "MSE",
+                "direction": "lower",
+            },
         }
     target = records["/runs/b"]
     last = target["gpu_summary"]["details"]["report"]
@@ -89,11 +109,17 @@ def test_t23_both_full_runs_need_independent_agreement(lab, monkeypatch, error):
     if error == "score":
         target["metrics"]["value"] = 0.01
     records["/compare?baseline_id=a&target_id=b&metric=mse"] = {
-        "base": {"run_id": "a"},
-        "target": {"run_id": "b", "baseline_id": "other" if error == "ledger" else "a"},
+        "base": {"run_id": "a", "metrics": records["/runs/a"]["metrics"]},
+        "target": {
+            "run_id": "b",
+            "baseline_id": "other" if error == "ledger" else "a",
+            "metrics": target["metrics"] | ({"value": 0.2} if error == "stale_value" else {}),
+        },
         "hypothesis": "unjudged",
         "comparability": "qualified",
-        "delta": 0,
+        "delta": 1 if error == "wrong_delta" else False if error == "bool_delta" else 0,
+        "direction": "worse" if error == "wrong_direction" else "equal",
+        "unit": "nats" if error == "wrong_unit" else "MSE",
         "reason": None,
     }
     monkeypatch.setattr(lab.pc, "get", records.__getitem__)
@@ -436,3 +462,41 @@ def test_t23_freezing_cannot_be_combined_with_an_execution(tmp_path, monkeypatch
             ]
         )
     assert error.value.code == 2 and not calls
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["ok", "early", "late", "at_end", "probe", "absent", "open", "key", "duplicate", "unrelated"],
+)
+def test_t23_window_closed_within_this_plan_main_training_only(case):
+    from cuda_evidence import check_close
+
+    main = {
+        "started_ns": 201,
+        "ended_ns": 400,
+        "run_id": "train",
+        "plan": {"gpu": {"purpose": "train", "gpu_plan_id": "this"}},
+    }
+    probe = {
+        "started_ns": 100,
+        "ended_ns": 200,
+        "run_id": "probe",
+        "plan": {"gpu": {"purpose": "probe", "gpu_plan_id": "this"}},
+    }
+    runs = [probe, main]
+    timing = {"plan": "this", "begin_ns": 80, "end_ns": 410, "closed_ns": 205}
+    if case in ("early", "late", "at_end", "probe"):
+        timing["closed_ns"] = {"early": 200, "late": 401, "at_end": 400, "probe": 140}[case]
+    if case == "absent":
+        del timing["closed_ns"]
+    if case == "key":
+        timing["plan"] = "foreign"
+    if case == "duplicate":
+        runs.append(main)
+    if case == "unrelated":
+        main["plan"]["gpu"]["gpu_plan_id"] = "foreign"
+    if case == "ok":
+        check_close(timing, "this", runs, True)
+    else:
+        with pytest.raises(Problem, match="trial_page"):
+            check_close(timing, "this", runs, case != "open")

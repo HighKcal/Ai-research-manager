@@ -431,6 +431,7 @@ export function GpuAdvisor({
     prior?.profile_id ?? profiles[0]?.profile_id ?? "",
   );
   const profile = profiles.find((r) => r.profile_id === id);
+  const transformer = profile?.spec.adapter === "t23-transformer-8-v1";
   const [space, headroom] = useState("768");
   const [locked, independent] = useState<string[]>(
     prior?.policy.independent ?? [],
@@ -471,7 +472,17 @@ export function GpuAdvisor({
     row,
     w.snap.batches.flatMap((b) => b.runs),
   );
+  const trialReady =
+    !transformer ||
+    (String(row.seed) === "179" &&
+      (mode !== "auto" ||
+        (limits.unmeasured &&
+          Number(limits.probes) > 0 &&
+          Number(limits.probes) <= allowed.length &&
+          Number(limits.timeout) <= 40 &&
+          limits.goal === "memory")));
   const allowedPlan =
+    trialReady &&
     available &&
     independentRow &&
     (mode !== "auto" ||
@@ -620,10 +631,18 @@ export function GpuAdvisor({
   return (
     <details className="gpu-panel">
       <summary>GPU 설정 검토</summary>
-      <p>
-        기본은 자유 실행입니다. 추천 계산은 조건을 바꾸거나 실행을 등록하지
-        않습니다.
-      </p>
+      {transformer ? (
+        <p>
+          T23 가변 길이 Transformer는 계획 전용입니다. 시드 179, 유효 배치 32로
+          원안을 재현하거나 여유 우선 자동 선택을 사용하세요. 시험은 4회, 본
+          학습은 8회 갱신합니다.
+        </p>
+      ) : (
+        <p>
+          기본은 자유 실행입니다. 추천 계산은 조건을 바꾸거나 실행을 등록하지
+          않습니다.
+        </p>
+      )}
       {id && !profile && (
         <p role="alert">
           선택한 프로필이 폐기됐습니다. 새 프로필을 직접 선택하세요.
@@ -681,10 +700,22 @@ export function GpuAdvisor({
             onChange={(e) => {
               optIn(false);
               changeMode(e.target.value as Policy["mode"]);
-              editLimits(initialBudget);
+              editLimits(
+                transformer
+                  ? {
+                      ...initialBudget,
+                      goal: "memory",
+                      timeout: "40",
+                      total: "200",
+                      valid: "300",
+                    }
+                  : initialBudget,
+              );
             }}
           >
-            <option value="recommend">자유 실행 · 직접 추천 선택</option>
+            <option value="recommend">
+              {transformer ? "계획 방식 선택" : "자유 실행 · 직접 추천 선택"}
+            </option>
             {profile?.spec.level !== "L1" && (
               <option value="auto">자동 선택 · 한도 지정</option>
             )}
@@ -704,8 +735,9 @@ export function GpuAdvisor({
           {profile?.spec.cuda_trial && (
             <p>
               이 합성 예제는 RTX 5060 Ti 8GB 실측용입니다. 시작 여유 5,120 MiB
-              이상, VRAM 3,072 MiB·RAM 6,144 MiB·120초 이내에서 단계별 확인을
-              기다립니다. 이 대기 시간도 실행 비용에 포함됩니다.
+              이상, VRAM 3,072 MiB·RAM 6,144 MiB·{transformer ? 40 : 120}초
+              이내에서 단계별 확인을 기다립니다. 이 대기 시간도 실행 비용에
+              포함됩니다.
             </p>
           )}
           {!available && (
@@ -734,6 +766,7 @@ export function GpuAdvisor({
                   선택 목표
                   <select
                     value={limits.goal}
+                    disabled={transformer}
                     onChange={(e) =>
                       editLimits({
                         ...limits,
@@ -936,9 +969,10 @@ export function GpuAdvisor({
                 </p>
               )}
               <p>
-                시험은 최대 32건입니다. 검증한 이력이 없으면 시험 통과가
-                필요합니다. 실패하거나 시작하지 못한 시도도 발급할 때
-                차감됩니다.
+                {transformer
+                  ? "허용 조합 수 이내로 시험을 1~2건 지정하고 한 건당 40초 이내에서 미측정 후보 시험을 허용하세요."
+                  : "시험은 최대 32건입니다. 검증한 이력이 없으면 시험 통과가 필요합니다."}{" "}
+                실패하거나 시작하지 못한 시도도 발급할 때 차감됩니다.
               </p>
             </>
           ) : (
@@ -947,10 +981,16 @@ export function GpuAdvisor({
               설정하세요.
             </p>
           )}
+          {transformer && String(row.seed) !== "179" && (
+            <p role="alert">시드를 179로 지정하세요.</p>
+          )}
           {!policy && (
             <p role="alert">
-              유효 시간은 1~604800초, 시험은 0~32건입니다. 시험 시간은
-              1~86400초이며 전체 시간은 한 건 이상이어야 합니다.
+              유효 시간은 1~604800초입니다.{" "}
+              {transformer
+                ? "시험 시간은 한 건당 최대 40초입니다."
+                : "시험은 0~32건, 시험 시간은 1~86400초입니다."}{" "}
+              전체 시간은 한 건 이상이어야 합니다.
             </p>
           )}
         </>
@@ -1032,7 +1072,12 @@ export function GpuAdvisor({
       )}
       <button
         type="button"
-        disabled={pending || w.busy || !policy || (planning && !allowedPlan)}
+        disabled={
+          pending ||
+          w.busy ||
+          !policy ||
+          (planning ? !allowedPlan : transformer)
+        }
         onClick={() => void calculate()}
       >
         {pending ? "확인 중…" : planning ? "계획 미리보기" : "추천 계산"}

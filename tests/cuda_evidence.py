@@ -2,17 +2,21 @@
 
 import itertools
 import math
+import struct
+from decimal import Decimal
+from pathlib import Path
 
 from manual_t23 import save
 from t23_workloads import MIB
 
 from airm import gpu_meter
-from airm.common import Record, decode, digest, fingerprint, require
+from airm.common import Record, decode, digest, encode, fingerprint, require
 from tests.support import Lab
 
 TIMEOUT = 40
 PAIRS = [[1, 16], [16, 1]]
 SEED = 123
+TRANSFORMER = ("transformer-fixed", "transformer-auto")
 
 
 def verify_allocator(lab: Lab, runs: list[Record]):
@@ -65,7 +69,44 @@ def verify_allocator(lab: Lab, runs: list[Record]):
     )
 
 
-def verify(lab: Lab, key: str, name: str, cap: int, site: str, uuid: str) -> str:
+def check_close(timing: Record, key: str, runs: list[Record], closed: bool):
+    """A new page alone cannot prove disconnection during the original main run."""
+    main = [r for r in runs if r["plan"]["gpu"]["purpose"] == "train"]
+    stamp = timing.get("closed_ns")
+    require(
+        closed
+        and timing["plan"] == key
+        and len(main) == 1
+        and main[0]["plan"]["gpu"]["gpu_plan_id"] == key
+        and type(stamp) is int
+        and timing["begin_ns"]
+        <= main[0]["started_ns"]
+        <= stamp
+        < main[0]["ended_ns"]
+        <= timing["end_ns"],
+        "trial_page",
+    )
+
+
+def transformer_export(out: Path, report: Record, updates: int) -> tuple[Record, bytes]:
+    """Verify each probe again after the last service exits, as well as the final exports."""
+    model = decode((out / "model.json").read_bytes())
+    size = 249616 * 4
+    with (out / "weights.f32").open("rb") as file:
+        raw = file.read(size + 1)
+    require(
+        len(raw) == size
+        and fingerprint(model) == report["model_hash"]
+        and digest(raw) == model["weights_sha256"] == report["weights_hash"]
+        and model["update"] == report["updates"] == updates
+        and model["denominator"] == 7680
+        and model["correct"] == {4: 745, 8: 1042}[updates],
+        "trial_transformer",
+    )
+    return model, raw
+
+
+def verify(lab: Lab, key: str, name: str, cap: int, site: str, uuid: str, *, closed: bool) -> str:
     plan = lab.pc.get("/gpu-plans/" + key)
     save(lab.path / (name + ".result.json"), plan)
     require(plan["state"] == "completed" and plan["issued"] == cap, "trial_incomplete")
@@ -76,6 +117,7 @@ def verify(lab: Lab, key: str, name: str, cap: int, site: str, uuid: str) -> str
     )
     runs = []
     restore = name in ("checkpoint", "save")
+    transformer = name in TRANSFORMER
     for a in plan["attempts"]:
         r = lab.pc.get("/runs/" + a["run_id"])
         runs.append(r)
@@ -90,6 +132,18 @@ def verify(lab: Lab, key: str, name: str, cap: int, site: str, uuid: str) -> str
         denied = name == "allocator" and a["purpose"] == "train"
         paused = restore and a["purpose"] == "train"
         code = 75 if paused else int(denied)
+        updates = 1 if denied else 4 if paused else 3 if phase == "probe" else 10
+        if transformer:
+            updates = 4 if phase == "probe" else 8
+            transformer_export(folder / "out", report, updates)
+            require(
+                tag["adapter"] == "t23-transformer-8-v1"
+                and report["samples"] == 32 * updates
+                and report["tokens"] == 32256 * (updates // 4)
+                and report["timed_units"] == report["tokens"] - 12288
+                and (not (folder / "out" / "metrics.json").exists()) == (phase == "probe"),
+                "trial_transformer",
+            )
         require(
             a["verdict"]
             == (
@@ -118,13 +172,13 @@ def verify(lab: Lab, key: str, name: str, cap: int, site: str, uuid: str) -> str
             and r["invocation"] == r["unit_result"]["InvocationID"]
             and p["parameters"] == {"mb": m, "ga": ga, "phase": phase}
             and pair in plan["pairs"]
-            and int(p["seed"]) == SEED
+            and int(p["seed"]) == (179 if transformer else SEED)
             and actual["argv"]
             == p["argv"]
             == [
                 p["environment"]["research"]["python"],
                 "-SBu",
-                "/code/adapter.py",
+                "/code/transformer.py" if transformer else "/code/adapter.py",
                 "--mb",
                 str(m),
                 "--ga",
@@ -141,8 +195,7 @@ def verify(lab: Lab, key: str, name: str, cap: int, site: str, uuid: str) -> str
             and g["run_peak_b"] > 0
             and g["details"]["cuda_window"]["quality"] == "complete"
             and report["actual_config"]["pair"] == pair
-            and report["updates"]
-            == (1 if denied else 4 if paused else 3 if phase == "probe" else 10)
+            and report["updates"] == updates
             and report["status"]
             == ("failed" if denied else "checkpoint_exit" if paused else "verified")
             and (denied or report["throughput"] > 0)
@@ -156,6 +209,7 @@ def verify(lab: Lab, key: str, name: str, cap: int, site: str, uuid: str) -> str
             and decode((folder / "end.json").read_bytes())["ended_ns"] == r["ended_ns"],
             "trial_evidence",
         )
+    check_close(decode((lab.path / (name + ".timing.json")).read_bytes()), key, runs, closed)
     if name == "allocator":
         verify_allocator(lab, runs)
     if name in ("save", "shrink"):
@@ -194,6 +248,18 @@ def verify(lab: Lab, key: str, name: str, cap: int, site: str, uuid: str) -> str
         ),
         "trial_choice",
     )
+    if name == TRANSFORMER[1]:
+        left, right, training = runs
+        a, b = (v["gpu_summary"]["details"]["report"] for v in (left, right))
+        body = training["gpu_summary"]["details"]["report"]
+        require(
+            [x["actual_config"]["pair"] for x in (a, b)] == [[8, 4], [32, 1]]
+            and a["initial_hash"] == b["initial_hash"] == body["initial_hash"]
+            and a["input_hashes"] == b["input_hashes"] == body["input_hashes"][:4]
+            and chosen["reason"] == "headroom"
+            and plan["policy"]["goal"] == "memory",
+            "trial_transformer",
+        )
     return main["run_id"]
 
 
@@ -316,9 +382,38 @@ def prefix(lab: Lab, row: Record, baseline: str, steps: list[Record]):
     return prior + steps, initial["input_hashes"] + report["input_hashes"], initial["initial_hash"]
 
 
-def quality(lab: Lab, baseline: str, selected: str):
+def check_delta(comparison: Record, rows: list[Record], metric: str):
+    left, right = [row["metrics"] for row in rows]
+    unit, denominator = ("MSE", 256) if metric == "mse" else ("nats", 7680)
+    require(
+        all(
+            type(m["value"]) in (float, int)
+            and math.isfinite(m["value"])
+            and m["metric"] == metric
+            and m["direction"] == "lower"
+            and m["unit"] == unit
+            and m["denominator"] == denominator
+            for m in (left, right)
+        )
+        and encode(comparison["base"]["metrics"]) == encode(left)
+        and encode(comparison["target"]["metrics"]) == encode(right)
+        and comparison["unit"] == unit,
+        "trial_comparison",
+    )
+    delta = Decimal(str(right["value"])) - Decimal(str(left["value"]))
+    direction = "improved" if delta < 0 else "worse" if delta > 0 else "equal"
+    require(
+        type(comparison["delta"]) in (int, float)
+        and comparison["delta"] == float(delta)
+        and comparison["direction"] == direction,
+        "trial_comparison",
+    )
+
+
+def quality(lab: Lab, baseline: str, selected: str, *, transformer: bool = False):
     """Check both full programs independently of eligibility and product grading."""
-    comparison = lab.pc.get(f"/compare?baseline_id={baseline}&target_id={selected}&metric=mse")
+    metric = "cross_entropy" if transformer else "mse"
+    comparison = lab.pc.get(f"/compare?baseline_id={baseline}&target_id={selected}&metric={metric}")
     save(lab.path / "comparison.json", comparison)
     require(
         comparison["base"]["run_id"] == baseline
@@ -330,9 +425,14 @@ def quality(lab: Lab, baseline: str, selected: str):
         and comparison["reason"] is None,
         "trial_comparison",
     )
+    keys = (baseline, selected)
+    rows = [lab.pc.get("/runs/" + key) for key in keys]
+    check_delta(comparison, rows, metric)
+    if transformer:
+        transformer_quality(lab, keys, rows)
+        return
     values = []
-    for key in (baseline, selected):
-        row = lab.pc.get("/runs/" + key)
+    for key, row in zip(keys, rows, strict=True):
         report = row["gpu_summary"]["details"]["report"]
         out = lab.store.root / "runs" / key / "out"
         stages = (out / "airm-steps.jsonl").read_bytes()
@@ -387,6 +487,67 @@ def quality(lab: Lab, baseline: str, selected: str):
             for k in ("weights", "ema", "mse", "reference_mse", "loss")
             for a, b in zip(left[k], right[k], strict=True)
         ),
+        "trial_quality",
+    )
+
+
+def transformer_quality(lab: Lab, keys: tuple[str, str], rows: list[Record]):
+    """Read bounded raw FP32 vectors; do not load training code or Python objects."""
+    vectors = []
+    values = []
+    for key, row in zip(keys, rows, strict=True):
+        report = row["gpu_summary"]["details"]["report"]
+        config = report["actual_config"]
+        out = lab.store.root / "runs" / key / "out"
+        stages = (out / "airm-steps.jsonl").read_bytes()
+        model, raw = transformer_export(out, report, 8)
+        steps = [s for s in map(decode, stages.splitlines()) if s["optimizer_applied"]]
+        require(
+            digest(stages) == report["steps_hash"]
+            and len(steps) == len(report["input_hashes"]) == report["updates"] == 8
+            and [s["valid_units"] for s in steps] == [12288, 7680, 6912, 5376] * 2
+            and [s["shape_bucket"] for s in steps] == [384, 384, 288, 192] * 2
+            and report["samples"] == 256
+            and report["tokens"] == 64512
+            and config["effective_batch"] == 32
+            and config["model"] == "t23-transformer-8-v1"
+            and row["metrics"]["denominator"] == model["denominator"] == 7680
+            and row["metrics"]["value"] == model["loss"],
+            "trial_measure",
+        )
+        vectors.append(raw)
+        values.append(
+            {
+                "initial": report["initial_hash"],
+                "inputs": report["input_hashes"],
+                "order": [s["sample_hash"] for s in steps],
+                "config": {k: v for k, v in config.items() if k != "pair"},
+                "pair": config["pair"],
+                "correct": model["correct"],
+                "loss": [
+                    model["initial_loss"],
+                    *[s["loss"] / s["valid_units"] for s in steps],
+                    model["loss"],
+                ],
+                "weights": model["weights_sha256"],
+            }
+        )
+    left, right = values
+    maximum = 0.0
+    equal = True
+    for (a,), (b,) in zip(*(struct.iter_unpack("<f", v) for v in vectors), strict=True):
+        maximum = max(maximum, abs(a - b))
+        equal = equal and close(a, b)
+    save(
+        lab.path / "quality.json",
+        {"values": values, "maximum_weight_delta": maximum, "abs": 1e-5, "rel": 1e-5},
+    )
+    require(
+        left["pair"] == [32, 1]
+        and right["pair"] in ([8, 4], [32, 1])
+        and equal
+        and all(left[k] == right[k] for k in ("initial", "inputs", "order", "config", "correct"))
+        and all(close(a, b) for a, b in zip(left["loss"], right["loss"], strict=True)),
         "trial_quality",
     )
 

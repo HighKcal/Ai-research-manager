@@ -16,6 +16,11 @@ const labels: Record<string, string> = {
   gpu_disabled: "PC 관리자가 이 서버의 GPU 계획을 껐습니다.",
   gpu_independent: "계획은 다른 행에 의존하지 않는 한 조건으로 작성하세요.",
   gpu_expired: "권한 기한이나 부팅 상태가 바뀌었습니다. 새 계획을 검토하세요.",
+  gpu_transformer:
+    "T23 전용 코드 세 파일과 프로필을 확인하세요. 시드 179로 원안 재현 또는 여유 우선 자동 선택을 사용하세요.",
+  gpu_loss:
+    "손실이 유한한 값인지, 고정된 합성 예제의 허용 오차 안인지 확인하세요.",
+  gpu_model: "저장된 모델과 실행 기록이 일치하지 않습니다.",
   gpu_adapter: "지원하는 어댑터의 코드·환경·입출력과 일치하지 않습니다.",
   gpu_probe_reserved:
     "시험 목적 인자는 위임된 계획 안에서만 사용할 수 있습니다.",

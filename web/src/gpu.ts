@@ -8,6 +8,7 @@ export type Profile = {
   version: number;
   spec: {
     level: "L1" | "L2" | "L3";
+    adapter?: string | null;
     cuda_trial?: "bounded-v1";
     allocator_test?: "allocation-test-v1";
     workload: string;
@@ -552,6 +553,7 @@ export type GPUPlan = {
   remaining: number;
   max_starts: number;
   grant: {
+    adapter?: "t23-transformer-8-v1";
     cuda_trial?: "bounded-v1";
     allocator_test?: "allocation-test-v1";
     advice?: AdviceRef;

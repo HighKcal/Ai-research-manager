@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pynvml
 from conftest import Services
-from cuda_evidence import PAIRS, SEED, TIMEOUT, quality, verify
+from cuda_evidence import PAIRS, SEED, TIMEOUT, TRANSFORMER, quality, verify
 from manual_cuda import finish
 from manual_t23 import idle, save
 from playwright.sync_api import expect, sync_playwright
@@ -23,7 +23,7 @@ from t23_observer import check_target, preflight, read_gpu, safe
 from t23_workloads import MIB, MIN_FREE, RAM, VRAM
 from test_browser import sign_in
 
-from airm import devices, gpu_meter, gpu_plans, gpu_quota, gpu_reports, research
+from airm import devices, gpu_meter, gpu_plans, gpu_quota, gpu_reports, gpu_transformer, research
 from airm.catalog import Specification, register_root
 from airm.common import PLATFORM, Record, boot_id, decode, digest, encode, now, require
 from airm.db import Store, overlaps, private_directory
@@ -36,7 +36,15 @@ EXAMPLE = PLATFORM / "configs/gpu"
 WINDOW = 300
 
 
-def recipe(root: Path, venv: Path, uuid: str) -> tuple[Specification, Record]:
+def recipe(
+    root: Path, venv: Path, uuid: str, *, transformer: bool = False
+) -> tuple[Specification, Record]:
+    if transformer:
+        spec = decode((EXAMPLE / "transformer.project.json").read_bytes())
+        spec.update(root=str(root), gpu_uuid=uuid)
+        spec["research"]["venv"] = str(venv)
+        profile = decode((EXAMPLE / "transformer.profile.json").read_bytes())
+        return Specification.model_validate(spec), profile
     spec = decode((EXAMPLE / "project.example.json").read_bytes())
     spec.update(root=str(root), gpu_uuid=uuid)
     spec["research"].update(
@@ -89,7 +97,9 @@ def register(page, profile: Record) -> tuple[str, str, str]:
         page.get_by_text("GPU 학습 프로필", exact=True).click()
     page.get_by_label("프로필 JSON").fill(encode(profile))
     saved = post(page, "/gpu-profiles", button(page, "프로필 등록"))
-    expect(page.get_by_text(profile["level"] + " · regression", exact=True).first).to_be_visible()
+    expect(
+        page.get_by_text(profile["level"] + " · " + profile["workload"], exact=True).first
+    ).to_be_visible()
     return pid, rev["revision_id"], saved["profile_id"]
 
 
@@ -103,9 +113,13 @@ def proposal(
     page.get_by_label("묶음 이름").fill(name)
     page.get_by_label("조건 이름", exact=True).fill(name)
     page.get_by_role("combobox", name="장치", exact=True).select_option("gpu")
-    page.get_by_label("mb", exact=True).select_option("1")
-    page.get_by_label("ga", exact=True).select_option("16")
-    page.get_by_label("시드", exact=True).fill(str(SEED))
+    transformer = name in TRANSFORMER
+    available = gpu_transformer.PAIRS if transformer else PAIRS
+    mb, ga = available[0]
+    seed = 179 if transformer else SEED
+    page.get_by_label("mb", exact=True).select_option(str(mb))
+    page.get_by_label("ga", exact=True).select_option(str(ga))
+    page.get_by_label("시드", exact=True).fill(str(seed))
     page.get_by_role("combobox", name="비교 기준", exact=True).select_option(baseline or "")
     page.get_by_text("GPU 설정 검토", exact=True).click()
     page.get_by_label("남길 여유 (MiB)").fill("1536")
@@ -114,13 +128,15 @@ def proposal(
     restore = name in ("checkpoint", "save")
     control = name in ("save", "shrink")
     level = "L3" if restore or control or name == "continuous" else "L2"
-    pairs = PAIRS if auto and not restore else PAIRS[:1]
+    pairs = available if auto and not restore else available[:1]
     extra = int(restore or allocation)
     page.get_by_role("combobox", name="실행 방식", exact=True).select_option(
         "auto" if auto else "reproduce"
     )
     page.get_by_label("시작 권한 유효 시간 (초)").fill("300")
     if auto:
+        if transformer:
+            expect(page.get_by_label("선택 목표")).to_have_value("memory")
         page.get_by_label("시험 횟수 상한").fill(str(len(pairs)))
         page.get_by_label("시험 한 건 (초)").fill(str(TIMEOUT))
         page.get_by_label("시험 전체 (초)").fill("200")
@@ -178,8 +194,9 @@ def proposal(
         and grant["limits"]["sharing"] == "available"
         and original["name"] == name
         and original["baseline"] == baseline
-        and int(original["seed"]) == SEED
-        and original["parameters"] == {"mb": 1, "ga": 16, "phase": "train"}
+        and grant.get("adapter") == (gpu_transformer.NAME if transformer else None)
+        and int(original["seed"]) == seed
+        and original["parameters"] == {"mb": mb, "ga": ga, "phase": "train"}
         and policy["mode"] == ("auto" if auto else "reproduce")
         and policy["allow"] == (["micro_accum_pair"] if auto else [])
         and policy["headroom_mib"] == 1536
@@ -204,7 +221,7 @@ def proposal(
         and policy["max_extra_runs"] == extra
         and policy["advice"] == "off"
         and policy["reuse"] == ("from_start" if allocation else "checkpoint" if restore else "none")
-        and policy["goal"] == "throughput",
+        and policy["goal"] == ("memory" if transformer and auto else "throughput"),
         "trial_scope",
     )
     save(lab.path / (name + ".draft.json"), draft)
@@ -212,8 +229,12 @@ def proposal(
     if not card.locator("xpath=self::*[@open]").count():
         card.locator(":scope > summary").click()
     card.get_by_text("원안 명령·변경 전후·승인 범위").click()
-    for s in ("adapter.py", "시작 기한", f"0 / {cap}건", f"VRAM {VRAM} MiB", "1 × 16"):
+    entry = "transformer.py" if transformer else "adapter.py"
+    for s in (entry, "시작 기한", f"0 / {cap}건", f"VRAM {VRAM} MiB", f"{mb} × {ga}"):
         expect(card).to_contain_text(s)
+    if transformer:
+        expect(card).to_contain_text("본 학습 8회 갱신")
+        expect(card).to_contain_text("64,512토큰")
     if allocation:
         expect(card).to_contain_text("할당기 제한 시험")
         expect(card).to_contain_text("128 MiB")
@@ -222,7 +243,7 @@ def proposal(
     if control:
         expect(card).to_contain_text("실제 CUDA 도중 조절 최대 1회")
         expect(card).to_contain_text("시험용 여유 기준 8,192 MiB")
-    if control:
+    if control or transformer:
         for width in (390, 375, 320):
             page.set_viewport_size({"width": width, "height": 840})
             expect(card.get_by_role("button", name="GPU 계획 수락")).to_be_visible()
@@ -431,7 +452,7 @@ def run_case(
             pynvml.nvmlShutdown()
             save(lab.path / (name + ".timing.json"), timing | {"end_ns": time.monotonic_ns()})
     idle()
-    return verify(lab, key, name, cap, site, uuid)
+    return verify(lab, key, name, cap, site, uuid, closed=page.is_closed())
 
 
 def revisit(browser, lab: Lab, services: Services, ids, name: str, cap: int):
@@ -507,8 +528,18 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
     require(runtime == installed, "trial_inputs")
     source = folder / "project"
     source.mkdir(mode=0o700)
-    shutil.copyfile(EXAMPLE / "adapter.py", source / "adapter.py")
-    require(digest((source / "adapter.py").read_bytes()) == gpu_reports.ENTRY_HASH, "trial_inputs")
+    hashes = {"adapter.py": gpu_reports.ENTRY_HASH}
+    if scenario == "transformer":
+        config, profile = recipe(source, venv, uuid, transformer=True)
+        require(research.environment(config.model_dump()) == runtime, "trial_inputs")
+        hashes.update(
+            {"t23.py": gpu_transformer.SOURCE_HASH, "transformer.py": gpu_transformer.ENTRY_HASH}
+        )
+    entry = "transformer.py" if scenario == "transformer" else "adapter.py"
+    require(config.entry == entry and set(config.files) == set(hashes), "trial_inputs")
+    for filename, expected_hash in hashes.items():
+        shutil.copyfile(EXAMPLE / filename, source / filename)
+        require(digest((source / filename).read_bytes()) == expected_hash, "trial_inputs")
     expected = 3 if scenario == "shrink" else 4
     if scenario in ("checkpoint", "save", "shrink"):
         profile.update(
@@ -524,7 +555,8 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
             "live": live,
             "scenario": scenario,
             "site": runtime["site_hash"],
-            "source": gpu_reports.ENTRY_HASH,
+            "source": hashes[entry],
+            "sources": hashes,
             "preflight": preflight(folder, uuid),
             "max_attempts": expected if live else 0,
         },
@@ -554,6 +586,8 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
             try:
                 ids = register(page, profile)
                 cases = (("fixed", 1), ("automatic", 3))
+                if scenario == "transformer":
+                    cases = ((TRANSFORMER[0], 1), (TRANSFORMER[1], 3))
                 if scenario in ("checkpoint", "save"):
                     cases = (("continuous", 1), (scenario, 3))
                 if scenario == "shrink":
@@ -587,7 +621,7 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
                         if baseline is None:
                             baseline = rid
                         else:
-                            quality(lab, baseline, rid)
+                            quality(lab, baseline, rid, transformer=scenario == "transformer")
                         page = revisit(browser, lab, services, ids, name, cap)
                     else:
                         if not card.locator("xpath=self::*[@open]").count():
@@ -644,7 +678,7 @@ def main(argv: list[str] | None = None):
     parser.add_argument("--runtime", type=Path, help="pinned runtime.json")
     parser.add_argument(
         "--scenario",
-        choices=["selection", "allocator", "checkpoint", "save", "shrink"],
+        choices=["selection", "allocator", "checkpoint", "save", "shrink", "transformer"],
         help="allocator requires specific permission for one deliberate per-process OOM",
     )
     args = parser.parse_args(argv)
