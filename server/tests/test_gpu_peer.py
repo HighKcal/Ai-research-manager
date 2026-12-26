@@ -262,6 +262,30 @@ def test_t19_static_summary_over_real_local_relay(lab, monkeypatch, case, expect
     assert len(fake.contacts) == n
 
 
+def test_t19_stop_while_waiting_for_thread_never_begins_turn(lab, monkeypatch):
+    c = Comparison(lab, monkeypatch).open()
+    fake = Fake(c, monkeypatch, "delayed_start")
+    c.submit()
+    read = gpu_exchange.Stdio.event
+
+    def stop_before_delivery(peer, seconds=0):
+        frame = read(peer, seconds)
+        if frame and frame.get("method") == "thread/started":
+            assert [method for method, _ in fake.contacts] == ["GET"]
+            fake.stop.set()
+        return frame
+
+    def unexpected_begin(*args):
+        pytest.fail("A stopped comparison must not submit even the local turn")
+
+    monkeypatch.setattr(gpu_exchange.Stdio, "event", stop_before_delivery)
+    monkeypatch.setattr(gpu_exchange.Stdio, "begin", unexpected_begin)
+    row = fake.run(c)
+    assert fake.stop.is_set() and row["state"] == "stale" and "result" not in row
+    assert [method for method, _ in fake.contacts] == ["GET"]
+    c.check(1)
+
+
 @pytest.mark.parametrize("case", ["recover", "stop", "revoked", "source"])
 def test_t19_no_retry_after_worker_loss_or_scope_change(lab, monkeypatch, case):
     c = Comparison(lab, monkeypatch).open()
