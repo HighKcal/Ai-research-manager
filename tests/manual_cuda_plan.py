@@ -19,14 +19,14 @@ from cuda_evidence import PAIRS, SEED, TIMEOUT, quality, verify
 from manual_cuda import finish
 from manual_t23 import idle, save
 from playwright.sync_api import expect, sync_playwright
-from t23_observer import preflight, read_gpu, safe
+from t23_observer import check_target, preflight, read_gpu, safe
 from t23_workloads import MIB, MIN_FREE, RAM, VRAM
 from test_browser import sign_in
 
-from airm import gpu_meter, gpu_plans, gpu_quota, gpu_reports, research
+from airm import devices, gpu_meter, gpu_plans, gpu_quota, gpu_reports, research
 from airm.catalog import Specification, register_root
 from airm.common import PLATFORM, Record, boot_id, decode, digest, encode, now, require
-from airm.db import overlaps
+from airm.db import Store, overlaps, private_directory
 from airm.files import root_handle
 from airm.jobs import run_row, slot
 from airm.secrets import create_secret
@@ -456,7 +456,8 @@ def revisit(browser, lab: Lab, services: Services, ids, name: str, cap: int):
     return page
 
 
-def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Record, scenario: str):
+def prepare(folder: Path, venv: Path, uuid: str) -> tuple[Specification, Record, Record, Record]:
+    """Freeze or re-check the same identity. Occupancy is always sampled anew."""
     require(
         __debug__
         and folder.is_absolute()
@@ -468,14 +469,46 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
         and venv.is_dir(),
         "trial_paths",
     )
+    config, profile = recipe(folder / "project", venv, uuid)
+    spec = config.model_dump()
+    research.check_locations(Store(folder), spec)
     idle()
-    start = time.monotonic_ns()
+    runtime = research.environment(spec)
+    require(
+        runtime["versions"].get("torch") == "2.16.0+cu132"
+        and digest((EXAMPLE / "adapter.py").read_bytes()) == gpu_reports.ENTRY_HASH,
+        "trial_inputs",
+    )
+    current = devices.probe(
+        {"device": "gpu", "gpu_uuid": uuid, "min_vram_mib": MIN_FREE}, graphics=True
+    )
+    check_target(current, uuid)
+    identity = {
+        k: current[k] for k in ("uuid", "driver", "name", "minor", "total_bytes", "device_count")
+    }
     folder.mkdir(mode=0o700)
+    private_directory(folder)
+    return config, profile, identity, runtime
+
+
+def freeze(folder: Path, venv: Path, uuid: str):
+    _, _, identity, runtime = prepare(folder, venv, uuid)
+    save(folder / "preflight.json", preflight(folder, uuid))
+    save(folder / "runtime.json", runtime)
+    save(folder / "device.json", identity)
+    print("device and runtime pinned, no services or training", flush=True)
+
+
+def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Record, scenario: str):
+    start = time.monotonic_ns()
+    uuid = device["uuid"]
+    config, profile, current, installed = prepare(folder, venv, uuid)
+    require(all(device.get(k) == v for k, v in current.items()), "trial_device")
+    require(runtime == installed, "trial_inputs")
     source = folder / "project"
     source.mkdir(mode=0o700)
     shutil.copyfile(EXAMPLE / "adapter.py", source / "adapter.py")
-    uuid = device["uuid"]
-    config, profile = recipe(source, venv, uuid)
+    require(digest((source / "adapter.py").read_bytes()) == gpu_reports.ENTRY_HASH, "trial_inputs")
     expected = 3 if scenario == "shrink" else 4
     if scenario in ("checkpoint", "save", "shrink"):
         profile.update(
@@ -483,24 +516,6 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
         )
     if scenario == "allocator":
         profile.update(allocator_test=gpu_quota.NAME)
-    require(
-        research.environment(config.model_dump()) == runtime
-        and runtime["versions"]["torch"] == "2.16.0+cu132"
-        and digest((source / "adapter.py").read_bytes()) == gpu_reports.ENTRY_HASH,
-        "trial_inputs",
-    )
-    from airm import devices
-
-    current = devices.probe(
-        {"device": "gpu", "gpu_uuid": uuid, "min_vram_mib": MIN_FREE}, graphics=True
-    )
-    require(
-        all(
-            current.get(k) == device[k]
-            for k in ("uuid", "driver", "name", "minor", "total_bytes", "device_count")
-        ),
-        "trial_device",
-    )
     save(
         folder / "start.json",
         {
@@ -615,29 +630,44 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
     print("confirmed", len(all_runs), "starts, cleaned", flush=True)
 
 
-if __name__ == "__main__":
-    os.umask(0o077)
+def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
+        "--freeze-in", type=Path, help="pin local device and runtime, no project or worker"
+    )
     mode.add_argument("--check-in", type=Path, help="real PC acceptance and stop, no worker")
     mode.add_argument("--run-in", type=Path, help="actual CUDA jobs on a disposable project")
     parser.add_argument("--venv", type=Path, required=True)
-    parser.add_argument("--device", type=Path, required=True)
-    parser.add_argument("--runtime", type=Path, required=True)
+    parser.add_argument("--gpu-uuid", help="required only for --freeze-in")
+    parser.add_argument("--device", type=Path, help="pinned device.json")
+    parser.add_argument("--runtime", type=Path, help="pinned runtime.json")
     parser.add_argument(
         "--scenario",
         choices=["selection", "allocator", "checkpoint", "save", "shrink"],
-        default="selection",
         help="allocator requires specific permission for one deliberate per-process OOM",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.freeze_in:
+        if not args.gpu_uuid or args.device or args.runtime or args.scenario:
+            parser.error("--freeze-in needs --venv and --gpu-uuid only")
+    elif not args.device or not args.runtime or args.gpu_uuid is not None:
+        parser.error("--check-in and --run-in need --venv, --device and --runtime")
     # Lock waiting is outside the trial. Recheck worker, services, device and environment inside.
     with integration_turn(TEST_WAIT_SECONDS):
+        if args.gpu_uuid:
+            freeze(args.freeze_in, args.venv, args.gpu_uuid)
+            return
         exercise(
             args.check_in or args.run_in,
             bool(args.run_in),
             args.venv,
             decode(args.device.read_bytes()),
             decode(args.runtime.read_bytes()),
-            args.scenario,
+            args.scenario or "selection",
         )
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    main()

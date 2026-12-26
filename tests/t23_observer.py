@@ -15,6 +15,17 @@ from airm.jobs import TERMINAL, run_row, slot
 from tests.support import Lab
 
 
+def check_target(gpu: Record, uuid: str):
+    require(
+        gpu.get("uuid") == uuid
+        and gpu.get("device_count") == 1
+        and gpu.get("name") == "NVIDIA GeForce RTX 5060 Ti"
+        and type(gpu.get("total_bytes")) is int
+        and 8000 * MIB <= gpu["total_bytes"] <= 8192 * MIB,
+        "device_check",
+    )
+
+
 def read_gpu(uuid: str, service: Path | None = None, seen: set[str] | None = None) -> Record:
     def members():
         return set((service / "cgroup.procs").read_text().split()) if service else set()
@@ -24,12 +35,9 @@ def read_gpu(uuid: str, service: Path | None = None, seen: set[str] | None = Non
     gpu = devices.nvml_snapshot(uuid, MIN_FREE, graphics=True)
     after = members()
     devices.validate_snapshot(gpu, {"gpu_uuid": uuid, "min_vram_mib": MIN_FREE})
+    check_target(gpu, uuid)
     require(
-        gpu["device_count"] == 1
-        and gpu["name"] == "NVIDIA GeForce RTX 5060 Ti"
-        and 8000 * MIB <= gpu["total_bytes"] <= 8192 * MIB
-        and type(gpu["temperature_c"]) is int
-        and type(gpu["utilization_percent"]) is int,
+        type(gpu["temperature_c"]) is int and type(gpu["utilization_percent"]) is int,
         "device_check",
     )
     compute = gpu["compute"]

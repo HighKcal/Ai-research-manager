@@ -308,3 +308,131 @@ def test_t18_independently_replay_the_command_and_work(lab, monkeypatch, action)
     row["gpu_summary"]["details"]["report"]["control"]["received_ns"] += 1
     with pytest.raises(Problem):
         verify_control(lab, row, action == "save")
+
+
+def trial_inputs(monkeypatch, tmp_path):
+    import manual_cuda_plan as pc
+
+    from airm import devices
+
+    env = tmp_path / "venv"
+    env.mkdir()
+    target = {
+        "uuid": "GPU-" + "a" * 36,
+        "driver": "test",
+        "minor": 0,
+        "total_bytes": 8192 * pc.MIB,
+        "device_count": 1,
+        "name": "NVIDIA GeForce RTX 5060 Ti",
+    }
+    runtime = {"versions": {"torch": "2.16.0+cu132"}, "site_hash": "a" * 64}
+    calls = []
+
+    def probe(plan, *, graphics):
+        assert graphics and plan == {
+            "device": "gpu",
+            "gpu_uuid": "GPU-" + "a" * 36,
+            "min_vram_mib": 5120,
+        }
+        return target | {"state": "busy", "compute": {"321": 19}, "graphics": ["321"]}
+
+    def sample(folder, uuid):
+        assert not list(folder.iterdir()) and uuid == target["uuid"]
+        calls.append("preflight")
+        return {"samples": [{"compute_only": 0}] * 5}
+
+    monkeypatch.setattr(devices, "probe", probe)
+    monkeypatch.setattr(pc, "idle", lambda: calls.append("idle"))
+    monkeypatch.setattr(pc, "preflight", sample)
+    monkeypatch.setattr(pc.research, "environment", lambda spec: runtime)
+    monkeypatch.setattr(pc, "integration_turn", lambda seconds: nullcontext())
+    monkeypatch.setattr(pc, "make_lab", lambda *args: pytest.fail("no services"))
+    return pc, env, target, runtime, calls
+
+
+def test_t23_first_use_captures_only_identity_and_runtime_without_grant(tmp_path, monkeypatch):
+    from airm.common import decode
+
+    pc, env, target, runtime, calls = trial_inputs(monkeypatch, tmp_path)
+    path = tmp_path / "pins"
+    args = ["--freeze-in", str(path), "--gpu-uuid", target["uuid"], "--venv", str(env)]
+    pc.main(args)
+    assert calls == ["idle", "preflight"]
+    assert path.stat().st_mode & 0o777 == 0o700
+    assert {f.name for f in path.iterdir()} == {"device.json", "runtime.json", "preflight.json"}
+    assert decode((path / "device.json").read_bytes()) == target
+    assert decode((path / "runtime.json").read_bytes()) == runtime
+    assert len(decode((path / "preflight.json").read_bytes())["samples"]) == 5
+    with pytest.raises(Problem, match="trial_paths"):
+        pc.main(args)
+    assert calls == ["idle", "preflight"]
+    # Previously frozen snapshots can contain dynamic fields. Never use them as current headroom.
+    older = path / "earlier.json"
+    older.write_text(encode(target | {"free_bytes": 0}))
+    target["driver"] = "different"
+    with pytest.raises(Problem, match="trial_device"):
+        pc.main(
+            [
+                "--run-in",
+                str(tmp_path / "trial"),
+                "--venv",
+                str(env),
+                "--device",
+                str(older),
+                "--runtime",
+                str(path / "runtime.json"),
+            ]
+        )
+    assert calls == ["idle", "preflight", "idle"]
+
+
+@pytest.mark.parametrize(
+    "cause", ["symlink", "overlap", "other_device", "extra", "version", "preflight", "missing"]
+)
+def test_t23_freeze_stops_before_writing_reusable_pins(tmp_path, monkeypatch, cause):
+    pc, env, target, runtime, calls = trial_inputs(monkeypatch, tmp_path)
+    folder = tmp_path / "new"
+    if cause == "symlink":
+        (tmp_path / "alias").symlink_to(tmp_path)
+        folder = tmp_path / "alias" / "new"
+    if cause == "overlap":
+        folder = env / "pins"
+    if cause == "other_device":
+        target["name"] = "another gpu"
+    if cause == "extra":
+        target["device_count"] = 2
+    if cause == "version":
+        runtime["versions"]["torch"] = "other"
+    if cause == "preflight":
+
+        def reject(*args):
+            raise Problem(409, "preflight_load")
+
+        monkeypatch.setattr(pc, "preflight", reject)
+    if cause == "missing":
+        target.pop("uuid")
+    with pytest.raises(Problem):
+        pc.main(["--freeze-in", str(folder), "--gpu-uuid", "GPU-" + "a" * 36, "--venv", str(env)])
+    assert not folder.exists() or not list(folder.iterdir())
+    assert "preflight" not in calls
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [["--device", "d"], ["--runtime", "r"], ["--scenario", "allocator"], ["--run-in", "/run"]],
+)
+def test_t23_freezing_cannot_be_combined_with_an_execution(tmp_path, monkeypatch, extra):
+    pc, env, target, _, calls = trial_inputs(monkeypatch, tmp_path)
+    with pytest.raises(SystemExit) as error:
+        pc.main(
+            [
+                "--freeze-in",
+                str(tmp_path / "new"),
+                "--gpu-uuid",
+                target["uuid"],
+                "--venv",
+                str(env),
+                *extra,
+            ]
+        )
+    assert error.value.code == 2 and not calls
