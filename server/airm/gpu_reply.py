@@ -60,6 +60,31 @@ def text_list(value: object) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) for item in value)
 
 
+def check_response_links(event: Record, identity: str | None) -> None:
+    """Check explicit parent references before using any fragment, including final content."""
+    response = event.get("response")
+    if identity is None and isinstance(response, dict):
+        identity = response.get("id")
+
+    def linked(node: object) -> None:
+        if isinstance(node, dict) and "response_id" in node:
+            require(identity and node["response_id"] == identity, INVALID)
+
+    def item_links(item: object) -> None:
+        linked(item)
+        if isinstance(item, dict) and isinstance(item.get("content"), list):
+            for part in item["content"]:
+                linked(part)
+
+    linked(event)
+    linked(event.get("part"))
+    item_links(event.get("item"))
+    linked(response)
+    if isinstance(response, dict) and isinstance(response.get("output"), list):
+        for item in response["output"]:
+            item_links(item)
+
+
 def check_route(obj: Record, model: str):
     """Codex can read the model from a response or from case-insensitive headers."""
     require(
@@ -335,6 +360,8 @@ def stream(summary: Record, raw: bytes) -> Record:
         )
         name = None
         kind = event["type"]
+        if kind not in NOTIFICATIONS:
+            check_response_links(event, identity)
         check_route(event, summary["model"])
         if kind in NOTIFICATIONS:
             check_metadata(event, summary)

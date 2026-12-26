@@ -313,6 +313,73 @@ def test_t19_processing_metadata_cannot_supply_an_item_or_change_the_route(chang
 
 
 @pytest.mark.parametrize(
+    "where",
+    [
+        "start",
+        "response",
+        "opening",
+        "added_item",
+        "content",
+        "part",
+        "delta",
+        "closing",
+        "done_item",
+        "done_content",
+        "completed",
+        "final",
+        "final_item",
+        "final_content",
+        "reasoning",
+    ],
+)
+def test_t19_only_same_response_can_supply_a_part(where):
+    from tests.test_gpu_peer import stream
+
+    data = summary()
+    raw = stream(data["model"], "ok")
+    start, end = [decode(line[5:]) for line in raw.splitlines() if line.startswith(b"data:")]
+    item = end["response"]["output"][0]
+    part = item["content"][0]
+    added = item | {"status": "in_progress", "content": []}
+    done = item | {"content": [part.copy()]}
+    opening = {"type": "response.output_item.added", "item": added}
+    pos = {"output_index": 0, "content_index": 0, "item_id": item["id"]}
+    content = pos | {"type": "response.content_part.done", "part": part.copy()}
+    delta = pos | {"type": "response.output_text.delta", "delta": part["text"]}
+    closing = {"type": "response.output_item.done", "item": done}
+    reasoning = {"type": "response.reasoning_summary_text.done", "text": ""}
+    frames = [start, reasoning, opening, delta, content, closing, end]
+    record = {
+        "start": start,
+        "response": start["response"],
+        "opening": opening,
+        "added_item": added,
+        "content": content,
+        "part": content["part"],
+        "delta": delta,
+        "closing": closing,
+        "done_item": done,
+        "done_content": done["content"][0],
+        "completed": end,
+        "final": end["response"],
+        "final_item": item,
+        "final_content": part,
+        "reasoning": reasoning,
+    }[where]
+
+    def checked():
+        body = b"".join(b"data: " + encode(frame).encode() + b"\n\n" for frame in frames)
+        return gpu_reply.stream(data, body)
+
+    record["response_id"] = start["response"]["id"]
+    assert checked() == gpu_reply.stream(data, raw)
+    for parent in (None, "other"):
+        record["response_id"] = parent
+        with pytest.raises(Problem, match=gpu_reply.INVALID):
+            checked()
+
+
+@pytest.mark.parametrize(
     "info",
     [
         None,
