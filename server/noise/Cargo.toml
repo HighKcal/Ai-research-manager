@@ -1,0 +1,27 @@
+[package]
+name = "airm-noise"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+snow = { version = "=0.10.3", default-features = false, features = [
+  "std", "use-getrandom", "use-curve25519", "use-chacha20poly1305", "use-sha2"
+] }
+getrandom = "0.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+wasm-bindgen = "=0.2.131"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pyo3 = { version = "=0.30.1", features = ["extension-module"] }
+
+[profile.release]
+opt-level = "s"
+strip = "debuginfo"
+lto = true
+codegen-units = 1

@@ -507,12 +507,14 @@ def block(db: DB, row: Record, reason: str, drift: list[Record] | None = None) -
     )
 
 
-def revoke(db: DB, device_id: str):
+def revoke(db: DB, device_id: str, *, project_id: str | None = None):
     for r in all_rows(
         db,
         "SELECT * FROM runs WHERE device_id=? AND consumed_at IS NULL "
-        "AND state IN ('queued','held','starting','unknown')",
+        "AND state IN ('queued','held','starting','unknown') AND (? IS NULL OR project_id=?)",
         device_id,
+        project_id,
+        project_id,
     ):
         if r["token"]:
             block(db, r, "device_revoked")

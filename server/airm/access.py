@@ -2,6 +2,7 @@
 
 import re
 import secrets
+from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Annotated, Literal
@@ -43,18 +44,53 @@ class Withdrawal(Write):
             expect(project(db, pid, inspect=False), self.registration_version)
 
 
-@dataclass(frozen=True)
+type Mode = Literal["loopback", "vpn", "relay"]
+
+
+@dataclass(frozen=True, init=False)
 class Boundary:
     store: Store
     origin: str
-    private: bool = False
-    push_key: str | None = None
-    permitted: Callable[[], bool] | None = None
+    mode: Mode
+    push_key: str | None
+    permitted: Callable[[], bool] | None
+
+    def __init__(
+        self,
+        store: Store,
+        origin: str,
+        private: bool = False,
+        push_key: str | None = None,
+        permitted: Callable[[], bool] | None = None,
+        *,
+        mode: Mode | None = None,
+    ):
+        # Keep the original positional/keyword VPN constructor. Store one authoritative mode.
+        chosen = mode if mode is not None else "vpn" if private else "loopback"
+        require(
+            chosen in ("loopback", "vpn", "relay") and (not private or chosen == "vpn"),
+            "invalid_mode",
+        )
+        object.__setattr__(self, "store", store)
+        object.__setattr__(self, "origin", origin)
+        object.__setattr__(self, "mode", chosen)
+        object.__setattr__(self, "push_key", push_key)
+        object.__setattr__(self, "permitted", permitted)
+        self.validate()
+
+    @property
+    def private(self) -> bool:
+        """Legacy VPN only, including its HTTP cookie and socket."""
+        return self.mode == "vpn"
+
+    @property
+    def mobile(self) -> bool:
+        return self.mode != "loopback"
 
     def enabled(self) -> bool:
         return self.permitted is None or self.permitted()
 
-    def __post_init__(self):
+    def validate(self):
         try:
             parsed = urlsplit(self.origin)
             port = parsed.port
@@ -67,7 +103,19 @@ class Boundary:
             and self.origin == parsed.scheme + "://" + parsed.netloc,
             "invalid_origin",
         )
-        if self.private:
+        if self.mode == "relay":
+            require(
+                (
+                    parsed.hostname == "localhost"
+                    and port
+                    and 1024 <= port <= 65535
+                    and self.origin == f"https://localhost:{port}"
+                )
+                or re.fullmatch(r"https://[a-z][a-z0-9-]{4,28}[a-z0-9]\.web\.app", self.origin),
+                "remote_origin",
+                403,
+            )
+        elif self.private:
             require(
                 parsed.scheme == "https"
                 and parsed.hostname
@@ -91,6 +139,7 @@ class Boundary:
 
     @property
     def cookie(self) -> str:
+        require(self.mode != "relay", "http_only", 403)
         return "__Host-airm" if self.private else "airm_loopback"
 
 
@@ -144,6 +193,7 @@ def check_session(db: DB, key: str, by_id: bool = False) -> Record:
 
 
 def login(boundary: Boundary, secret: str, previous: str, standalone: bool = False) -> JSONResponse:
+    require(boundary.mode != "relay", "http_only", 403)
     stamp = now()
     with boundary.store.tx(True) as db:
         limit = db.execute(
@@ -159,7 +209,7 @@ def login(boundary: Boundary, secret: str, previous: str, standalone: bool = Fal
             "SELECT * FROM devices WHERE secret_hash=? AND revoked_at IS NULL",
             (digest(secret.encode()),),
         ).fetchone()
-        permitted = device and (not boundary.private or device["role"] == "mobile")
+        permitted = device and (not boundary.mobile or device["role"] == "mobile")
         if not permitted:
             db.execute(
                 "UPDATE login_limits SET failures=failures+1 WHERE audience=?", (boundary.origin,)
@@ -329,27 +379,31 @@ def operation(
     return {**result, "op_id": key, "operation": op["state"]}
 
 
-class Endpoint:
-    def __init__(self, request: Request):
-        self.request = request
-        self.boundary: Boundary = request.app.state.boundary
-        self.store = self.boundary.store
-        self.token = request.cookies.get(self.boundary.cookie, "")
+class Service[T](ABC):
+    """Shared read snapshot and idempotent write. No HTTP or socket input is interpreted here."""
 
-    def auth(self, db: DB, admin: bool = False) -> Record:
-        user = check_session(db, digest(self.token.encode()))
-        require(user["audience"] == self.boundary.origin, "sign_in", 401)
-        if self.request.headers.get("x-airm-display") == "standalone":
-            require(user["standalone"], "standalone_login", 401)
-        require(
-            not admin or user["role"] == "admin" and not self.boundary.private, "admin_only", 403
-        )
-        if self.request.method == "POST":
-            supplied = self.request.headers.get("x-csrf-token", "")
-            require(
-                secrets.compare_digest(supplied.encode(), csrf(self.token).encode()), "csrf", 403
-            )
-        return user
+    def __init__(self, boundary: Boundary):
+        self.boundary = boundary
+        self.store = boundary.store
+
+    @abstractmethod
+    def auth(self, db: DB, admin: bool = False) -> Record: ...
+
+    @abstractmethod
+    def signature(self, body: Write) -> str: ...
+
+    @abstractmethod
+    def output(self, db: DB, result: Record, status: int) -> T: ...
+
+    @property
+    @abstractmethod
+    def standalone(self) -> bool: ...
+
+    def authorize_new(self, db: DB, actor: Record, body: Write, committing: bool):
+        """Check action-specific proof before slow preparation and again under the write lock."""
+
+    def recorded(self, db: DB, actor: Record, body: Write, result: Record):
+        """Final transaction-local checks and receipt scope."""
 
     def read(self, fn: Handler, admin: bool = False) -> Record:
         with self.store.tx() as db:
@@ -370,17 +424,18 @@ class Endpoint:
         admin: bool = False,
         status: int = 200,
         prepare: Callable[[DB, Record], Callable[[], None]] | None = None,
-    ) -> JSONResponse:
+    ) -> T:
         key = body.op_id
         withdrawal = isinstance(body, Withdrawal) and body.registration_version is not None
         admin = admin or withdrawal
-        signature = fingerprint([self.request.url.path, body.model_dump(exclude={"op_id"})])
+        signature = self.signature(body)
         failed: Problem | OSError | None = None
         if prepare:
             with self.store.tx() as db:
                 actor = self.auth(db, admin)
                 if prior := operation(self.store, db, key, actor, signature):
-                    return JSONResponse({**prior, "seq": seq(db)})
+                    return self.output(db, {**prior, "seq": seq(db)}, 200)
+                self.authorize_new(db, actor, body, False)
                 outside = prepare(db, actor)
             try:
                 outside()  # hashing and slow reads must not own a SQLite write lock
@@ -391,9 +446,10 @@ class Endpoint:
         with self.store.tx(write=failed is None) as db:
             actor = self.auth(db, admin)
             if prior := operation(self.store, db, key, actor, signature):
-                return JSONResponse({**prior, "seq": seq(db)})
+                return self.output(db, {**prior, "seq": seq(db)}, 200)
             if failed is not None:
                 raise failed
+            self.authorize_new(db, actor, body, True)
             result = fn(db, actor)
             if withdrawal:
                 result["withdrawal"] = True
@@ -414,9 +470,46 @@ class Endpoint:
                     stamp,
                 ),
             )
-            return JSONResponse(
-                {**result, "op_id": key, "seq": seq(db), "operation": "recorded"}, status
+            self.recorded(db, actor, body, result)
+            return self.output(
+                db, {**result, "op_id": key, "seq": seq(db), "operation": "recorded"}, status
             )
 
 
+class Endpoint(Service[JSONResponse]):
+    def __init__(self, request: Request):
+        self.request = request
+        super().__init__(request.app.state.boundary)
+        self.token = request.cookies.get(self.boundary.cookie, "")
+
+    def auth(self, db: DB, admin: bool = False) -> Record:
+        user = check_session(db, digest(self.token.encode()))
+        require(user["audience"] == self.boundary.origin, "sign_in", 401)
+        if self.request.headers.get("x-airm-display") == "standalone":
+            require(user["standalone"], "standalone_login", 401)
+        require(
+            not admin or user["role"] == "admin" and self.boundary.mode == "loopback",
+            "admin_only",
+            403,
+        )
+        if self.request.method == "POST":
+            supplied = self.request.headers.get("x-csrf-token", "")
+            require(
+                secrets.compare_digest(supplied.encode(), csrf(self.token).encode()), "csrf", 403
+            )
+        return user
+
+    def signature(self, body: Write) -> str:
+        return fingerprint([self.request.url.path, body.model_dump(exclude={"op_id"})])
+
+    @property
+    def standalone(self) -> bool:
+        return self.request.headers.getlist("x-airm-display") == ["standalone"]
+
+    def output(self, db: DB, result: Record, status: int) -> JSONResponse:
+        return JSONResponse(result, status)
+
+
 Api = Annotated[Endpoint, Depends(Endpoint)]
+
+Business = Annotated[Service[Record | JSONResponse], Depends(Endpoint)]

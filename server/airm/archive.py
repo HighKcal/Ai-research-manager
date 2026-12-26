@@ -47,6 +47,16 @@ from .files import (
 )
 
 ARCHIVE_ID = 0x4149524D
+# Delete dependent rows first. Operations keep their access category but no live binding.
+REMOTE_CREDENTIALS = (
+    "remote_confirmations",
+    "remote_challenges",
+    "remote_pairs",
+    "remote_sessions",
+    "remote_grants",
+    "remote_installations",
+    "remote_control",
+)
 
 
 def integrity(db: DB):
@@ -218,6 +228,9 @@ def sanitize(db: DB):
     db.execute("UPDATE control SET paused=1,generation=?,host='archive'", (uid(),))
     db.execute("UPDATE devices SET secret_hash=NULL,revoked_at=coalesce(revoked_at,?)", (stamp,))
     db.execute("UPDATE sessions SET token_hash=NULL,revoked_at=coalesce(revoked_at,?)", (stamp,))
+    if version(db) >= 16:
+        for name in REMOTE_CREDENTIALS:
+            db.execute("DELETE FROM " + name)
     if version(db) >= 2:
         db.execute("UPDATE intents SET state='suppressed',reason='archive' WHERE state='queued'")
         db.execute("UPDATE requests SET state='invalidated' WHERE state='pending'")
@@ -351,7 +364,13 @@ def verify(root: Path) -> Record:
                 v < 5
                 or not db.execute("SELECT 1 FROM subscriptions WHERE secret IS NOT NULL").fetchone()
             )
-            and (v < 9 or not db.execute("SELECT 1 FROM training_permits").fetchone()),
+            and (v < 9 or not db.execute("SELECT 1 FROM training_permits").fetchone())
+            and (
+                v < 16
+                or not any(
+                    db.execute("SELECT 1 FROM " + name).fetchone() for name in REMOTE_CREDENTIALS
+                )
+            ),
             "archive_credentials",
             409,
         )

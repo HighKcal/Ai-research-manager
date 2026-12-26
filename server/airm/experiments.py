@@ -13,6 +13,7 @@ from starlette.background import BackgroundTask
 
 from . import gpu_comparison, gpu_profile, gpu_profiles
 from .access import Api, Id, Withdrawal, Write
+from .access import Business as SharedApi
 from .catalog import project
 from .common import Problem, Record, boot_id, decode, now, require, uid
 from .db import DB, all_rows, available, control, event, expect, one
@@ -77,7 +78,7 @@ def run_view(db: DB, key: str, history: bool = False, project_id: str | None = N
 
 
 @router.post("/projects/{key}/batches")
-def batch(key: str, body: Batch, api: Api):
+def batch(key: str, body: Batch, api: SharedApi):
     env: Record = {}
     choices: dict[int, Record] = {}
 
@@ -129,7 +130,7 @@ def updated(r: Record) -> Record:
 
 
 @router.post("/runs/{key}/cancel")
-def cancel(key: str, body: Cancel, api: Api):
+def cancel(key: str, body: Cancel, api: SharedApi):
     def commit(db: DB, a: Record):
         row = run_row(db, key)
         if body.project_id is not None or body.registration_version is not None:
@@ -149,7 +150,7 @@ def cancel(key: str, body: Cancel, api: Api):
 
 
 @router.post("/runs/{key}/retry")
-def retry(key: str, body: Retry, api: Api):
+def retry(key: str, body: Retry, api: SharedApi):
     def commit(db: DB, a: Record):
         r = run_view(db, key)
         expect(r, body.version)

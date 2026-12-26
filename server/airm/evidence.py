@@ -6,7 +6,7 @@ from fastapi import APIRouter
 from pydantic import Field
 
 from . import editions
-from .access import Api, Id, Write
+from .access import Api, Business, Id, Write
 from .catalog import Input, project
 from .common import Problem, Record, encode, fingerprint, now, require, uid
 from .db import DB, all_rows, control, event, expect, one
@@ -225,7 +225,7 @@ def detach(key: str, body: Write, api: Api):
 
 
 @router.post("/citations/{key}/notes")
-def citation_note(key: str, body: AppendNote, api: Api):
+def citation_note(key: str, body: AppendNote, api: Business):
     def commit(db: DB, a: Record):
         c = active(db, key, body.version)
         editions.add_notes(db, a["device_id"], [body.note], citation=key)

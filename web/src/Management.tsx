@@ -1,6 +1,7 @@
 import { reasons } from "./conditions";
 import { ResearchScope } from "./BatchEditor";
 import { Install } from "./Install";
+import { PhoneAdmin } from "./PhoneAdmin";
 import { Backlinks } from "./Papers";
 import { useState } from "react";
 import {
@@ -311,6 +312,7 @@ export function Admin({ w }: { w: Workspace }) {
           </button>
         </section>
       ))}
+      <PhoneAdmin w={w} />
       <Title title="로그인 기기" />
       <section className="panel">
         {snap.devices?.map((d) => (

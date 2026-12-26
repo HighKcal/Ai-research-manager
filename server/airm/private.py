@@ -54,6 +54,37 @@ def generate_keys(store: Store):
         create_secret(folder / "subscriptions.key", Fernet.generate_key())
 
 
+def push_credentials(store: Store, contact: str) -> tuple[str, AppleTransport, dict[str, str]]:
+    require(
+        len(contact) <= 254
+        and re.fullmatch(
+            r"mailto:[a-zA-Z0-9._+-]+@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}",
+            contact,
+        ),
+        "vapid_contact",
+    )
+    try:
+        pem = local_file(store, "vapid.pem")
+        private = serialization.load_pem_private_key(pem, password=None)
+        require(
+            isinstance(private, ec.EllipticCurvePrivateKey)
+            and isinstance(private.curve, ec.SECP256R1),
+            "vapid_key",
+        )
+        assert isinstance(private, ec.EllipticCurvePrivateKey)
+        encryption_key = local_file(store, "subscriptions.key", 256)
+        Fernet(encryption_key)
+    except ValueError, OSError, TypeError, Problem, UnsupportedAlgorithm:
+        raise Problem(403, "push_keys_invalid") from None
+    hashes = {"vapid.pem": digest(pem), "subscriptions.key": digest(encryption_key)}
+    point = private.public_key().public_bytes(
+        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
+    )
+    public = base64.urlsafe_b64encode(point).rstrip(b"=").decode()
+    transport = AppleTransport(Vapid(private), contact)
+    return public, transport, hashes
+
+
 def configured(store: Store, send_push: bool = False) -> tuple[Boundary, Prepare | None]:
     """A file change invalidates this listener until the operator explicitly restarts it."""
     config = setting(store, "private", "private_disabled")
@@ -64,33 +95,7 @@ def configured(store: Store, send_push: bool = False) -> tuple[Boundary, Prepare
     hashes = {}
     if send_push:
         require(options.allow_apple_push, "push_disabled", 403)
-        require(
-            len(options.vapid_contact) <= 254
-            and re.fullmatch(
-                r"mailto:[a-zA-Z0-9._+-]+@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}",
-                options.vapid_contact,
-            ),
-            "vapid_contact",
-        )
-        try:
-            pem = local_file(store, "vapid.pem")
-            private = serialization.load_pem_private_key(pem, password=None)
-            require(
-                isinstance(private, ec.EllipticCurvePrivateKey)
-                and isinstance(private.curve, ec.SECP256R1),
-                "vapid_key",
-            )
-            assert isinstance(private, ec.EllipticCurvePrivateKey)
-            encryption_key = local_file(store, "subscriptions.key", 256)
-            Fernet(encryption_key)
-        except ValueError, OSError, TypeError, Problem, UnsupportedAlgorithm:
-            raise Problem(403, "push_keys_invalid") from None
-        hashes = {"vapid.pem": digest(pem), "subscriptions.key": digest(encryption_key)}
-        point = private.public_key().public_bytes(
-            serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
-        )
-        public = base64.urlsafe_b64encode(point).rstrip(b"=").decode()
-        transport = AppleTransport(Vapid(private), options.vapid_contact)
+        public, transport, hashes = push_credentials(store, options.vapid_contact)
 
     disabled = threading.Event()
     expected = fingerprint(config)
@@ -128,7 +133,7 @@ def delivery(policy: Boundary, transport: Prepare | None):
         require(not policy.push_key, "push_disabled", 409)
         yield
         return
-    require(policy.private and policy.push_key, "push_disabled", 409)
+    require(policy.mobile and policy.push_key, "push_disabled", 409)
     dispatcher = threading.Thread(target=loop, name="push")
     dispatcher.start()
     try:

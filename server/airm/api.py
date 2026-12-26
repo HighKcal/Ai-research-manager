@@ -13,11 +13,14 @@ from starlette.exceptions import HTTPException
 
 from . import conversations, editions, evidence, experiments, gpu_plans, gpu_profiles, jobs, notices
 from .access import IDLE, Api, Boundary, OpId, Write, csrf, login, operation, revoke_session
+from .access import Business as SharedApi
 from .catalog import Input, describe, install_project, prepare_revision, project
 from .codex_isolation import check_report
 from .common import PLATFORM, Problem, Record, boot_id, encode, fingerprint, now, require
 from .db import DB, all_rows, control, event, expect, one, seq
 from .live import status as codex_status
+from .remote import pc as remote_pc
+from .remote import registry
 from .worker import worker_status
 
 router = APIRouter()
@@ -27,6 +30,7 @@ router.include_router(gpu_profiles.router)
 router.include_router(gpu_plans.router)
 router.include_router(evidence.router)
 router.include_router(notices.router)
+router.include_router(remote_pc.router)
 
 
 class Login(Input):
@@ -101,6 +105,7 @@ def revoke_device(db: DB, row: Record) -> Record:
         (stamp, key),
     )
     db.execute("UPDATE control SET devices_version=devices_version+1")
+    registry.forget(db, key)
     notices.disable(db, key, "device_revoked")
     conversations.revoke_unattempted(db, key)
     gpu_plans.stop_all(db, "device_revoked", device=key)
@@ -124,7 +129,10 @@ def revoke_mobile(body: Write, api: Api):
     def commit(db: DB, actor: Record):
         expect(control(db), body.version, "devices_version")
         rows = all_rows(db, "SELECT * FROM devices WHERE role='mobile' AND revoked_at IS NULL")
-        require(rows, "no_mobile_devices", 409)
+        require(
+            rows or db.execute("SELECT 1 FROM remote_pairs").fetchone(), "no_mobile_devices", 409
+        )
+        registry.discard_pair(db)
         for row in rows:
             revoke_device(db, row)
         return {
@@ -132,6 +140,28 @@ def revoke_mobile(body: Write, api: Api):
             "version": control(db)["devices_version"],
             "device_ids": [row["device_id"] for row in rows],
         }
+
+    return api.write(body, commit, admin=True)
+
+
+def disable_remote(db: DB):
+    registry.discard_pair(db)
+    for row in all_rows(db, "SELECT d.* FROM devices d JOIN remote_installations USING(device_id)"):
+        revoke_device(db, row)
+    db.execute("DELETE FROM remote_challenges")
+    db.execute(
+        "INSERT OR REPLACE INTO remote_control(singleton,enabled,instance,boot,origin,pin,"
+        "release,state,heartbeat) VALUES(1,0,'',?,'','','','disabled',?)",
+        (boot_id(), now()),
+    )
+    return {"state": "disabled", "version": registry.bump(db, "remote")}
+
+
+@router.post("/remote/disable")
+def block_remote(body: Write, api: Api):
+    def commit(db: DB, actor: Record):
+        expect(control(db), body.version, "devices_version")
+        return disable_remote(db)
 
     return api.write(body, commit, admin=True)
 
@@ -148,7 +178,7 @@ def lookup(key: OpId, api: Api):
 
 
 @router.post("/operations/{key}/close")
-def close_operation(key: OpId, body: Write, api: Api):
+def close_operation(key: OpId, body: Write, api: SharedApi):
     def commit(db: DB, actor: Record):
         require(key != body.op_id and body.version == 0, "invalid_close")
         existing = operation(api.store, db, key, actor)
@@ -378,7 +408,7 @@ def snapshot(
             result["project"]["gpu_control"] = gpu_plans.setting(db)
             result["project"]["gpu_plans"] = gpu_plans.listing(db, project_id)
             result["project"]["codex"] = codex_status(
-                api.store, db, project_id, api.boundary.private, worker_status(api.store)[1]
+                api.store, db, project_id, api.boundary.mobile, worker_status(api.store)[1]
             )
             rows = all_rows(
                 db,
@@ -454,6 +484,7 @@ def failure(problem: Problem) -> JSONResponse:
 
 
 def build(boundary: Boundary, web: Path | None = None) -> FastAPI:
+    require(boundary.mode != "relay", "http_only", 403)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     app.state.boundary = boundary
 

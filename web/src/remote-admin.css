@@ -1,0 +1,44 @@
+.phone-scope {
+  padding: 0.9rem 0;
+  border-top: 1px solid var(--line);
+}
+.phone-scope label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0.8rem 0.5rem 0;
+  color: var(--ink);
+}
+.phone-scope input[type="checkbox"] {
+  width: 1.1rem;
+  height: 1.1rem;
+  margin: 0;
+}
+.phone-pair {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1rem;
+}
+.phone-pair > div {
+  flex: 1 1 16rem;
+}
+.phone-pair > svg {
+  width: min(100%, 232px);
+  height: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.phone-digits {
+  font-family: var(--mono);
+  font-size: 2rem;
+  letter-spacing: 0.18em;
+  color: var(--dark);
+}
+.phone-scope:last-of-type {
+  margin-bottom: 0.5rem;
+}
+.phone-scope ~ button + button,
+.phone-pair + button {
+  margin: 0.65rem 0 0.65rem 0.75rem;
+}

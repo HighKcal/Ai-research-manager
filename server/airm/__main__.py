@@ -60,6 +60,11 @@ def main():
     commands.add_parser("private").add_argument(
         "--send-push", action="store_true", help="require separate Apple delivery consent"
     )
+    remote = commands.add_parser("remote", help="outbound encrypted iPhone connection")
+    remote.add_argument("--rehearsal", action="store_true", help="loopback rehearsal only")
+    remote.add_argument(
+        "--send-push", action="store_true", help="require separate Apple delivery consent"
+    )
     commands.add_parser("migrate").add_argument("--backup-to", type=Path)
     commands.add_parser("backup").add_argument("destination", type=Path)
     commands.add_parser("verify-backup").add_argument("archive", type=Path)
@@ -165,6 +170,12 @@ def main():
                 host = urlsplit(policy.origin).hostname
                 require(host and not host.endswith(".invalid"), "test_origin", 403)
             serve(policy, transport)
+        elif options.command == "remote":
+            try:
+                from .remote.service import serve as outbound
+            except ImportError:
+                raise Problem(503, "remote_build_required") from None
+            outbound(store, options.rehearsal, options.send_push)
         elif options.command == "proxy-check":
             from .private import TEST_ORIGIN, serve
 

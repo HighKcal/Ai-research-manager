@@ -1,4 +1,4 @@
-/* global immutable,cacheName */
+/* global immutable,cacheName,integrity */
 self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
@@ -8,6 +8,7 @@ self.addEventListener("install", (event) => {
           (path) =>
             new Request(path, {
               credentials: "omit",
+              integrity: integrity[path],
               cache: "no-store",
               redirect: "error",
             }),
@@ -41,6 +42,7 @@ function offline() {
     <p>사설망 연결 후 최신 상태를 다시 조회합니다. 변경을 자동으로 제출하지 않습니다.</p>
     <button type="button">다시 조회</button></main>
     <script nonce="${nonce}">
+      // AIRM recovery boundary
       let loading=false;
       function reload(recheck){
         if(loading || !navigator.onLine || document.hidden) return;
@@ -58,6 +60,7 @@ function offline() {
       document.querySelector("button").addEventListener("click",retry);
       window.addEventListener("online",retry);
       document.addEventListener("visibilitychange",retry);
+      // AIRM recovery boundary
       navigator.serviceWorker.addEventListener("message",event=>{
         const source=navigator.serviceWorker.controller;
         if(!source || event.source!==source || event.data?.type!=="airm.notice") return;
