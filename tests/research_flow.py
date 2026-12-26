@@ -201,13 +201,15 @@ def validate(lab, keys, rev, backend, indices):
     return losses
 
 
-def browser_submit(lab, services, page, key, indices, *, gpu: bool, trial=False, exclusive=False):
+def browser_submit(
+    lab, services, page, key, indices, *, gpu: bool, trial=False, exclusive=False, mobile=False
+):
     """Exercise the actual web controls. Do not start a worker in this function."""
     from playwright.sync_api import expect
     from test_queue import sign
 
     page.set_default_timeout(20000)
-    sign(page, services.origin, lab.admin_secret)
+    sign(page, services.origin, lab.mobile_secret if mobile else lab.admin_secret)
     page.get_by_label("프로젝트 선택").select_option(key)
     page.get_by_role("button", name="실험", exact=True).click()
     page.get_by_role("button", name="새 묶음").click()
@@ -258,6 +260,13 @@ def browser_submit(lab, services, page, key, indices, *, gpu: bool, trial=False,
     assert result.value.status == 201
     keys = result.value.json()["run_ids"]
     assert len(keys) == len(indices)
+    with lab.store.tx() as db:
+        rows = db.execute(
+            "SELECT run_id, device_id FROM runs WHERE batch_id=? ORDER BY position",
+            (result.value.json()["batch_id"],),
+        ).fetchall()
+    assert [r["run_id"] for r in rows] == keys
+    assert {r["device_id"] for r in rows} == {(lab.phone if mobile else lab.pc).auth["device_id"]}
     for k, index in zip(keys, indices, strict=True):
         r = lab.pc.get("/runs/" + k)
         plan = r["plan"]

@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from test_queue import batch_body, clean_exit, observations, wait_for
+from test_reconnect import button
 
 from airm.catalog import Specification, register_root
 from airm.common import PLATFORM, decode, digest
@@ -262,72 +263,90 @@ def test_c_through_both_screens(lab, services, browser):
         for page, secret in [(pc, lab.admin_secret), (phone, lab.mobile_secret)]:
             page.set_default_timeout(8000)
             page.on("pageerror", lambda e: errors.append(str(e)))
-            page.on("dialog", lambda d: d.accept())
             sign(page, services.origin, secret)
             page.get_by_label("프로젝트 선택").select_option(p)
             page.get_by_role("button", name="논문", exact=True).click()
 
-        def button(page, name):
-            return page.get_by_role("button", name=name, exact=True)
-
-        button(phone, "논문 추가").click()
-        title = "Fixture study"
-        for label, value in [
-            ("논문 제목", title),
-            ("저자", "Fixture"),
-            ("원래 식별자", "2501.00001"),
-            ("판본 표기", info["label"]),
-            ("출처", info["source"]),
-            ("절", "Methods"),
-            ("식", "2"),
-            ("인쇄 쪽", "5"),
-            ("PDF 순번", "7"),
-            ("채택 내용", "직접 구현"),
-            ("채택 이유", "수치 안정성"),
-            ("메모 내용", "<script>ignored()</script>"),
-        ]:
-            phone.get_by_label(label, exact=True).fill(value)
-        assert phone.evaluate("document.documentElement.scrollWidth<=innerWidth")
-        button(phone, "임시 저장").click()
-        expect(button(phone, "인용 확정")).to_be_disabled()
-        expect(phone.get_by_text("<script>ignored()</script>", exact=True)).to_be_visible()
-        expect(pc.locator(".paper-tile")).to_contain_text(title, timeout=8000)
-        pc.locator(".paper-tile").click()
-        pc.get_by_text("원문 대조와 판본 확인", exact=True).click()
-        pc.get_by_label("확인한 범위").fill("Methods, equation 2")
-        pc.get_by_label("원문 상대경로").fill(info["original"])
-        button(pc, "원문 해시 조회").click()
-        expect(pc.get_by_text(info["sha256"], exact=False)).to_be_visible()
-        pc.get_by_role("checkbox", name="출처와 판본", exact=False).check()
-        button(pc, "판본 확인 기록").click()
-        expect(button(phone, "인용 확정")).to_be_enabled(timeout=8000)
-        button(phone, "인용 확정").click()
-        expect(phone.get_by_text("코드에 적용", exact=True)).to_be_visible()
-        phone.get_by_text("코드에 적용", exact=True).click()
-        phone.get_by_role("combobox", name="적용한 코드 버전").select_option(rid)
-        phone.get_by_role("combobox", name="코드 경로").select_option(path)
-        phone.get_by_label("심볼 또는 범위").fill("record")
-        button(phone, "적용 기록").click()
-        wait_for(lab, key, {"succeeded"})
-        clean_exit(lab, [key])
-        pc.get_by_text("실행 결과 연결", exact=True).click()
-        pc.get_by_role("combobox", name="완료된 실행").select_option(key)
-        pc.get_by_label("관측 결과").fill("0.40")
-        pc.get_by_label("해석의 한계").fill("CPU fixture")
-        button(pc, "결과 저장").click()
-        for page in [pc, phone]:
-            expect(page.get_by_text("CPU fixture", exact=True)).to_be_visible(timeout=8000)
-            page.get_by_role("button", name="실행 " + key[:8]).click()
-            expect(page.get_by_text("논문 근거", exact=True)).to_be_visible()
-            page.get_by_role("button", name="실제 코드 버전").click()
-            expect(page.get_by_text("이 버전으로 시작한 실행")).to_be_visible()
-            expect(page.get_by_text("절 Methods · 인쇄 쪽 5 · PDF 순번 7 · 식 2")).to_be_visible()
-            button(page, title).click()
-            expect(page.get_by_text("인용 연결 해제", exact=True)).to_be_visible()
-            assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
-        button(phone, "인용 연결 해제").click()
+        link_from_browsers(lab, pc, phone, info, path, rid, key, "record", "0.40")
+        confirm_citation(phone, "인용 연결 해제", info["label"], "연결만 해제할까요?")
         expect(phone.get_by_text("프로젝트별 인용 · 0")).to_be_visible()
         phone.reload()
         button(phone, "해제·보관 포함").click()
         expect(phone.get_by_text("CPU fixture", exact=True)).to_be_visible()
         assert not errors
+
+
+def confirm_citation(phone, action, edition, question):
+    messages = []
+
+    def respond(dialog):
+        messages.append(dialog.message)
+        if edition in dialog.message and question in dialog.message:
+            dialog.accept()
+        else:
+            dialog.dismiss()
+
+    phone.once("dialog", respond)
+    button(phone, action).click()
+    assert len(messages) == 1 and edition in messages[0] and question in messages[0]
+
+
+def link_from_browsers(lab, pc, phone, info, path, rid, key, symbol, observation):
+    """A mobile draft, PC verification, application and the complete return trip."""
+    from playwright.sync_api import expect
+
+    button(phone, "논문 추가").click()
+    title = "Fixture study"
+    for label, value in [
+        ("논문 제목", title),
+        ("저자", "Fixture"),
+        ("원래 식별자", "2501.00001"),
+        ("판본 표기", info["label"]),
+        ("출처", info["source"]),
+        ("절", "Methods"),
+        ("식", "2"),
+        ("인쇄 쪽", "5"),
+        ("PDF 순번", "7"),
+        ("채택 내용", "직접 구현"),
+        ("채택 이유", "수치 안정성"),
+        ("메모 내용", "<script>ignored()</script>"),
+    ]:
+        phone.get_by_label(label, exact=True).fill(value)
+    assert phone.evaluate("document.documentElement.scrollWidth<=innerWidth")
+    button(phone, "임시 저장").click()
+    expect(button(phone, "인용 확정")).to_be_disabled()
+    expect(phone.get_by_text("<script>ignored()</script>", exact=True)).to_be_visible()
+    expect(pc.locator(".paper-tile")).to_contain_text(title, timeout=8000)
+    pc.locator(".paper-tile").click()
+    pc.get_by_text("원문 대조와 판본 확인", exact=True).click()
+    pc.get_by_label("확인한 범위").fill("Methods, equation 2")
+    pc.get_by_label("원문 상대경로").fill(info["original"])
+    button(pc, "원문 해시 조회").click()
+    expect(pc.get_by_text(info["sha256"], exact=False)).to_be_visible()
+    pc.get_by_role("checkbox", name="출처와 판본", exact=False).check()
+    button(pc, "판본 확인 기록").click()
+    expect(button(phone, "인용 확정")).to_be_enabled(timeout=8000)
+    confirm_citation(phone, "인용 확정", info["label"], "인용을 확정할까요?")
+    expect(phone.get_by_text("코드에 적용", exact=True)).to_be_visible()
+    phone.get_by_text("코드에 적용", exact=True).click()
+    phone.get_by_role("combobox", name="적용한 코드 버전").select_option(rid)
+    phone.get_by_role("combobox", name="코드 경로").select_option(path)
+    phone.get_by_label("심볼 또는 범위").fill(symbol)
+    button(phone, "적용 기록").click()
+    wait_for(lab, key, {"succeeded"})
+    clean_exit(lab, [key])
+    pc.get_by_text("실행 결과 연결", exact=True).click()
+    pc.get_by_role("combobox", name="완료된 실행").select_option(key)
+    pc.get_by_label("관측 결과").fill(observation)
+    pc.get_by_label("해석의 한계").fill("CPU fixture")
+    button(pc, "결과 저장").click()
+    for page in [pc, phone]:
+        expect(page.get_by_text("CPU fixture", exact=True)).to_be_visible(timeout=8000)
+        page.get_by_role("button", name="실행 " + key[:8]).click()
+        expect(page.get_by_text("논문 근거", exact=True)).to_be_visible()
+        page.get_by_role("button", name="실제 코드 버전").click()
+        expect(page.get_by_text("이 버전으로 시작한 실행")).to_be_visible()
+        expect(page.get_by_text("절 Methods · 인쇄 쪽 5 · PDF 순번 7 · 식 2")).to_be_visible()
+        button(page, title).click()
+        expect(page.get_by_text("인용 연결 해제", exact=True)).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")

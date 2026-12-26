@@ -135,9 +135,11 @@ def test_mobile_batch_pc_comparison_and_restart(lab, services, browser):
     from test_queue import sign
 
     pid, rev = flow.project(lab)
-    with browser.new_context(viewport={"width": 375, "height": 780}) as mobile:
+    with browser.new_context(
+        viewport={"width": 375, "height": 780}, is_mobile=True, has_touch=True
+    ) as mobile:
         page = mobile.new_page()
-        keys = flow.browser_submit(lab, services, page, pid, [1, 2, 3], gpu=False)
+        keys = flow.browser_submit(lab, services, page, pid, [1, 2, 3], gpu=False, mobile=True)
     services.start("worker")
     wait_for(lab, keys[0], {"running", "succeeded"}, 45)
     services.stop("api")

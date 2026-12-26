@@ -69,6 +69,14 @@ python3 -B tests/prepare_gpu_copy.py "$AIRM_GPU_EVIDENCE" "$CHECK_PARENT" --deve
 
 `server/`에서 `uv run --locked pytest tests/test_core.py tests/test_research.py tests/test_experiments.py tests/test_archive.py tests/test_conversations.py -q` 186건과 `../tests/test_browser.py` 4건, 웹 29건과 빌드·정적 검사 통과. Chrome에서 분리해 둔 시험 사본이 없으면 PC에 안내가 나오고 같은 사본을 되돌려 다시 확인하면 원래 버전 ID가 반환됐다.
 
+### R1·R5–R9 사용자 연구 한 묶음과 논문 왕복
+
+`tests/test_workbench.py`에서 등록 후보 CLI, Chrome PC의 등록·코드 버전·명령 확인·4건 일괄 제출을 거친 뒤 브라우저를 닫았다. Git 없는 하위 작업 폴더, 공백과 한글 경로, 별도 데이터 디렉터리, 앞뒤 공백이 있는 인자와 시드 `9007199254740993`을 사용했다. 실제 CPU에서 첫 실행 중 작업자를 강제 종료·재기동하고 두 번째 실행 중 API를 재기동했다. 각 사용자 서비스의 같은 실행 식별자가 유지됐다.
+
+- 초기 통과 원장의 실행 ID 앞 8자와 종료 코드는 `0425c901` 0, `181855ba` 7, `b90db6af` 의존성 실패로 시작 없음, `c7c06b33` 0이다. 마지막 실행은 시험 입력 변경을 감지해 예약 전에 보류했다. 작업자를 다시 켜도 유지됐고 모바일 재검사는 403이었다. 파일 복원 후 PC의 명시적 재검사로 같은 ID가 시작됐다. 별도 프로세스 기록과 감독·원장 대조에서 시작 1·1·0·1회, 최대 동시 1건이었다.
+- PC 1280×840과 모바일 역할 375×740에서 평균 절대 오차 0.40 → 0.35, 차이 −0.05와 다국어 로그 두 구간을 확인했다. 모바일에서 예시 논문·메모를 입력하고 PC에서 판본을 확인했다. 논문 → 코드 → 결과와 역방향이 같은 경로·버전·실행을 가리켰다. 원문·데이터·코드 해시도 재확인했다.
+- 기존 `test_mobile_batch_pc_comparison_and_restart`는 좁은 폭에 PC 자격을 썼다. 이제 모바일 역할로 제출하고 원장의 기기 ID를 확인한다. 새 검사의 초기 실패 원인은 의존성 선택기의 이름 선택 방식과 확인창 자동 취소였다. 인용 확인창의 판본·동작을 대조한 뒤 응답한다. `server/`의 `uv run --locked pytest ../tests/test_workbench.py ../tests/test_evidence_flow.py ../tests/test_research_flow.py -q` 8건, 입력 해시·기기·차이 항목을 추가한 작업실 재검사 1건 통과. 모바일은 Chrome 모의다.
+
 ## S7 최종 회귀와 재현
 
 2026-12-25 KST, `develop`의 구현 기준 `74e066a`. Ubuntu 26.04.1 LTS x86_64, systemd 259, Bubblewrap 0.11.1, Python 3.14.4·SQLite 3.46.1, uv 0.14.0, FastAPI 0.168.4, Node 26.15.1·npm 11.21.3, React 19.3.1·Vite 8.4.6, Chrome 159.0.8154.112와 Playwright 1.66.1에서 확인했다. [요구별 대조](#요구별-대조)는 현재 판정이며 아래 과거 재현 사례의 수치와 합산하지 않는다.
