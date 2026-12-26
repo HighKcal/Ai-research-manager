@@ -375,6 +375,33 @@ def test_close_required_and_ids(demo):
     assert d.lab.phone.get("/conversations/" + d.cid + "?history=true")["state"] == "closed"
 
 
+def test_archive_inbox_is_explicit_scoped_history_without_reopening_the_root(demo):
+    d = demo
+    pc, phone = d.lab.pc, d.lab.phone
+    d.begin()
+    request = d.waiting()
+    d.choose("decline")
+    d.until(lambda: d.c()["state"] == "idle")
+    pc.post(f"/conversations/{d.cid}/close", d.c()["version"], project_id=d.p)
+    d.actor.tick()
+    pc.post(f"/projects/{d.p}/archive", pc.view(d.p)["project"]["version"])
+    (d.lab.path / "P").rename(d.lab.path / "moved")
+    other = d.lab.project("Q")
+    listing = "/requests?all_states=true"
+    for client in (pc, phone):
+        assert client.get(listing)["requests"] == []
+        client.get(listing + "&project_id=" + d.p, 410)
+        assert not client.get("/requests?history=true")["requests"]
+        past = listing + "&history=true"
+        assert not client.get(past + "&project_id=" + other)["requests"]
+        for query in (past, past + "&project_id=" + d.p):
+            (row,) = client.get(query)["requests"]
+            assert (row["project_id"], row["request_id"], row["state"]) == (d.p, d.rid, "declined")
+        client.get(f"/requests/{d.rid}?history=true&project_id={other}", 404)
+        client.post(f"/requests/{d.rid}/decisions", **scope(request), decision="accept", code=410)
+    assert d.marker() == "first\n"
+
+
 def test_failed_steer_does_not_spawn_another_turn(demo):
     d = demo
     d.begin("/wait")

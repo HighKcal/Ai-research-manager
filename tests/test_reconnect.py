@@ -114,6 +114,47 @@ def test_notification_entry_uses_only_three_read_endpoints(lab, services, browse
         assert not submitted(calls)
 
 
+def test_processed_notice_after_project_archive_returns_to_read_only_inbox(
+    lab, services, browser, ticket
+):
+    d, ref = ticket
+    d.choose("decline")
+    d.until(lambda: d.c()["state"] == "idle")
+    lab.pc.post(f"/conversations/{d.cid}/close", d.c()["version"], project_id=d.p)
+    d.actor.tick()
+    lab.pc.post(f"/projects/{d.p}/archive", lab.pc.view(d.p)["project"]["version"])
+    (lab.path / "P").rename(lab.path / "retired")
+    with browser.new_context(
+        viewport={"width": 375, "height": 750}, has_touch=True, is_mobile=True
+    ) as mobile:
+        page = mobile.new_page()
+        sign(page, services.origin, lab.mobile_secret)
+        calls = traffic(page)
+        with lab.store.tx() as db:
+            before = seq(db)
+        page.goto(services.origin + "/#notice//" + ref)
+        for opening in range(2):
+            if opening:
+                calls.clear()
+                page.reload()
+            expect(page.locator(".outcome")).to_contain_text("결정 · 거절")
+            assert {p for _, p in calls} == {"/me", "/notices/" + ref, "/requests/" + d.rid}
+            assert not submitted(calls)
+        button(page, "받은함에서 검토").click()
+        expect(button(page, "작업 보기")).to_be_visible()
+        page.locator(".review").get_by_role("button", name="받은함", exact=True).click()
+        link = page.locator("#open-" + d.rid)
+        expect(link).to_be_visible()
+        expect(link).to_contain_text("보관")
+        link.tap()
+        expect(page.locator(".outcome")).to_contain_text("결정 · 거절")
+        expect(page.locator(".decisions")).to_have_count(0)
+        assert not submitted(calls)
+        with lab.store.tx() as db:
+            assert seq(db) == before
+        assert d.marker() == "first\n"
+
+
 def test_standalone_session_and_hashed_cache_only(lab, services, browser):
     with browser.new_context() as context:
         p = context.new_page()

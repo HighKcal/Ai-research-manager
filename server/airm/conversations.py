@@ -283,15 +283,19 @@ def latest_request(db: DB, key: str, *, history: bool = False) -> Record:
     return r
 
 
-def open_requests(db: DB, pid: str | None = None, all_states: bool = False) -> list[Record]:
+def open_requests(
+    db: DB, pid: str | None = None, all_states: bool = False, *, history: bool = False
+) -> list[Record]:
     return all_rows(
         db,
         "SELECT r.request_id,r.project_id,r.task_id,r.kind,r.state,r.delivery,"
         "r.version,r.expires_at,r.created_at,t.instruction,t.conversation_id FROM requests r "
         "JOIN tasks t USING(task_id,project_id) JOIN projects p USING(project_id) "
-        "WHERE (r.state='pending' OR ?) AND p.state='active' AND (? IS NULL OR r.project_id=?) "
-        "ORDER BY r.created_at DESC",
+        "WHERE (r.state='pending' OR ?) AND (p.state='active' OR "
+        "(? AND p.state='archived' AND r.state!='pending')) AND (? IS NULL OR r.project_id=?) "
+        "ORDER BY r.created_at DESC,r.rowid DESC",
         all_states,
+        history,
         pid,
         pid,
     )
@@ -635,15 +639,17 @@ def task_detail(key: str, api: Api, project_id: str | None = None, history: bool
 
 
 @router.get("/requests")
-def requests(api: Api, project_id: str | None = None, all_states: bool = False):
+def requests(
+    api: Api, project_id: str | None = None, all_states: bool = False, history: bool = False
+):
     def read(db: DB, a: Record):
         if project_id:
-            project(db, project_id)
-        rows = open_requests(db, project_id, all_states)
+            project(db, project_id, history=history)
+        rows = open_requests(db, project_id, all_states, history=history)
         if not project_id:
             for pid in {r["project_id"] for r in rows}:
                 try:
-                    project(db, pid)
+                    project(db, pid, history=history)
                 except Problem as exc:
                     if exc.status != 409:
                         raise

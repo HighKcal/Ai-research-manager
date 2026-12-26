@@ -48,7 +48,7 @@ function RequestLink({
       ? r
       : w.snap.requests.find((x) => x.request_id === r.request_id);
   const project = info?.project_id ?? w.route.project;
-  const name = w.snap.projects.find((p) => p.project_id === project)?.name;
+  const entry = w.snap.projects.find((p) => p.project_id === project);
   return (
     <button
       className="list-link request-row"
@@ -67,7 +67,8 @@ function RequestLink({
       </span>
       <span>
         <b>
-          {requestNames[r.kind]} · {name || short(project)}
+          {requestNames[r.kind]} · {entry?.name || short(project)}
+          {entry?.state === "archived" && " · 보관"}
         </b>
         {info && w.route.page === "inbox" && (
           <span className="excerpt">{info.instruction}</span>
