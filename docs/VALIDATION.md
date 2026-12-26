@@ -227,6 +227,48 @@ V1 `0f70783`과 사본 구성 대상 GPU `759a95e`를 [앞선 고정 방법](#12
 - 원장과 백업 모두 실제 CPU 시작 9회, 최대 동시 1건, 시작한 실행 ID 순서 해시 앞 12자 `8297e1e37278`, 종료 코드 0·0·3·0·0·0·0·0·0, 자원 표본 18개, 산출물 27개였다. 소수점 아래 9자리까지 반올림한 일반 연구 MSE는 0.114764541, 0.018657764, 0.013316912였다.
 - 스키마 15 사본으로 [이관 절차](#ad를-담은-기존-홈의-이관)를 반복했다. 전후 읽기 전용 백업 각 107개 파일, 확인 불가 판본 0개, 업무 테이블 21개와 자료 파일 106개의 목록 해시 앞 12자 `10d42be5070c`, `2d72281cfb58`가 일치했다. 수락 상태·사본 효과, 논문 연결·실행 ID와 손실 차이 −0.05, MSE 차이 −0.10144762974232435가 그대로였다.
 
+### 후속 GPU 커밋과 이전 모의 기록 대조
+
+같은 V1 `0f70783`을 고정하고 [통합 사본 준비 도구](#gpu-통합-사본-재현)의 `--gpu`만 바꿨다. 입력은 GPU 담당자의 커밋과 기존 인계 자료다. 매번 `--gpu-test-streams` 없이 새 디렉터리를 사용했고 기존 [이관 단언 한 줄](#r5r9-배정-전의-기록도-백업에서-대조)은 동일했다. 이전 사본과 다음 사본의 `source.sha256`에서 바뀐 경로 집합과 해당 두 GPU 커밋의 `git diff --name-only`를 대조했다.
+
+| GPU 커밋 | V1과 조합한 파일 목록 SHA-256 | 확인한 변경과 개별 사본 회귀 |
+| --- | --- | --- |
+| `759a95e` | [236개 경로](#readme-기본-포트에서-재설치와-재기동) | 기존 모의 자료의 기준이다. 서버 1,133건, 웹 45건 통과 |
+| `054c290` | 238개 · `f8920717504c2ab227659e6d05779aae2397ea12d60e4bafbbaf49511a5cae0e` | 18개 경로 변경. 감독 서비스 정리 조건과 새 계측 대조를 확인했다. 서버 1,165건, 웹 45건 통과 |
+| `bab1e71` | 240개 · `51d46c1bc1cacffa18b45b55ee0f4580b49b9964bbf6180954f344ee93b9c38d` | `2e41702` 포함 10개 경로 변경. V1 등록 복구와 GPU 상태·오류 표시가 모두 남았다. 서버 1,168건, 웹 45건 통과 |
+
+모의 8 GiB에서 GPU 사본 `server/tests/test_gpu_queue.py`의 `test_t07_t11_t16_constrained_8gb_search_keeps_one_pair_or_none` 세 경우를 확인했다. 480 MiB 상한에서는 `gpu_limit` 검토로 돌아가 시도 0건이다. 810 MiB에서는 시험과 본 실행 각각 한 건이고, 이 상한에서 일시적인 점유를 주입하면 `insufficient_memory`로 기다렸다가 동일 계획을 이어 간다. 모두 시험 입력이다. 일반 학습의 기본 허용량이나 실제 장치 적합성을 뜻하지 않는다.
+
+**기존 기록** `699c587`과 GPU `759a95e` 사본에서 생성한 스키마 15의 모의 계획 세 개를 정지한 뒤 위 첫 사본과 마지막 사본으로 각각 복사했다. 시험 비용, 실패 뒤 재개, 실행 중 단계 전환의 11개 시도와 산출물 49개를 포함한다. 각 사본의 PC·모바일 자격으로 계획·시도·상태·지표를 조회했다. 읽기 전용 백업 전후에 자료 파일 132개와 14개 테이블의 업무 내용을 다시 계산했다. 두 버전의 결과가 일치했고 조회 결과 해시 앞 12자는 `a2e3d5ecca09`, `8b6346595f90`, `2c45df5b8bb7`이다.
+
+처음에는 백업의 `gpu_control.enabled`와 매 조회의 `server_time`까지 같은 값으로 가정해 차이가 났다. 원본의 활성 값 1과 백업의 비활성 값 0을 각각 확인하고 나머지 필드의 일치를 검사했다. 서버 시각은 해당 호출의 시작·응답 시각 사이인지 확인했다. 다른 시험 서비스가 살아 있던 동안 `services_remaining`으로 백업이 거부되기도 했다. 시험 잠금 아래에서 정지 확인 뒤 두 버전 모두 새 사본으로 다시 검사했다.
+
+### 모의 계획 이력을 다음 사본에서 재검사
+
+[두 사본 간 검사](../tests/manual_gpu_history.py)는 이전 GPU 사본에서 일회용 시험 DB를 새로 만든다. 자동 시험·실패 후 재개·실행 중 조건 전환을 모의로 완료한다. 각 DB를 복사해 후속 GPU 사본에서 읽는다. 두 시험 세션용 로그인 값은 익명 파이프로만 전달한다. 실제 사용자 자료나 기존 로그인은 입력이 아니다.
+
+저장소 루트에서 [인계 자료와 설치 조건](#gpu-통합-사본-재현)을 준비한다. 두 사본 모두 이 검사를 포함하는 같은 V1 커밋을 써야 한다. 시험하는 동안 다른 통합 검사·작업자와 실행 서비스가 없는지 확인한다. 아래에서는 서버 환경만 설치한다. CUDA 도우미와 실제 작업자를 호출하지 않는다.
+
+```sh
+(
+set -eu
+umask 077
+AIRM_CHECK="$(mktemp -d "${TMPDIR:-/tmp}/airm.XXXXXXXX")"
+CHECK_PARENT="$(mktemp -d "$HOME/.local/share/airm-verify.XXXXXXXX")"
+printf '%s\n' "$AIRM_CHECK" "$CHECK_PARENT"
+V1_REF="$(git rev-parse develop)"
+python3 -B tests/prepare_gpu_copy.py "$AIRM_GPU_EVIDENCE" "$CHECK_PARENT" --develop "$V1_REF" --gpu 759a95e >"$CHECK_PARENT/prev"
+python3 -B tests/prepare_gpu_copy.py "$AIRM_GPU_EVIDENCE" "$CHECK_PARENT" --develop "$V1_REF" --gpu bab1e71 >"$CHECK_PARENT/next"
+PREV="$(tail -n 1 "$CHECK_PARENT/prev")/source"
+NEXT="$(tail -n 1 "$CHECK_PARENT/next")/source"
+(cd "$PREV/server" && uv sync --locked --python /usr/bin/python3.14)
+(cd "$NEXT/server" && uv sync --locked --python /usr/bin/python3.14)
+(cd "$PREV/server" && AIRM_TEST_GPU_COPY="$NEXT" uv run --locked pytest -q -p no:cacheprovider ../tests/manual_gpu_history.py --basetemp="$AIRM_CHECK/history")
+)
+```
+
+세 경우 모두 통과했다. 각 경우에 원본과 사본, 이전·후속 버전에서 생성한 읽기 전용 백업 총 4개씩 12개 DB를 대조했다. 4·4·3회 모의 시도, 13·20·16개 산출물, 42·51·39개 사본과 실행 파일의 식별자·해시가 일치했다. 시각은 조회 구간 안에 있었고, 백업에서만 자동 실행 허용이 꺼졌다. 이전 백업을 새 버전에서도 검증했다. 두 사본이 모두 스키마 15인 경우를 확인하는 검사다. 스키마를 변경할 때는 [V1 이관 검사](#v1-사용-기록을-gpu-사본으로-이관)를 별도로 수행한다.
+
 ## S7 최종 회귀와 재현
 
 2026-12-25 KST, `develop`의 구현 기준 `74e066a`. Ubuntu 26.04.1 LTS x86_64, systemd 259, Bubblewrap 0.11.1, Python 3.14.4·SQLite 3.46.1, uv 0.14.0, FastAPI 0.168.4, Node 26.15.1·npm 11.21.3, React 19.3.1·Vite 8.4.6, Chrome 159.0.8154.112와 Playwright 1.66.1에서 확인했다. [요구별 대조](#요구별-대조)는 현재 판정이며 아래 과거 재현 사례의 수치와 합산하지 않는다.

@@ -1,0 +1,143 @@
+"""Compare two prepared GPU copies using fresh simulated histories. Run explicitly."""
+
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from importlib import import_module
+from pathlib import Path
+
+import pytest
+
+
+def inventory(root: Path, *, backup: bool = False):
+    from airm.common import digest, fingerprint
+
+    db = root / "airm.sqlite3"
+    wal = root / "airm.sqlite3-wal"
+    assert not wal.exists() or wal.stat().st_size == 0
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as con:
+        assert con.execute("PRAGMA user_version").fetchone() == (15,)
+        assert con.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert not con.execute("PRAGMA foreign_key_check").fetchall()
+        assert con.execute("SELECT run_id FROM slot").fetchone() == (None,)
+        assert con.execute("SELECT state FROM gpu_plans").fetchall() == [("completed",)]
+        assert not con.execute("SELECT 1 FROM runs WHERE cleaned_at IS NULL").fetchone()
+        tables = (
+            "projects",
+            "revisions",
+            "runs",
+            "run_history",
+            "batches",
+            "artifacts",
+            "gpu_advice",
+            "gpu_attempts",
+            "gpu_choices",
+            "gpu_observations",
+            "gpu_plan_history",
+            "gpu_plans",
+            "gpu_profiles",
+        )
+        rows = {
+            name: sorted(fingerprint(t) for t in con.execute(f"SELECT * FROM {name}"))
+            for name in tables
+        }
+        # The archive scrubs execution permission. Check it separately and
+        # compare every other control field to the live fixture.
+        cursor = con.execute("SELECT * FROM gpu_control")
+        (control,) = cursor.fetchall()
+        fields = dict(zip((c[0] for c in cursor.description), control, strict=True))
+        assert fields.pop("enabled") == (0 if backup else 1)
+        assert len(rows["gpu_attempts"]) == len(rows["runs"])
+    files = {
+        str(p.relative_to(root)): digest(p.read_bytes())
+        for name in ("snapshots", "runs")
+        for p in (root / name).rglob("*")
+        if p.is_file()
+    }
+    return fingerprint([rows, fields]), fingerprint(files), len(files), len(rows["artifacts"])
+
+
+def view(client, key):
+    from airm.common import fingerprint, now
+
+    stamp = now()
+    plan = client.get("/gpu-plans/" + key)
+    assert stamp <= plan.pop("server_time") <= now()
+    assert plan["gpu_plan_id"] == key and plan["state"] == "completed"
+    runs = {}
+    for attempt in plan["attempts"]:
+        run_id = attempt["run_id"]
+        run = client.get("/runs/" + run_id)
+        assert run_id not in runs and run["run_id"] == run_id
+        runs[run_id] = [run[k] for k in ("state", "exit_code", "metrics", "gpu_summary")]
+    return fingerprint([plan, runs])
+
+
+@pytest.mark.parametrize("case,count", [("probes", 4), ("resume", 4), ("segments", 3)])
+def test_previous_plan(lab, monkeypatch, case, count):
+    from manual_gpu_migration import command
+
+    from airm.common import PLATFORM
+
+    target = Path(os.environ["AIRM_TEST_GPU_COPY"])
+    assert target.is_absolute() and target.resolve(strict=True) == target and target != PLATFORM
+    for source in (PLATFORM, target):
+        assert source.name == "source" and (source.parent / "heads.txt").is_file()
+    if case == "probes":
+        rig = import_module("tests.test_gpu_queue").Rig(lab, monkeypatch)
+    elif case == "resume":
+        rig = import_module("tests.test_gpu_resume").prepared(lab, monkeypatch)
+    else:
+        online = import_module("tests.test_gpu_online")
+        rig = online.pressure_plan(lab, monkeypatch, online.SHRINK)
+    plan = rig.run()
+    key = plan["gpu_plan_id"]
+    assert len(plan["attempts"]) == count
+    old = view(lab.pc, key)
+    assert old == view(lab.phone, key)
+    source = lab.store.root
+    assert not any(p.is_symlink() for p in source.rglob("*"))
+    original = inventory(source)
+    archive = lab.path / "prior"
+    receipt = command(lab.store, "backup", archive)
+    assert command(lab.store, "verify-backup", archive) == receipt
+    assert inventory(archive, backup=True) == original
+    shutil.copytree(source, lab.path / "copy")
+    # Only credentials of this disposable fixture cross the anonymous pipe.
+    packet = [str(lab.path), key, lab.admin_secret, lab.mobile_secret, old, original, receipt]
+    subprocess.run(
+        [target / "server/.venv/bin/python", "-B", Path(__file__).resolve()],
+        cwd=target / "server",
+        input=json.dumps(packet).encode(),
+        check=True,
+    )
+    assert inventory(source) == inventory(archive, backup=True) == original
+    assert view(lab.pc, key) == old
+
+
+def compare():
+    from manual_gpu_migration import command
+
+    from airm.api import Boundary, build
+    from airm.db import Store
+    from tests.support import ORIGIN, Client
+
+    path, key, pc, phone, old, original, receipt = json.load(sys.stdin)
+    store = Store(Path(path) / "copy")
+    assert inventory(store.root) == tuple(original)
+    assert command(store, "verify-backup", Path(path) / "prior") == receipt
+    for secret in (pc, phone):
+        assert view(Client(build(Boundary(store, ORIGIN)), secret), key) == old
+    archive = Path(path) / "current"
+    assert command(store, "backup", archive) == receipt
+    assert command(store, "verify-backup", archive) == receipt
+    assert inventory(store.root) == inventory(archive, backup=True) == tuple(original)
+
+
+if __name__ == "__main__":
+    sys.path[:0] = [str(Path.cwd()), str(Path.cwd().parent / "tests")]
+    compare()
