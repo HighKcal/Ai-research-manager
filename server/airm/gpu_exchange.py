@@ -16,6 +16,9 @@ from .files import atomic
 from .model_relay import Projection, Relay, Routing
 from .protocol import ProtocolError, Scope, Stdio
 
+# General Codex trials do not verify this separate, tool-free comparison payload.
+# Only release a CLI/model pair after a successful end-to-end comparison.
+VERIFIED_TARGETS: frozenset[tuple[str, str]] = frozenset()
 REJECTED = "gpu_metrics_target"
 ERRORS = (
     OSError,
@@ -49,6 +52,7 @@ def target(
         403,
     )
     grant.check(db)
+    require((grant.cli_version, grant.model) in VERIFIED_TARGETS, "gpu_metrics_unverified", 403)
     require(worker_status(store) == ("present", grant.key), "codex_worker_required", 403)
     status = grant.status(db)
     require(

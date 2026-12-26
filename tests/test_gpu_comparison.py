@@ -19,6 +19,30 @@ def button(page, text):
     return page.get_by_role("button", name=text, exact=True)
 
 
+def test_t19_local_metrics_without_verified_transport(lab, simulated_api, browser, monkeypatch):
+    c = Comparison(lab, monkeypatch, verified_pair=False)
+    fake = Fake(c, monkeypatch)
+    with browser.new_context(viewport={"width": 375, "height": 850}) as ctx:
+        page = ctx.new_page()
+        enter(page, simulated_api, lab.admin_secret, c.pid)
+        writes = []
+        page.on("request", lambda r: writes.append(r.method) if r.method != "GET" else None)
+        plan = page.locator(".gpu-plan")
+        plan.locator("> summary").click()
+        button(plan, OPEN).click()
+        panel = page.get_by_label("Codex 시험 비교")
+        expect(panel).to_contain_text("이 Codex 버전과 모델의 비교 전송은 검증 전입니다")
+        expect(panel.locator(".gpu-prior")).to_have_count(2)
+        expect(panel).to_contain_text("A · 1 × 16")
+        expect(panel).to_contain_text("B · 16 × 1")
+        expect(button(panel, REVIEW)).to_have_count(0)
+        expect(button(panel, SEND)).to_have_count(0)
+        expect(panel.locator("pre")).to_have_count(0)
+        within_viewport(page)
+        assert not writes and not fake.contacts
+        c.check()
+
+
 @pytest.mark.parametrize("width", [1280, 390, 375, 320])
 def test_t19_t22_pc_consent_rejection_and_lost_response(
     lab, simulated_api, browser, monkeypatch, width

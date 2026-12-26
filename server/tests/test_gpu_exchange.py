@@ -4,14 +4,14 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from airm import codex_account, codex_isolation, gpu_consult, live, worker
-from airm.common import Problem, encode, now, uid
+from airm import codex_account, codex_isolation, gpu_consult, gpu_exchange, live, worker
+from airm.common import Problem, digest, encode, now, uid
 from airm.secrets import create_secret
 from tests.test_cuda_flow import Synthetic
 
 
 class Comparison:
-    def __init__(self, lab, patch, **overrides):
+    def __init__(self, lab, patch, *, verified_pair=True, **overrides):
         self.rig = Synthetic(lab, patch, "select")
         assert self.rig.run()["state"] == "completed"
         self.lab, self.pc, self.store = lab, lab.pc, lab.store
@@ -43,6 +43,9 @@ class Comparison:
         if example.trial:
             configured["verified_trial"] = None
         self.permit = live.Permit.model_validate(configured)
+        if verified_pair:
+            pair = self.permit.cli_version, self.permit.model
+            patch.setattr(gpu_exchange, "VERIFIED_TARGETS", frozenset({pair}))
         self.fixture = live.Active(self.store, self.permit)
         create_secret(self.store.root / "secrets" / "codex.json", encode(configured).encode())
         patch.setattr(
@@ -139,6 +142,53 @@ def test_t19_preview_does_not_require_enabled_account(lab, monkeypatch):
         assert not db.execute("SELECT 1 FROM gpu_advice").fetchone()
 
 
+def test_t19_ordinary_permit_does_not_enable_unverified_metrics(lab, monkeypatch):
+    c = Comparison(lab, monkeypatch, verified_pair=False)
+    monkeypatch.setattr(codex_account, "inspect", lambda *_: pytest.fail("no account check"))
+    preview = c.preview()
+    assert len(preview["candidates"]) == 2 and preview["reason"] == "gpu_metrics_unverified"
+    assert {"wire", "summary", "input_hash"}.isdisjoint(preview)
+    lab.phone.get(c.url, 403)
+    reply = c.pc.post(
+        c.start,
+        preview["project_version"],
+        mode="gpu_metrics",
+        gpu_plan_id=c.rig.key,
+        scope_hash=preview["scope_hash"],
+        input_hash="0" * 64,
+        code=403,
+    )
+    assert reply["code"] == "gpu_metrics_unverified"
+    c.check()
+    with c.store.tx() as db:
+        c.permit.check(db)
+        assert not db.execute("SELECT 1 FROM gpu_advice").fetchone()
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_t19_check_verified_metrics_pair_again_before_contact(lab, monkeypatch, pending):
+    from threading import Event
+
+    c = Comparison(lab, monkeypatch).open()
+    pair = c.permit.cli_version, c.permit.model
+    if pending:
+        c.submit()
+    monkeypatch.setattr(
+        gpu_exchange,
+        "VERIFIED_TARGETS",
+        frozenset({("different", pair[1]), (pair[0], "different")}),
+    )
+    monkeypatch.setattr(gpu_exchange, "exchange", lambda *_: pytest.fail("no external exchange"))
+    if pending:
+        gpu_exchange.once(c.fixture, Event())
+        assert c.read()["state"] == "stale"
+    else:
+        assert c.submit(403)["code"] == "gpu_metrics_unverified"
+        assert c.read()["state"] == "ready"
+    assert c.read()["contacts"] == 0
+    c.check(int(pending))
+
+
 def test_t19_pc_only_no_switch_from_simulation_and_one_explicit_task(lab, monkeypatch):
     c = Comparison(lab, monkeypatch).open()
     assert c.preview()["advice"]["conversation_id"] == c.key
@@ -164,6 +214,16 @@ def test_t19_pc_only_no_switch_from_simulation_and_one_explicit_task(lab, monkey
     for k in ("epoch", "input_hash", "consent_hash"):
         c.submit(409, **{k: "0" * len(c.task[k])})
     c.submit(422, tools=["execution"])
+    # The V1 task route also accepts selected project files and free text.
+    # A comparison may only send the previewed metrics, even for a valid file.
+    selected = {"adapter.py": digest((lab.path / "masked" / "adapter.py").read_bytes())}
+    for extra in ({"source_files": selected}, {"source_files": selected, "text": "review"}):
+        rejected = uid()
+        reply = c.submit(422, op_id=rejected, **extra)
+        assert selected["adapter.py"] not in encode(reply)
+        with c.store.tx() as db:
+            assert not db.execute("SELECT 1 FROM operations WHERE op_id=?", (rejected,)).fetchone()
+    assert c.read()["state"] == "ready" and c.read()["contacts"] == 0
     c.check()
     op = uid()
     first = c.submit(op_id=op)

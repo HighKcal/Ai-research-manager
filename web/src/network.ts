@@ -6,6 +6,8 @@ const labels: Record<string, string> = {
   source_too_large:
     "전송할 내용이 너무 큽니다. 선택한 파일 수나 크기를 줄이세요.",
   invalid_baseline: "비교 기준은 같은 프로젝트의 종료된 본 실행을 선택하세요.",
+  gpu_metrics_unverified:
+    "이 Codex 버전과 모델의 비교 전송은 검증 전입니다. 위 두 수치는 PC에서 비교할 수 있습니다.",
   gpu_metrics_target:
     "프로젝트·버전·전용 계정에 맞는 검증된 허가가 필요합니다.",
   gpu_metrics_consent: "계정 확인, 수치 전송과 요금제 사용 범위를 확인하세요.",
