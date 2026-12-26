@@ -403,6 +403,19 @@ export interface GpuSummary {
     reason?: string;
     duration_ms?: number;
     peak_offset_ms?: number | null;
+    cuda_window?: {
+      quality: string;
+      samples?: number;
+      peak_b?: number | null;
+      max_gap_ns?: number | null;
+      unresolved_tail?: number;
+      boundaries?: Array<{
+        edge: [number, string, number, number];
+        pid_b: number;
+        ram_b: number;
+        free_b: number;
+      }>;
+    };
     vram_window?: {
       before_first: number;
       between: number;

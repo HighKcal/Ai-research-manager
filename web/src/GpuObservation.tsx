@@ -160,6 +160,41 @@ export function GpuObservation({ summary: s }: { summary: GpuSummary }) {
           {s.legacy && " · 이전 기록 재계산"}
         </span>
       </header>
+      {d.cuda_window && (
+        <details>
+          <summary>
+            CUDA 작업 구간 ·{" "}
+            {d.cuda_window.quality === "complete"
+              ? "단계 확인 완료"
+              : "근거 부족"}
+          </summary>
+          <p>
+            학습 프로그램이 각 단계 직후 대기할 때 감독자가 같은 실행의 GPU
+            사용량을 확인합니다. 준비와 종료를 포함한 전체 실행의 결측은 그대로
+            남습니다.
+          </p>
+          {d.cuda_window.samples != null && (
+            <p>
+              구간 내 {d.cuda_window.samples}개 · 실행 VRAM 표본 최대{" "}
+              {memory(d.cuda_window.peak_b)} · 최대 공백{" "}
+              {elapsed(
+                d.cuda_window.max_gap_ns == null
+                  ? null
+                  : d.cuda_window.max_gap_ns / 1e6,
+              )}{" "}
+              · 종료 시 소속 미확인 {d.cuda_window.unresolved_tail}개
+            </p>
+          )}
+          <ol>
+            {d.cuda_window.boundaries?.map(({ edge, pid_b, ram_b, free_b }) => (
+              <li key={edge[0]}>
+                {edge[1]} · 실행 {memory(pid_b)} · 장치 여유 {memory(free_b)} ·
+                서비스 RAM {memory(ram_b)}
+              </li>
+            ))}
+          </ol>
+        </details>
+      )}
       {d.report?.checkpoint && (
         <details>
           <summary>저장 세대 · {d.report.updates}회 갱신</summary>

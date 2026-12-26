@@ -8,6 +8,7 @@ export type Profile = {
   version: number;
   spec: {
     level: "L1" | "L2" | "L3";
+    cuda_trial?: "bounded-v1";
     workload: string;
     pairs: Pair[];
     effective_batch: number;
@@ -493,6 +494,7 @@ export type Attempt = AttemptTag & {
     duration_ms: number | null;
     source: string | null;
     quality: string | null;
+    cuda_quality?: string;
     peak_b: number | null;
     error_b: number | null;
     throughput: number | null;
@@ -534,6 +536,7 @@ export type GPUPlan = {
   remaining: number;
   max_starts: number;
   grant: {
+    cuda_trial?: "bounded-v1";
     advice?: AdviceRef;
     profile_hash: string;
     environment_hash: string;

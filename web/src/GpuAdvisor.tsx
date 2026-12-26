@@ -685,6 +685,13 @@ export function GpuAdvisor({
       )}
       {planning && (
         <>
+          {profile?.spec.cuda_trial && (
+            <p>
+              이 합성 예제는 RTX 5060 Ti 8GB 실측용입니다. 시작 여유 5,120 MiB
+              이상, VRAM 3,072 MiB·RAM 6,144 MiB·120초 이내에서 단계별 확인을
+              기다립니다. 이 대기 시간도 실행 비용에 포함됩니다.
+            </p>
+          )}
           {!available && (
             <p role="alert">등록된 프로필과 서버의 계획 설정을 확인하세요.</p>
           )}

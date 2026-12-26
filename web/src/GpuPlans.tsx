@@ -108,6 +108,14 @@ function AttemptRow({ w, a }: { w: Workspace; a: Attempt }) {
       {s.fixed_reason === "no_smaller_probe" && (
         <p>통과한 더 작은 조합이 없어 처음 조합을 유지합니다.</p>
       )}
+      {m.cuda_quality && (
+        <p>
+          {m.cuda_quality === "complete"
+            ? "CUDA 작업 구간 확인"
+            : "CUDA 단계 근거 부족"}{" "}
+          · 전체 실행 {m.quality === "complete" ? "관측 완료" : "일부 결측"}
+        </p>
+      )}
       <ControlInfo data={m} />
       {s.control_probe && (
         <details>
@@ -303,6 +311,13 @@ function Plan({ w, plan: p, reopen }: PlanProps & { plan: GPUPlan }) {
           : String(g.limits.vram_limit_mib) + " MiB"}{" "}
         · 시작 하한 {String(g.limits.min_vram_mib)} MiB
       </p>
+      {g.cuda_trial && (
+        <p>
+          <strong>실제 CUDA 합성 시험</strong> · 각 시도 직전에 여유와 온도,
+          외부 계산을 다시 확인합니다. 단계별 관측이 빠지면 다음 실행을
+          보류합니다. 전체 기록이 부분 관측이면 장기 성공 이력에서 제외합니다.
+        </p>
+      )}
       <AdviceRecord link={g.advice} unavailable={p.advice_unavailable} />
       {g.online && (
         <p>
