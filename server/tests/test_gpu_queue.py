@@ -15,7 +15,17 @@ from tests.test_training import IDLE
 
 
 class Rig:
-    def __init__(self, lab, patch, policy=None, *, profile=None, l1=False, exclusive=False):
+    def __init__(
+        self,
+        lab,
+        patch,
+        policy=None,
+        *,
+        profile=None,
+        l1=False,
+        exclusive=False,
+        vram_limit_mib=None,
+    ):
         self.lab = lab
         self.store = lab.store
         self.device = IDLE | {
@@ -39,8 +49,10 @@ class Rig:
             self.row["research"]["min_vram_mib"] = 3000
         else:
             self.p, self.row, self.profile = example(lab, patch, props=profile)
+        if vram_limit_mib:
+            self.row.setdefault("research", {})["vram_limit_mib"] = vram_limit_mib
         if exclusive:
-            self.row.update(research={"exclusive": True})
+            self.row.setdefault("research", {})["exclusive"] = True
             self.device.update(device_count=1, graphics=[], utilization_percent=0, temperature_c=42)
         enable(lab)
         self.d = draft(lab, self.p, self.row, self.profile, policy or AUTO)
@@ -1194,3 +1206,38 @@ def test_t10_stopped_child_cost_notifies_both_views(lab, monkeypatch, paused):
     with rig.store.tx() as db:
         assert seq(db) == last
     assert not rig.starts
+
+
+@pytest.mark.parametrize("cap,external", [(810, False), (480, False), (810, True)])
+def test_t07_t11_t16_constrained_8gb_search_keeps_one_pair_or_none(lab, monkeypatch, cap, external):
+    """Lower per-run caps against a synthetic 8-GiB device. No real allocations."""
+    from tests.test_gpu_plans import ROOT
+
+    shape = decode((ROOT / "profile.example.json").read_bytes())["shape"]
+    shape["tensors"] = [{"start": 0, "end": 1, "dtype": "fp32", "elements": 410 * MIB // 4}]
+
+    rig = Rig(lab, monkeypatch, profile={"shape": shape}, vram_limit_mib=cap)
+    assert rig.device["total_bytes"] == 8192 * MIB
+    if cap == 480:
+        plan = rig.run()
+        assert plan["state"] == "review" and plan["reason"] == "gpu_limit"
+        assert not plan["attempts"] and not rig.starts
+        return
+    if external:
+        rig.run(until=lambda p: p["issued"] == 1)
+        rig.device.update(state="busy", compute={"123": 5120 * MIB}, free_bytes=1500 * MIB)
+        plan = rig.run(until=lambda p: p["state"] == "waiting")
+        assert plan["issued"] == len(rig.starts) == 1 and plan["reason"] == "insufficient_memory"
+        assert plan["attempts"][0]["verdict"] == "passed"
+        return
+    plan = rig.run()
+    entries = plan["attempts"]
+    assert plan["requested"]["parameters"]["mb"] == 4
+    assert plan["state"] == "completed" and len(rig.starts) == 2
+    assert [a["purpose"] for a in entries] == ["probe", "train"]
+    for a in entries:
+        selection = a["selection"]
+        assert selection["pair"] == [1, 16]
+        assert selection["budget"]["capacity_b"] == cap * MIB
+        assert selection["budget"]["source"] == "simulated"
+    assert entries[1]["selection"]["prediction"]["upper_b"] == 768 * MIB

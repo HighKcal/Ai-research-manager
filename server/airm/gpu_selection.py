@@ -131,6 +131,7 @@ def select(plan: Record, view: Record, attempts: list[Record], gpu: Record) -> R
     allowed: list[Record] = []
     fresh: list[Record] = []
     waiting = False
+    over_limit = within_limit = False
     prev_peak = largest = 0
     growing = True
     bad = recovery.recovered(attempts)
@@ -161,7 +162,9 @@ def select(plan: Record, view: Record, attempts: list[Record], gpu: Record) -> R
         if c["reason"] in ("ram_capacity", "disk_capacity"):
             raise Problem(409, c["reason"])
         if b["limit_b"] is not None and needed(c) > b["limit_b"]:
+            over_limit = True
             continue
+        within_limit = True
         if not c["eligible"] or needed(c) > (b["capacity_b"] or 0):
             waiting = True
             continue
@@ -171,6 +174,8 @@ def select(plan: Record, view: Record, attempts: list[Record], gpu: Record) -> R
             "allow_unmeasured_probe"
         ]:
             fresh.append(c)
+    # An immutable per-run ceiling will not improve with a fresh device sample.
+    require(not over_limit or within_limit, "gpu_limit", 409)
     best = None
     timeout = grant["limits"]["timeout_s"]
     remaining = probe_timeout(policy, attempts, timeout, physical=bool(grant.get("cuda_trial")))
