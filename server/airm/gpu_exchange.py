@@ -226,6 +226,7 @@ def exchange(
                 thread = peer.start()
                 require(running() and routing.cached is not None, REJECTED, 409)
                 gpu_reply.before_turn(peer, thread)
+                require(running(), REJECTED, 409)
                 turn = peer.begin(encode(summary["candidates"]))
                 result = gpu_reply.read(peer, ticket, summary, thread, turn, running, armed.set)
                 require(

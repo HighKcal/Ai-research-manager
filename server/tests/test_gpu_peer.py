@@ -178,6 +178,11 @@ def test_t19_pre_lite_consent_is_read_only_after_upgrade(lab, monkeypatch, befor
     [
         ("ok", "verified", 2),
         ("bootstrap", "verified", 2),
+        ("delayed_start", "verified", 2),
+        ("duplicate_start", "invalid", 1),
+        ("wrong_folder", "invalid", 1),
+        ("wrong_thread", "invalid", 1),
+        ("missing_start", "invalid", 1),
         ("unexpected_path", "unknown", 1),
         ("account_upstream", "unknown", 1),
         ("account_refused", "unknown", 1),
@@ -235,7 +240,7 @@ def test_t19_static_summary_over_real_local_relay(lab, monkeypatch, case, expect
             assert not feed["more"] and "gpu_http_" not in encode(feed)
             assert client.get(f"/changes?after={feed['next']}")["changes"] == []
         lab.phone.get(c.path + "?mode=gpu_metrics&project_id=" + c.pid, 403)
-    if case in ("ok", "bootstrap"):
+    if expected == "verified":
         assert result["result"]["candidate"] == "B" and len(result["result"]["peer_hash"]) == 64
         assert c.preview()["advice"]["result_hash"] == result["result_hash"]
         body = decode(fake.contacts[-1][1])
