@@ -82,6 +82,37 @@ def test_replaced_original_and_quiescence(lab):
         d.stop()
 
 
+def test_future_schema_is_never_opened_migrated_or_archived(tmp_path):
+    store = Store(tmp_path / "future")
+    store.initialize()
+    # A later branch can add tables the current backup inventory cannot verify.
+    newer = len(MIGRATIONS) + 1
+    with store.tx(True) as db:
+        db.execute("CREATE TABLE later_version_only(name TEXT PRIMARY KEY) STRICT")
+        db.execute("INSERT INTO later_version_only VALUES('unmodified')")
+        db.execute(f"PRAGMA user_version={newer}")
+    before = store.path.read_bytes()
+
+    for write in (False, True):
+        with pytest.raises(Problem, match="migration_required"), store.tx(write):
+            pytest.fail("future data opened by a previous build")
+    with pytest.raises(Problem, match="future_schema"):
+        store.initialize()
+    for migrate in (False, True):
+        dest = tmp_path / ("pre-migration" if migrate else "copy")
+        with pytest.raises(Problem, match="wrong_database"):
+            archive.offline(store, dest, migrate=migrate)
+        assert not dest.exists()
+
+    assert store.path.read_bytes() == before
+    assert not any(store.root.glob("airm.sqlite3-*"))
+    with closing(sqlite3.connect(store.path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (newer,)
+        assert db.execute("SELECT * FROM later_version_only").fetchall() == [("unmodified",)]
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+
 @pytest.mark.parametrize("previous", [5, 7, 8, 9, 10, 11, 12, 13, 14])
 def test_old_schema_and_transactional_migration_failure(tmp_path, monkeypatch, previous):
     store = Store(tmp_path / "previous")
