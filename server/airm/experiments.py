@@ -8,9 +8,10 @@ from typing import Literal
 
 from fastapi import APIRouter, Query
 from fastapi.responses import StreamingResponse
+from pydantic import Field
 from starlette.background import BackgroundTask
 
-from .access import Api, Write
+from .access import Api, Id, Withdrawal, Write
 from .catalog import project
 from .common import Record, boot_id, decode, now, require, uid
 from .db import DB, all_rows, available, control, event, expect, one
@@ -29,6 +30,10 @@ class Resume(Write):
 class Retry(Write):
     plan_hash: str
     project_version: int
+
+
+class Cancel(Withdrawal):
+    project_id: Id | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 def queue(db: DB) -> Record:
@@ -105,9 +110,12 @@ def updated(r: Record) -> Record:
 
 
 @router.post("/runs/{key}/cancel")
-def cancel(key: str, body: Write, api: Api):
+def cancel(key: str, body: Cancel, api: Api):
     def commit(db: DB, a: Record):
-        row = run_view(db, key)
+        row = run_row(db, key)
+        if body.project_id is not None or body.registration_version is not None:
+            require(row["project_id"] == body.project_id, "not_found", 404)
+        body.check_registration(db, row["project_id"])
         expect(row, body.version)
         require(row["state"] in ("held", "queued") and not row["token"], "already_reserved", 409)
         return updated(update(db, row, "cancelled", reason="user_cancelled"))

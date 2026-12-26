@@ -7,7 +7,7 @@ from typing import Literal
 from fastapi import APIRouter
 from pydantic import Field
 
-from .access import Api, Id, Write
+from .access import Api, Id, Withdrawal, Write
 from .catalog import project
 from .common import Problem, Record, digest, encode, now, require, uid
 from .db import DB, all_rows, event, expect, one
@@ -30,6 +30,10 @@ class Open(Write):
 
 
 class Scoped(Write):
+    project_id: Id
+
+
+class End(Withdrawal):
     project_id: Id
 
 
@@ -396,11 +400,11 @@ def create_conversation(key: str, body: Open, api: Api):
 
 
 @router.post("/conversations/{key}/close")
-def close_conversation(key: str, body: Scoped, api: Api):
+def close_conversation(key: str, body: End, api: Api):
     def commit(db: DB, a: Record):
         c = conversation(db, key)
         require(body.project_id == c["project_id"], "not_found", 404)
-        project(db, body.project_id, inspect=False)
+        body.check_registration(db, body.project_id)
         trial_action(c["account"], a)
         expect(c, body.version)
         require(c["state"] in ("idle", "blocked"), "active_work", 409)
@@ -467,10 +471,13 @@ def create_task(key: str, body: Begin, api: Api):
     return api.write(body, commit, status=202)
 
 
-def control_task(db: DB, key: str, body: Scoped) -> Record:
+def control_task(db: DB, key: str, body: Scoped | End) -> Record:
     t = task(db, key)
     require(t["project_id"] == body.project_id, "not_found", 404)
-    project(db, body.project_id)
+    if isinstance(body, End):
+        body.check_registration(db, body.project_id)
+    else:
+        project(db, body.project_id)
     expect(t, body.version, "control_version")
     require(conversation(db, t["conversation_id"])["state"] == "active", "inactive", 409)
     return t
@@ -506,7 +513,7 @@ def steer(key: str, body: Instruction, api: Api):
 
 
 @router.post("/tasks/{key}/interrupt")
-def stop(key: str, body: Scoped, api: Api):
+def stop(key: str, body: End, api: Api):
     def commit(db: DB, a: Record):
         t = control_task(db, key, body)
         trial_action(conversation(db, t["conversation_id"])["account"], a)

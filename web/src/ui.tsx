@@ -309,13 +309,15 @@ export function Projects({ w }: { w: Workspace }) {
               id={"project-" + p.project_id}
               key={p.project_id}
               className="project-tile"
-              disabled={p.state === "blocked"}
+              disabled={p.state === "blocked" && w.me.role !== "admin"}
               onClick={() =>
-                w.go({
-                  page: w.route.page,
-                  project: p.project_id,
-                  history: p.state === "archived",
-                })
+                p.state === "blocked"
+                  ? w.go({ page: "admin" })
+                  : w.go({
+                      page: w.route.page,
+                      project: p.project_id,
+                      history: p.state === "archived",
+                    })
               }
             >
               <Folder />
@@ -324,9 +326,19 @@ export function Projects({ w }: { w: Workspace }) {
                 <small className="mono">{short(p.project_id)}</small>
               </span>
               <span className="branch">
-                <GitBranch />
-                {p.proof?.branch || "로컬 파일"} ·{" "}
-                {p.spec?.cwd === "." ? "루트" : p.spec?.cwd}
+                {p.state === "blocked" ? (
+                  w.me.role === "admin" ? (
+                    "PC 관리에서 확인"
+                  ) : (
+                    "PC에서 등록 확인 필요"
+                  )
+                ) : (
+                  <>
+                    <GitBranch />
+                    {p.proof?.branch || "로컬 파일"} ·{" "}
+                    {p.spec?.cwd === "." ? "루트" : p.spec?.cwd}
+                  </>
+                )}
               </span>
               <small>{time(p.created_at)}</small>
               <Badge state={p.state} />

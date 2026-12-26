@@ -10,7 +10,7 @@ import {
   Plus,
   ShieldCheck,
 } from "lucide-react";
-import type { Root, Workspace } from "./types";
+import type { Recovery, Registration, Root, Workspace } from "./types";
 import {
   Back,
   Badge,
@@ -104,11 +104,150 @@ function Scope({ root }: { root: Root }) {
     </dl>
   );
 }
+function ArchiveButton({
+  w,
+  p,
+  disabled,
+}: {
+  w: Workspace;
+  p: Registration;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      disabled={disabled}
+      onClick={async () => {
+        if (
+          !confirm(
+            "‘" +
+              p.name +
+              "’ (" +
+              short(p.project_id) +
+              ")의 새 작업은 차단되고 원본과 기록은 보존됩니다. 보관할까요?",
+          )
+        )
+          return;
+        if (await w.write("/projects/" + p.project_id + "/archive", p.version))
+          w.go({ page: "home", history: true });
+      }}
+    >
+      <Archive />
+      보관
+    </button>
+  );
+}
+
+function RecoverRegistration({ w, p }: { w: Workspace; p: Recovery }) {
+  const runs = w.snap.queue?.filter((r) => r.project_id === p.project_id) ?? [];
+  const { conversation: c, task } = p;
+  const stop = (path: string, version: number, question: string) => {
+    if (confirm("‘" + p.name + "’ (" + short(p.project_id) + ") " + question))
+      void w.write(path, version, {
+        project_id: p.project_id,
+        registration_version: p.version,
+      });
+  };
+  return (
+    <section className="panel" id={"recovery-" + p.project_id}>
+      <Title title={p.name}>
+        <ID value={p.project_id} name="프로젝트" />
+      </Title>
+      <Diagnostic code={p.reason} />
+      <dl>
+        <dt>등록 당시 경로</dt>
+        <dd className="mono">{p.registered_root}</dd>
+      </dl>
+      <p>
+        원래 폴더와 지침을 복구했다면 등록 상태를 다시 확인하세요. 이 등록을 더
+        쓰지 않으려면 대화와 대기 중인 실행을 정리한 뒤 보관하세요. 원본은
+        그대로 남습니다.
+      </p>
+      {c && (
+        <div className="row">
+          <ID value={c.conversation_id} name="대화" />
+          <Badge state={c.state} />
+          {task && <ID value={task.task_id} name="작업" />}
+          {task && ["queued", "starting", "running"].includes(task.state) && (
+            <button
+              onClick={() =>
+                stop(
+                  "/tasks/" + task.task_id + "/interrupt",
+                  task.control_version,
+                  "작업 " +
+                    short(task.task_id) +
+                    "을 중단하고 미전송 결정을 취소할까요? 이미 전달된 결정은 되돌릴 수 없습니다.",
+                )
+              }
+            >
+              작업 중단
+            </button>
+          )}
+          {["idle", "blocked"].includes(c.state) && (
+            <button
+              onClick={() =>
+                stop(
+                  "/conversations/" + c.conversation_id + "/close",
+                  c.version,
+                  "대화 " +
+                    short(c.conversation_id) +
+                    "의 종료를 확인한 뒤 사본을 봉인할까요?",
+                )
+              }
+            >
+              대화 닫기
+            </button>
+          )}
+        </div>
+      )}
+      {runs.map((r) => (
+        <div className="row" key={r.run_id}>
+          <b>{r.name}</b>
+          <ID value={r.run_id} name="실행" />
+          <Badge state={r.state} />
+          {["held", "queued"].includes(r.state) ? (
+            <button
+              onClick={() =>
+                stop(
+                  "/runs/" + r.run_id + "/cancel",
+                  r.version,
+                  "실행 " +
+                    short(r.run_id) +
+                    "을 취소할까요? 이 결과에 의존하는 조건도 건너뜁니다.",
+                )
+              }
+            >
+              미예약 실행 취소
+            </button>
+          ) : (
+            <small>
+              작업자가 이 실행의 종료를 확인해야 보관할 수 있습니다.
+            </small>
+          )}
+        </div>
+      ))}
+      {(c || runs.length > 0) && w.me.worker !== "present" && (
+        <p>
+          작업자 연결을 확인하세요. 대화 봉인과 실행 종료 확인에는 작업자가
+          필요합니다.
+        </p>
+      )}
+      <div className="actions">
+        <button onClick={w.refresh}>등록 상태 다시 확인</button>
+        <ArchiveButton w={w} p={p} disabled={!!c || runs.length > 0} />
+      </div>
+    </section>
+  );
+}
+
 export function Admin({ w }: { w: Workspace }) {
   const { snap, write } = w;
   if (w.me.role !== "admin") return <Empty title="PC 관리 권한이 필요합니다" />;
   return (
     <>
+      {!!snap.recovery?.length && <Title title="등록 확인 필요" />}
+      {snap.recovery?.map((p) => (
+        <RecoverRegistration key={p.project_id} p={p} w={w} />
+      ))}
       <Title
         title="등록 후보"
         detail="로컬에서 지정한 범위만 승인할 수 있습니다."
@@ -209,26 +348,30 @@ export function Admin({ w }: { w: Workspace }) {
           <dt>현재 슬롯</dt>
           <dd>{snap.slot || "비어 있음"}</dd>
         </dl>
-        {snap.queue?.map((r) => (
-          <div className="row" key={r.run_id}>
-            <b>{r.name}</b>
-            <small>{label(r.state)}</small>
-            {r.reason && (
-              <Diagnostic code={r.reason} message={reasons[r.reason]} />
-            )}
-            <button
-              onClick={() =>
-                w.go({
-                  page: "experiments",
-                  project: r.project_id,
-                  id: r.run_id,
-                })
-              }
-            >
-              실행 확인
-            </button>
-          </div>
-        ))}
+        {snap.queue
+          ?.filter(
+            (r) => !snap.recovery?.some((p) => p.project_id === r.project_id),
+          )
+          .map((r) => (
+            <div className="row" key={r.run_id}>
+              <b>{r.name}</b>
+              <small>{label(r.state)}</small>
+              {r.reason && (
+                <Diagnostic code={r.reason} message={reasons[r.reason]} />
+              )}
+              <button
+                onClick={() =>
+                  w.go({
+                    page: "experiments",
+                    project: r.project_id,
+                    id: r.run_id,
+                  })
+                }
+              >
+                실행 확인
+              </button>
+            </div>
+          ))}
         {snap.paused && (
           <button
             disabled={!!snap.slot}
@@ -459,30 +602,7 @@ export function ProjectOverview({ w }: { w: Workspace }) {
             코드 버전 {w.snap.revisions?.length}개
           </button>
           {w.me.role === "admin" && p.state === "active" && (
-            <button
-              onClick={async () => {
-                if (
-                  !confirm(
-                    "‘" +
-                      p.name +
-                      "’ (" +
-                      short(p.project_id) +
-                      ")의 새 작업은 차단되고 원본과 기록은 보존됩니다. 보관할까요?",
-                  )
-                )
-                  return;
-                if (
-                  await w.write(
-                    "/projects/" + p.project_id + "/archive",
-                    p.version,
-                  )
-                )
-                  w.go({ page: "home", history: true });
-              }}
-            >
-              <Archive />
-              보관
-            </button>
+            <ArchiveButton w={w} p={p} />
           )}
         </div>
       </section>

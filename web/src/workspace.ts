@@ -168,9 +168,19 @@ export function useWorkspace() {
         }
         if (old && poll) {
           let cursor = old.as_of_seq;
+          // Moving a directory changes no database rows. The scoped feed also
+          // revalidates the active registration before the fast path below.
+          const check =
+            old.project?.state === "active"
+              ? "&project_id=" + old.project.project_id
+              : "";
           for (;;) {
             const changes = await read<Change>(
-              "/changes?after=" + cursor + "&generation=" + old.generation,
+              "/changes?after=" +
+                cursor +
+                "&generation=" +
+                old.generation +
+                check,
             );
             if (changes.reset) {
               void load();
@@ -298,14 +308,16 @@ export function useWorkspace() {
               setMessage(
                 result.operation === "closed"
                   ? "미접수로 종결되었습니다."
-                  : result.kind === "request"
-                    ? "결정 기록 · " +
-                      label(result.state) +
-                      " / 전송 · " +
-                      label(result.delivery) +
-                      " / 사본 · " +
-                      label(result.effect)
-                    : "기존 요청이 처리되었습니다 · " + label(result.state),
+                  : result.kind === "restricted"
+                    ? "접수 기록은 있으나 프로젝트 등록을 확인할 때까지 결과를 열 수 없습니다. 다시 제출하지 마세요."
+                    : result.kind === "request"
+                      ? "결정 기록 · " +
+                        label(result.state) +
+                        " / 전송 · " +
+                        label(result.delivery) +
+                        " / 사본 · " +
+                        label(result.effect)
+                      : "기존 요청이 처리되었습니다 · " + label(result.state),
               );
             }
           } catch (e) {

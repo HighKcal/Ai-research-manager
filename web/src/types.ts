@@ -122,6 +122,16 @@ export interface Revision {
     branch: string | null;
   };
 }
+export type Registration = Pick<Project, "project_id" | "name" | "version">;
+export type Recovery = Registration & {
+  registered_root: string;
+  reason: string;
+  conversation: Pick<
+    Conversation,
+    "conversation_id" | "state" | "version"
+  > | null;
+  task: Pick<Task, "task_id" | "state" | "control_version"> | null;
+};
 export interface Snapshot extends Read {
   papers: Paper[];
   papers_version: number;
@@ -132,7 +142,11 @@ export interface Snapshot extends Read {
   run?: RunDetail;
   comparison?: Comparison;
   logs?: Log[];
-  queue?: Run[];
+  queue?: Pick<
+    Run,
+    "run_id" | "project_id" | "version" | "name" | "state" | "reason"
+  >[];
+  recovery?: Recovery[];
   slot?: string;
   tasks: Task[];
   conversations: Conversation[];

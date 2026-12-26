@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 
 import pytest
 from playwright.sync_api import expect
-from test_queue import sign
+from test_queue import batch_body, example, sign
 
 from airm import notices
 from airm.access import create_device
@@ -153,6 +153,90 @@ def test_processed_notice_after_project_archive_returns_to_read_only_inbox(
         with lab.store.tx() as db:
             assert seq(db) == before
         assert d.marker() == "first\n"
+
+
+def test_moved_registration_recovers_a_lost_receipt_and_can_be_retired(lab, services, browser):
+    pid, revision = example(lab)
+    url = f"/projects/{pid}/batches"
+    body = batch_body(lab, pid, revision, [1])
+    (run,) = lab.pc.post(url, **body)["run_ids"]
+    with browser.new_context() as context:
+        page = context.new_page()
+        sign(page, services.origin, lab.admin_secret)
+        page.locator("#project-" + pid).click()
+        expect(button(page, "보관")).to_be_visible()
+        with lab.store.tx() as db:
+            before = seq(db)
+        original = (lab.path / "night").rename(lab.path / "moved")
+        # External changes do not touch the SQLite change sequence.
+        expect(page.get_by_role("alert")).to_contain_text("화면이 잠겼습니다", timeout=9000)
+        page.evaluate("key => sessionStorage.setItem('airm.pending',key)", body["op_id"])
+        calls = traffic(page)
+        button(page, "작업실로").click()
+        expect(page.get_by_text("접수 기록은 있으나", exact=False)).to_be_visible()
+        assert not page.evaluate("sessionStorage.getItem('airm.pending')")
+        page.locator("#project-" + pid).click()
+        panel = page.locator("#recovery-" + pid)
+        expect(panel).to_contain_text("night")
+        expect(button(panel, "보관")).to_be_disabled()
+        expect(button(page, "실행 확인")).to_have_count(0)
+        with lab.store.tx() as db:
+            assert seq(db) == before
+        assert not submitted(calls)
+        page.on("dialog", lambda dialog: dialog.accept())
+        button(panel, "미예약 실행 취소").click()
+        expect(button(panel, "보관")).to_be_enabled()
+        button(panel, "보관").click()
+        expect(page.locator("#project-" + pid)).to_contain_text("보관")
+        assert submitted(calls) == [f"/runs/{run}/cancel", f"/projects/{pid}/archive"]
+        assert lab.pc.get(f"/runs/{run}?history=true")["state"] == "cancelled"
+        assert (original / "line.txt").read_text() == "first\n"
+
+
+def test_registration_recheck_and_local_close_never_send_an_approval(
+    lab, services, browser, ticket
+):
+    d, _ = ticket
+    root = lab.path / "P"
+    with browser.new_context() as context:
+        page = context.new_page()
+        sign(page, services.origin, lab.admin_secret)
+        calls = traffic(page)
+        moved = root.rename(lab.path / "moved")
+        button(page, "PC 관리").click()
+        panel = page.locator("#recovery-" + d.p)
+        expect(button(panel, "작업 중단")).to_be_visible()
+        expect(button(panel, "보관")).to_be_disabled()
+        moved.rename(root)
+        button(panel, "등록 상태 다시 확인").click()
+        expect(page.get_by_role("heading", name="등록 후보", exact=True)).to_be_visible()
+        expect(panel).to_have_count(0)
+        assert not submitted(calls)
+        assert d.req()["state"] == "pending"
+        root.rename(moved)
+        page.reload()
+        page.on("dialog", lambda dialog: dialog.accept())
+        button(panel, "작업 중단").click()
+        expect(button(panel, "작업 중단")).to_have_count(0)
+        d.until(
+            lambda: (
+                lab.pc.get("/snapshot?view=admin")["recovery"][0]["conversation"]["state"]
+                == "blocked"
+            )
+        )
+        expect(button(panel, "대화 닫기")).to_be_visible(timeout=9000)
+        button(panel, "대화 닫기").click()
+        expect(button(panel, "대화 닫기")).to_have_count(0)
+        d.actor.tick()
+        expect(button(panel, "보관")).to_be_enabled(timeout=9000)
+        button(panel, "보관").click()
+        expect(page.locator("#project-" + d.p)).to_contain_text("보관")
+        assert submitted(calls) == [
+            f"/tasks/{d.tid}/interrupt",
+            f"/conversations/{d.cid}/close",
+            f"/projects/{d.p}/archive",
+        ]
+        assert d.marker() == (moved / "line.txt").read_text() == "first\n"
 
 
 def test_standalone_session_and_hashed_cache_only(lab, services, browser):

@@ -21,6 +21,14 @@
 
 `server/`에서 `uv run --locked pytest tests/test_conversations.py tests/test_notices.py -q` 81건, `uv run --locked pytest ../tests/test_reconnect.py -k 'notice or notification' -q` 2건이 통과했다. 첫 검사에서 재현한 누락과 375px 모의 화면 잠김이 해소됐다. 알림을 두 번 열 때마다 세 조회 경로만 호출했다. 받은함과 상세를 왕복해도 변경 요청 0건, 변경 순번과 시험 파일 불변이다. 실제 Apple 알림 재열기 판정은 보류한다.
 
+### R1·R3·R5·R9 등록을 확인할 수 없는 경우
+
+원본을 이동하거나 같은 이름의 다른 폴더를 놓으면 대기 건이 보류됐다. 실행 상세와 일반 취소 모두 등록 검사에서 409로 막혀 보관할 수 없었다. 응답을 잃은 키도 결과 조회에서 409가 나 다른 프로젝트까지 잠겼다. 반대로 DB 변경이 없는 동안 이미 열린 화면은 이전 자료를 계속 표시했다.
+
+활성 프로젝트의 변경 조회에서 등록 상태를 다시 검사한다. 같은 기기의 미확정 제출은 등록 확인 실패 시 접수 여부만 표시하고 상세와 일반 재제출은 계속 차단한다. PC 관리에서만 당시 경로와 원장 ID를 대조해 기존 작업 중단·대화 봉인 요청·미예약 실행 취소를 할 수 있다. 등록 버전과 대상 버전을 같은 트랜잭션에서 확인한다. 작업자의 송신 전 재검사와 종료 증거 요건은 그대로다. 이미 예약했거나 종료가 불명인 실행은 취소·보관·슬롯 해제 모두 거부됐다.
+
+`server/`의 `uv run --locked pytest tests/test_core.py tests/test_experiments.py tests/test_conversations.py -q` 117건, 교체 경로 재등록을 추가한 `tests/test_experiments.py -k withdraw` 2건, `../tests/test_reconnect.py -k 'registration or response_loss or notification'` 7건 통과. 첫 브라우저 검사에서 두 제목을 동시에 찾던 선택자를 정확한 제목으로 고쳤다. 실제 PC Chrome에서 폴더 이동 후 잠금, 유실 키 조회, 복원 확인과 중단·닫기·보관을 대조했다. 복원 조회 중 쓰기 0건, 모의 승인 송신 0건, 원본·교체 폴더 불변, 재등록은 별도 프로젝트다. 웹 29건, 타입 검사, 빌드, Prettier, Pyright와 Ruff 통과.
+
 ## S7 최종 회귀와 재현
 
 2026-12-25 KST, `develop`의 구현 기준 `74e066a`. Ubuntu 26.04.1 LTS x86_64, systemd 259, Bubblewrap 0.11.1, Python 3.14.4·SQLite 3.46.1, uv 0.14.0, FastAPI 0.168.4, Node 26.15.1·npm 11.21.3, React 19.3.1·Vite 8.4.6, Chrome 159.0.8154.112와 Playwright 1.66.1에서 확인했다. [요구별 대조](#요구별-대조)는 현재 판정이며 아래 과거 재현 사례의 수치와 합산하지 않는다.

@@ -13,7 +13,7 @@ from pydantic import Field
 
 from .catalog import Input, project
 from .common import Problem, Record, boot_id, digest, encode, fingerprint, now, require, uid
-from .db import DB, Store, control, event, one, seq
+from .db import DB, Store, control, event, expect, one, seq
 
 IDLE = 30 * 60 * 1000
 LIFETIME = 12 * 60 * 60 * 1000
@@ -25,6 +25,22 @@ type OpId = Annotated[str, Field(pattern="^[a-f0-9]{32}$")]
 class Write(Input):
     op_id: OpId
     version: int = Field(ge=0, le=2**53 - 1)
+
+
+class Withdrawal(Write):
+    """Only for relinquishing existing work, never for authorizing a new effect."""
+
+    registration_version: int | None = Field(
+        default=None, ge=1, le=2**53 - 1, exclude_if=lambda v: v is None
+    )
+
+    def check_registration(self, db: DB, pid: str):
+        if self.registration_version is None:
+            project(db, pid)
+        else:
+            # Endpoint.write requires a local administrator in this mode. The
+            # registration itself must still be active, owned and unchanged.
+            expect(project(db, pid, inspect=False), self.registration_version)
 
 
 @dataclass(frozen=True)
@@ -220,9 +236,21 @@ def operation(
     if expected is not None:
         require(op["state"] != "closed", "operation_closed", 410)
         require(op["digest"] == expected, "key_reused", 409)
-    if op["project_id"]:
-        project(db, op["project_id"], history=True)
     result = dict(op["result"])
+    if op["project_id"]:
+        try:
+            project(db, op["project_id"], history=True, inspect=not result.get("withdrawal"))
+        except Problem as exc:
+            if expected is not None or exc.status != 409:
+                raise
+            # A lost HTTP response must not lock every other project. Confirm
+            # only that this device's key was recorded. Withhold project data.
+            return {
+                "op_id": key,
+                "operation": op["state"],
+                "kind": "restricted",
+                "state": "blocked",
+            }
     kind = result.get("kind")
     if kind in RESOURCES:
         table, column = RESOURCES[kind]
@@ -316,6 +344,8 @@ class Endpoint:
         prepare: Callable[[DB, Record], Callable[[], None]] | None = None,
     ) -> JSONResponse:
         key = body.op_id
+        withdrawal = isinstance(body, Withdrawal) and body.registration_version is not None
+        admin = admin or withdrawal
         signature = fingerprint([self.request.url.path, body.model_dump(exclude={"op_id"})])
         failed: Problem | OSError | None = None
         if prepare:
@@ -337,6 +367,8 @@ class Endpoint:
             if failed is not None:
                 raise failed
             result = fn(db, actor)
+            if withdrawal:
+                result["withdrawal"] = True
             stamp = now()
             db.execute(
                 "UPDATE sessions SET last_active=? WHERE session_id=? AND revoked_at IS NULL",

@@ -402,6 +402,54 @@ def test_archive_inbox_is_explicit_scoped_history_without_reopening_the_root(dem
     assert d.marker() == "first\n"
 
 
+@pytest.mark.parametrize("active", [False, True])
+def test_admin_can_stop_and_seal_after_the_root_disappears(demo, active):
+    d = demo
+    pc, phone = d.lab.pc, d.lab.phone
+    r = None
+    if active:
+        d.begin()
+        r = d.waiting()
+    original = (d.lab.path / "P").rename(d.lab.path / "moved")
+
+    def blocked():
+        admin = pc.get("/snapshot?view=admin")
+        assert not any(admin[k] for k in ("conversations", "tasks", "requests"))
+        (p,) = admin["recovery"]
+        assert p["project_id"] == d.p and p["conversation"]["conversation_id"] == d.cid
+        assert "instruction" not in str(p) and "epoch" not in str(p)
+        return p
+
+    p = blocked()
+    close = f"/conversations/{d.cid}/close"
+    args = {"project_id": d.p, "registration_version": p["version"]}
+    phone.post(close, p["conversation"]["version"], project_id=d.p, code=409)
+    phone.post(close, p["conversation"]["version"], **args, code=403)
+    pc.post(f"/projects/{d.p}/archive", p["version"], code=409)
+    if r is not None:
+        assert p["task"]["task_id"] == d.tid
+        control = p["task"]["control_version"]
+        pc.post(close, p["conversation"]["version"], **args, code=409)
+        stop = f"/tasks/{d.tid}/interrupt"
+        phone.post(stop, control, **args, code=403)
+        pc.post(stop, control, project_id=d.p, code=409)
+        pc.post(f"/requests/{d.rid}/decisions", **scope(r), decision="accept", code=409)
+        pc.post(stop, control, **args, code=202)
+        d.until(lambda: blocked()["conversation"]["state"] == "blocked")
+        p = blocked()
+        assert p["task"] is None
+    result = pc.post(close, p["conversation"]["version"], **args, code=202)
+    pc.post(f"/projects/{d.p}/archive", p["version"], code=409)
+    d.actor.tick()
+    assert pc.get("/operations/" + result["op_id"])["state"] == "closed"
+    pc.post(f"/projects/{d.p}/archive", p["version"])
+    assert not pc.get("/snapshot?view=admin")["recovery"]
+    if active:
+        past = pc.get(f"/requests/{d.rid}?history=true")
+        assert past["state"] != "pending" and not past["attempted_at"]
+    assert d.marker() == (original / "line.txt").read_text() == "first\n"
+
+
 def test_failed_steer_does_not_spawn_another_turn(demo):
     d = demo
     d.begin("/wait")

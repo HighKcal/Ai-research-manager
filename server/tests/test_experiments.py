@@ -118,6 +118,95 @@ def test_batch_input_all_or_nothing_and_replay(lab, queue):
         assert [r["version"] for r in receipt["runs"]] == [2, 2]
 
 
+def test_withdraw_after_root_moves_does_not_read_or_accept_a_replacement(lab, queue):
+    from airm.catalog import Specification, register_root
+
+    url, create = queue
+    body = create(1)
+    pid = url.split("/")[2]
+    saved = lab.pc.post(url, **body)
+    (key,) = saved["run_ids"]
+    version = lab.pc.view(pid)["project"]["version"]
+    original = lab.path / "P"
+    moved = original.rename(lab.path / "moved")
+    # An unrelated directory now has the old name and identical file names.
+    original.mkdir()
+    (original / "main.py").write_text("unrelated")
+    replacement = Specification(name="new", root=str(original), files=["main.py"])
+    with pytest.raises(Problem, match="root_overlap"):
+        register_root(lab.store, replacement)
+    Scheduler(lab.store).tick()
+    admin = lab.pc.get("/snapshot?view=admin")
+    (row,) = admin["queue"]
+    assert (row["run_id"], row["state"], row["reserved_at"]) == (key, "held", None)
+    for client in lab.pc, lab.phone:
+        assert client.get("/projects")["projects"][0]["name"] == "등록 확인 필요"
+        client.get("/runs/" + key, 409)
+        client.post("/runs/" + key + "/cancel", row["version"], code=409)
+    lab.pc.post(url, **body, code=409)
+    lab.phone.get("/operations/" + body["op_id"], 404)
+    receipt = lab.pc.get("/operations/" + body["op_id"])
+    assert receipt["operation"] == "recorded" and receipt["kind"] == "restricted"
+    assert not receipt.keys() & {"project_id", "batch_id", "run_ids", "counts"}
+    (blocked,) = admin["recovery"]
+    assert blocked["name"] == "P" and blocked["project_id"] == pid
+    assert blocked["version"] == version and blocked["reason"] == "registration_changed"
+    assert "recovery" not in lab.phone.get("/snapshot")
+    lab.pc.post(f"/projects/{pid}/archive", version, code=409)
+    cancel = f"/runs/{key}/cancel"
+    args = {
+        "project_id": pid,
+        "version": row["version"],
+        "registration_version": version,
+        "op_id": uid(),
+    }
+    lab.phone.post(cancel, **args, code=403)
+    for wrong, status in (
+        ({"project_id": uid()}, 404),
+        ({"registration_version": version + 1}, 409),
+        ({"version": 0}, 409),
+    ):
+        lab.pc.post(cancel, **(args | wrong), code=status)
+    for _ in range(2):
+        assert lab.pc.post(cancel, **args)["state"] == "cancelled"
+    assert lab.pc.get("/operations/" + args["op_id"])["state"] == "cancelled"
+    lab.pc.post(f"/projects/{pid}/archive", version)
+    assert not lab.pc.get("/snapshot?view=admin")["recovery"]
+    past = lab.pc.get("/runs/" + key + "?history=true")
+    assert past["state"] == "cancelled" and past["started_at"] is None
+    assert lab.pc.get("/operations/" + body["op_id"])["counts"] == {"cancelled": 1}
+    fresh = lab.pc.register(register_root(lab.store, replacement))
+    assert fresh != pid and not lab.pc.view(fresh)["batches"]
+    lab.pc.get(f"/runs/{key}?project_id={fresh}&history=true", 404)
+    assert (moved / "main.py").read_text() == "print('local')\n"
+    assert (original / "main.py").read_text() == "unrelated"
+
+
+def test_pc_withdraw_cannot_release_reserved_or_unknown_run(lab, queue):
+    url, create = queue
+    pid = url.split("/")[2]
+    (key,) = lab.pc.post(url, **create(1))["run_ids"]
+    version = lab.pc.view(pid)["project"]["version"]
+    row = reserve_one(lab, key)
+    (lab.path / "P").rename(lab.path / "moved")
+    for state in ("starting", "unknown"):
+        with lab.store.tx(True) as db:
+            if state == "unknown":
+                mark_unknown(db, row, "creation_uncertain")
+            current = run_row(db, key)
+            assert current["state"] == state
+        result = lab.pc.post(
+            f"/runs/{key}/cancel",
+            current["version"],
+            project_id=pid,
+            registration_version=version,
+            code=409,
+        )
+        assert result["code"] == "already_reserved"
+        assert lab.pc.get("/snapshot?view=admin")["slot"] == key
+        lab.pc.post(f"/projects/{pid}/archive", version, code=409)
+
+
 def test_pc_argument_text_survives_browser_number_roundtrip(lab):
     from airm.catalog import Specification, register_root
 

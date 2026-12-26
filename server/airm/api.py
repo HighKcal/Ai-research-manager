@@ -266,6 +266,30 @@ def new_revision(key: str, body: Write, api: Api):
     return api.write(body, commit, admin=True, status=201, prepare=prepare)
 
 
+def recovery(db: DB, blocked: Record) -> Record:
+    pid = blocked["project_id"]
+    p = project(db, pid, inspect=False)
+    c = db.execute(
+        "SELECT conversation_id,version,state FROM conversations WHERE project_id=? AND state!='closed'",
+        (pid,),
+    ).fetchone()
+    task = None
+    if c and c["state"] == "active":
+        task = db.execute(
+            "SELECT task_id,control_version,state FROM tasks WHERE project_id=? "
+            "AND conversation_id=? AND ended_at IS NULL",
+            (pid, c["conversation_id"]),
+        ).fetchone()
+    return {
+        **blocked,
+        "name": p["name"],
+        "version": p["version"],
+        "registered_root": p["spec"]["root"],
+        "conversation": c,
+        "task": task,
+    }
+
+
 def admin_view(db: DB) -> Record:
     state = control(db)
     roots = all_rows(
@@ -318,6 +342,9 @@ def snapshot(
         if view == "admin":
             result.update(admin_view(db))
             result.update(experiments.queue(db))
+            result["recovery"] = [
+                recovery(db, p) for p in result["projects"] if p["state"] == "blocked"
+            ]
         if view in ("project", "code"):
             require(project_id, "project_required")
             assert project_id is not None
