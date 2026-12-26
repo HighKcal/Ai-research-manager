@@ -8,7 +8,7 @@ from typing import Literal
 
 from pydantic import Field, field_serializer
 
-from . import gpu_reports, training
+from . import gpu_reports, gpu_transformer, training
 from . import research as programs
 from .access import Id, Write
 from .catalog import Input, capture, project
@@ -304,16 +304,22 @@ def is_probe(db: DB, key: str) -> bool:
     )
 
 
-def check_training_purpose(db: DB, p: Record, revision: Record, plan: Record):
+def check_training_purpose(
+    db: DB, p: Record, revision: Record, plan: Record, *, adapter: str | None = None
+):
     """An ordinary request cannot claim an active probe, even through another profile."""
     # The pinned adapter has its own fixed flag in either form, even
     # without a profile. Other scripts keep their ordinary arguments.
     entry = "code/" + p["spec"]["entry"]
-    if revision["manifest"]["files"].get(entry) in {
+    source = revision["manifest"]["files"].get(entry)
+    if source in {
         gpu_reports.ENTRY_HASH,
+        gpu_transformer.ENTRY_HASH,
         *gpu_reports.LEGACY_HASHES,
     }:
         check_probe_flag(plan["argv"][3:], "--phase", "probe")
+    if source == gpu_transformer.ENTRY_HASH:
+        require(adapter == gpu_transformer.NAME, gpu_transformer.ERR)
     if p["spec"].get("research"):
         for profile in all_rows(
             db,

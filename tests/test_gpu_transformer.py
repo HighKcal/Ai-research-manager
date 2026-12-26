@@ -1,0 +1,339 @@
+"""CPU output, then a separate mock of the device and service interfaces. No CUDA."""
+
+import math
+import shutil
+import struct
+import subprocess
+import time
+
+import pytest
+from test_gpu_adapter import ROOT, cpu_case, run_cpu
+
+from airm import (
+    gpu_meter,
+    gpu_plans,
+    gpu_queue,
+    gpu_recovery,
+    gpu_reports,
+    jobs,
+    results,
+    scheduler,
+)
+from airm.common import Problem, decode, digest, encode, fingerprint
+from tests import test_gpu_queue as queue
+from tests.test_cuda_flow import Synthetic
+from tests.test_gpu_transformer import DEVICE, MIB, POLICY, example
+
+
+def transformer_case(root, micro, phase):
+    out, row, env, args = cpu_case(root, phase)
+    p = decode((ROOT / "transformer.project.json").read_bytes())
+    profile = decode((ROOT / "transformer.profile.json").read_bytes())
+    plan = row["plan"]
+    ga = 32 // micro
+    plan["parameters"].update(mb=micro, ga=ga)
+    plan["evaluation"] = p["evaluation"] | {"dataset": p["dataset"], "split": p["split"]}
+    plan["seed"] = "179"
+    plan["gpu"].update(level="L2", adapter=profile["adapter"])
+    row["plan_hash"] = fingerprint(plan)
+    spec = decode(env["AIRM_GPU_SPEC"]) | {
+        "pair": [micro, ga],
+        "adapter": profile["adapter"],
+        "plan_hash": row["plan_hash"],
+    }
+    env.update(
+        AIRM_SEED="179", AIRM_EVALUATION=encode(plan["evaluation"]), AIRM_GPU_SPEC=encode(spec)
+    )
+    args[2] = str(ROOT / "transformer.py")
+    args[4], args[6] = str(micro), str(ga)
+    return out, row, env, args
+
+
+def execute(root, micro, phase):
+    out, row, env, args = transformer_case(root, micro, phase)
+    row["started_ns"] = time.monotonic_ns()
+    run_cpu(out, env, args)
+    row["ended_ns"] = time.monotonic_ns()
+    return out, row
+
+
+@pytest.fixture(scope="module")
+def cpu_runs(tmp_path_factory):
+    root = tmp_path_factory.mktemp("original_t23")
+    return {(m, p): execute(root, m, p) for m in (32, 8) for p in ("probe", "train")}
+
+
+def test_t08_t11_t23_all_four_buckets_and_original_t23_partition(cpu_runs):
+    by_count = {}
+    for micro in (32, 8):
+        for phase, count in (("probe", 4), ("train", 8)):
+            out, row = cpu_runs[micro, phase]
+            files = results.inventory(out, large=True)[0]
+            checked = gpu_reports.check(row, out, files)
+            assert checked["status"] == "verified"
+            assert checked["timed_units"] == count // 4 * 32256 - 12288
+            report = decode((out / "airm-report.json").read_bytes())
+            assert report["actual_config"]["pair"] == [micro, 32 // micro]
+            assert report["actual_config"]["trainable"] == 249616
+            assert report["actual_config"]["backend"] == report["device"] == "cpu"
+            assert report["samples"] == count * 32 and report["updates"] == count
+            assert report["tokens"] == count // 4 * 32256
+            assert report["allocated_peak_b"] is report["reserved_peak_b"] is None
+            assert "edges" not in report and "allocator_b" not in report
+            steps = [decode(line) for line in (out / "airm-steps.jsonl").read_bytes().splitlines()]
+            assert [s["phase"] for s in steps] == ["load", "warmup"] + ["update"] * (count - 1) + [
+                "validation",
+                "save",
+            ]
+            work = steps[1 : count + 1]
+            assert [s["shape_bucket"] for s in work] == [384, 384, 288, 192] * (count // 4)
+            assert [s["valid_units"] for s in work] == [12288, 7680, 6912, 5376] * (count // 4)
+            assert steps[-2]["valid_units"] == 7680
+            losses = [s["loss"] / s["valid_units"] for s in work]
+            weights = (out / "weights.f32").read_bytes()
+            model = decode((out / "model.json").read_bytes())
+            assert len(weights) == 4 * 249616 and digest(weights) == model["weights_sha256"]
+            assert fingerprint(model) == report["model_hash"] and model["denominator"] == 7680
+            # Frozen on the original T23 model with the same input prefix and evaluation.
+            assert math.isclose(
+                model["loss"], 2.90733267 if count == 4 else 2.73580659, rel_tol=1e-5, abs_tol=1e-5
+            )
+            assert (out / "metrics.json").exists() == (phase == "train")
+            if phase == "train":
+                assert (
+                    decode((out / "metrics.json").read_bytes())["observations"][0]["value"]
+                    == model["loss"]
+                )
+                old = by_count[4][0]
+                assert (
+                    old["initial_hash"] == report["initial_hash"]
+                    and old["input_hashes"] == report["input_hashes"][:4]
+                )
+            if micro == 32:
+                by_count[count] = (report, losses, weights)
+            else:
+                other, values, original = by_count[count]
+                for k in ("initial_hash", "input_hashes", "tokens", "samples"):
+                    assert other[k] == report[k]
+                assert losses == pytest.approx(values, abs=1e-5, rel=1e-5)
+                assert all(
+                    math.isclose(x, y, abs_tol=1e-5, rel_tol=1e-5)
+                    for (x,), (y,) in zip(
+                        struct.iter_unpack("<f", original),
+                        struct.iter_unpack("<f", weights),
+                        strict=True,
+                    )
+                )
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["manual", "phase", "checkpoint", "time", "backend", "seed", "pair", "schema", "evaluation"],
+)
+def test_t13_t23_deny_unmatched_or_unmonitored_transformer(tmp_path, bad):
+    out, _, env, args = transformer_case(tmp_path, 32, "probe")
+    spec = decode(env["AIRM_GPU_SPEC"])
+    if bad == "manual":
+        del env["AIRM_GPU_SPEC"]
+    elif bad == "phase":
+        args[-1] = "train"
+    elif bad == "time":
+        env.update(AIRM_BACKEND="cuda", AIRM_TIMEOUT_S="120")
+        env["AIRM_GPU_SPEC"] = encode(spec | {"cuda_trial": "bounded-v1"})
+    elif bad == "backend":
+        env["AIRM_BACKEND"] = "cuda"
+    elif bad == "seed":
+        env["AIRM_SEED"] = "123"
+    elif bad == "evaluation":
+        env["AIRM_EVALUATION"] = "{}"
+    else:
+        env["AIRM_GPU_SPEC"] = encode(
+            spec | {bad: {"schema": True, "pair": [32, True], "checkpoint": {}}[bad]}
+        )
+    assert env["CUDA_VISIBLE_DEVICES"] == ""
+    rejected = subprocess.run(args, env=env, cwd=out, timeout=4, capture_output=True, check=False)
+    assert rejected.returncode == 2
+    assert (b"isolated and monitored" if bad == "time" else b"T23") in rejected.stderr
+    assert not list(out.iterdir())
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "weights",
+        "probe_weights",
+        "swapped_head",
+        "input",
+        "profile",
+        "sample",
+        "length",
+        "mask",
+        "loss",
+        "validation",
+        "score",
+        "nan",
+        "probe_metric",
+        "control",
+    ],
+)
+def test_t11_t23_inconsistent_transformer_observation_fails_closed(tmp_path, cpu_runs, bad):
+    base, row = cpu_runs[32, "probe" if bad == "probe_metric" else "train"]
+    out = shutil.copytree(base, tmp_path / "copy")
+    report = decode((out / "airm-report.json").read_bytes())
+    steps = [decode(s) for s in (out / "airm-steps.jsonl").read_bytes().splitlines()]
+    model = decode((out / "model.json").read_bytes())
+    if bad == "weights":
+        model["weights_sha256"] = "a" * 64
+    if bad in ("probe_weights", "swapped_head"):
+        probe = cpu_runs[32, "probe"][0]
+        before = (probe / "weights.f32").read_bytes()
+        path = out / "weights.f32"
+        path.write_bytes(
+            before
+            if bad == "probe_weights"
+            else path.read_bytes()[: -1552 * 4] + before[-1552 * 4 :]
+        )
+        model["weights_sha256"] = digest(path.read_bytes())
+    if bad == "input":
+        report["input_hashes"][-1] = "b" * 64
+    if bad == "profile":
+        report["actual_config"]["lr"] = 0.3
+    if bad == "sample":
+        steps[1]["sample_hash"], steps[2]["sample_hash"] = (
+            steps[2]["sample_hash"],
+            steps[1]["sample_hash"],
+        )
+    if bad == "length":
+        steps[4]["shape_bucket"] = 384
+    if bad == "mask":
+        steps[4]["valid_units"] += 1
+        report["tokens"] += 1
+    if bad == "loss":
+        steps[1]["loss"] = 100.0
+    if bad == "validation":
+        model["denominator"] = 1024
+    if bad == "score":
+        model["loss"] = 0.123
+    if bad == "nan":
+        blob = out / "weights.f32"
+        blob.write_bytes(struct.pack("<f", math.nan) + blob.read_bytes()[4:])
+        model["weights_sha256"] = digest(blob.read_bytes())
+    if bad == "probe_metric":
+        (out / "metrics.json").write_text("{}")
+    if bad == "control":
+        report["segments"] = []
+    report["model_hash"] = fingerprint(model)
+    (out / "model.json").write_text(encode(model))
+    (out / "airm-report.json").write_text(encode(report))
+    (out / "airm-steps.jsonl").write_text("".join(encode(s) + "\n" for s in steps))
+    with pytest.raises(Problem):
+        gpu_reports.check(row, out, results.inventory(out, large=True)[0])
+
+
+class TransformerRig(Synthetic):
+    """Mock the driver and worker around known CPU test vectors, never rewrite those runs."""
+
+    def __init__(self, lab, patch, examples, damage):
+        self.patch = patch
+        self.action = "transformer"
+        self.clock = time.monotonic_ns()
+        self.examples = examples
+        self.corrupt = damage
+        patch.setattr(queue, "example", example)
+        queue.Rig.__init__(self, lab, patch, policy=POLICY)
+        self.device = DEVICE.copy()
+        patch.setattr(
+            gpu_meter, "preflight", lambda path, p: {"readings": [DEVICE.copy() for _ in range(5)]}
+        )
+
+    def artifacts(self, row, out, online, stop):
+        assert not online and not stop
+        spec = gpu_reports.spec(row)
+        assert spec == decode(row["actual"]["env"]["AIRM_GPU_SPEC"])
+        m = spec["pair"][0]
+        src, _ = self.examples[m, spec["purpose"]]
+        base = decode((src / "airm-report.json").read_bytes())
+        model = decode((src / "model.json").read_bytes())
+        for name in ("weights.f32", "model.json"):
+            shutil.copyfile(src / name, out / name)
+        identity = {"run_id": row["run_id"], "plan_hash": row["plan_hash"]}
+        # The larger mock is faster but reserves more. A memory goal must choose 8x4.
+        allocation = {
+            "allocated_peak_b": (240 if m == 8 else 590) * MIB,
+            "reserved_peak_b": (260 if m == 8 else 640) * MIB,
+        }
+        report = (
+            base
+            | identity
+            | allocation
+            | {
+                "framework": {"name": "torch", "version": "2.16.0+cu132"},
+                "actual_config": base["actual_config"] | {"backend": "cuda"},
+                "device": row["plan"]["gpu_uuid"],
+            }
+        )
+        steps = [
+            decode(s) | identity | allocation | {"elapsed_ms": 25 if m == 8 else 5}
+            for s in (src / "airm-steps.jsonl").read_bytes().splitlines()
+        ]
+        if self.corrupt and spec["ordinal"] == 2:
+            report["input_hashes"][-1] = "0" * 64
+        (out / "airm-steps.jsonl").write_text("".join(encode(s) + "\n" for s in steps))
+        return report, steps, model["loss"]
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+def test_t11_t12_t23_mock_selection_and_new_body(lab, monkeypatch, cpu_runs, damaged):
+    rig = TransformerRig(lab, monkeypatch, cpu_runs, damaged)
+    result = rig.run()
+    rows = result["attempts"]
+    assert result["state"] == ("review" if damaged else "completed"), (result["reason"], rows)
+    assert len(set(rig.starts)) == len(rig.starts) == (2 if damaged else 3)
+    assert [r["selection"]["pair"] for r in rows[:2]] == [[8, 4], [32, 1]]
+    assert all(r["purpose"] == "probe" for r in rows[:2])
+    if damaged:
+        assert rows[1]["verdict"] == "unverified"
+    else:
+        assert [r["verdict"] for r in rows] == ["passed", "passed", "completed"]
+        pick = rows[2]["selection"]
+        assert pick["pair"] == [8, 4] and pick["reason"] == "headroom"
+        assert pick["prediction"]["probe_id"] == rows[0]["run_id"]
+        assert pick["estimated_s"] == pytest.approx([64512 / (19968 / 0.075) + 0.05] * 2)
+    for _ in range(2):
+        scheduler.Scheduler(lab.store).tick()
+    assert not rig.services and len(rig.starts) == len(rows)
+    with lab.store.tx() as db:
+        gpu_plans.check_records(db)
+        assert not jobs.slot(db)["run_id"]
+
+
+def test_t11_t12_t21_changed_probe_export_blocks_further_issues(lab, monkeypatch, cpu_runs):
+    rig = TransformerRig(lab, monkeypatch, cpu_runs, False)
+    p = rig.run(until=lambda p: p["issued"] == 1 and p["attempts"][0]["processed_at"])
+    rid = p["attempts"][0]["run_id"]
+    assert p["attempts"][0]["verdict"] == "passed"
+    with lab.store.tx() as db:
+        previous = gpu_queue.outcomes(db, rig.key)
+    weights = lab.store.root / "runs" / rid / "out" / "weights.f32"
+    assert previous[0]["support"]["hashes"]["out/weights.f32"] == digest(weights.read_bytes())
+    assert gpu_recovery.verify_files(lab.store, previous)
+    # Keep the length, replace the first FP32 word in this disposable export.
+    weights.chmod(0o600)
+    raw = weights.read_bytes()
+    weights.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+    with pytest.raises(Problem, match="gpu_recovery_proof"):
+        gpu_recovery.verify_files(lab.store, previous)
+    result = rig.run()
+    assert result["state"] == "review" and result["reason"] == "gpu_recovery_proof"
+    assert result["issued"] == len(rig.starts) == 1 and not rig.services
+    with lab.store.tx(True) as db:
+        gpu_plans.check_records(db)
+        assert (
+            db.execute(
+                "UPDATE artifacts SET sha256=? WHERE name='weights.f32' AND run_id=?",
+                (digest(weights.read_bytes()), rid),
+            ).rowcount
+            == 1
+        )
+        with pytest.raises(Problem, match="archive_gpu_report"):
+            gpu_plans.check_records(db)

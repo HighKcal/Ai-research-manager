@@ -3,7 +3,17 @@
 import time
 from collections.abc import Callable
 
-from . import desktop, devices, gpu_meter, gpu_online, gpu_quota, gpu_resume, jobs, research
+from . import (
+    desktop,
+    devices,
+    gpu_meter,
+    gpu_online,
+    gpu_quota,
+    gpu_resume,
+    gpu_transformer,
+    jobs,
+    research,
+)
 from . import gpu_planner as planner
 from . import gpu_plans as plans
 from . import gpu_profiles as profiles
@@ -151,8 +161,13 @@ def build(
             profile,
             {"limits": plan["research"], "level": profile.level, "budget": picked["budget"]},
         )
+    transformer = profile.level == "L2" and profile.adapter == gpu_transformer.NAME
+    if transformer:
+        require(grant.get("adapter") == gpu_transformer.NAME, "gpu_transformer", 409)
+        gpu_transformer.limits(plan["research"])
     tag = {
         "schema": 1,
+        **({"adapter": gpu_transformer.NAME} if transformer else {}),
         "gpu_plan_id": parent["gpu_plan_id"],
         "ordinal": ordinal,
         "purpose": purpose,
@@ -853,11 +868,14 @@ def check_attempts(db: DB, parent: Record, profile: Record, history: list[Record
         report = (obs["details"].get("report") or {}) if obs else {}
         if report.get("checkpoint"):
             gpu_resume.artifacts(db, item["run_id"], report)
-        for k, name in (
+        required_files = [
             ("report_hash", "airm-report.json"),
             ("model_hash", "model.json"),
             ("steps_hash", "airm-steps.jsonl"),
-        ):
+        ]
+        if parent["grant"].get("adapter") == gpu_transformer.NAME:
+            required_files.append(("weights_hash", "weights.f32"))
+        for k, name in required_files:
             if (
                 report.get("status") == "verified"
                 or report.get(k) is not None

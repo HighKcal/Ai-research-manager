@@ -1,0 +1,27 @@
+{
+  "name": "T23 가변 길이 Transformer · 8회 갱신",
+  "root": "/absolute/path/to/your/project",
+  "files": ["adapter.py", "t23.py", "transformer.py"],
+  "entry": "transformer.py",
+  "data": [],
+  "dataset": "t23-transformer-v1",
+  "split": "validation",
+  "parameters": {"mb": [32, 8], "ga": [1, 4], "phase": ["train", "probe"]},
+  "research": {
+    "venv": "/absolute/path/to/your/venv",
+    "sharing": "available",
+    "editable_arguments": false,
+    "arguments": ["--mb", "{mb}", "--ga", "{ga}", "--phase", "{phase}"],
+    "seed": 179,
+    "timeout_s": 40,
+    "min_vram_mib": 5120,
+    "vram_limit_mib": 3072,
+    "memory_limit_mib": 6144
+  },
+  "evaluation": {
+    "metric": "cross_entropy", "definition": "t23-transformer-v1", "unit": "nats",
+    "denominator": 7680, "aggregation": "mean", "interval": "last",
+    "direction": "lower", "source": "measured"
+  },
+  "required_outputs": ["model.json", "weights.f32", "airm-report.json", "airm-steps.jsonl"]
+}

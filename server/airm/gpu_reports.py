@@ -1,4 +1,4 @@
-"""Validate the sealed L2 output of the registered masked-linear reference adapter.
+"""Validate sealed L2 outputs of pinned reference adapters.
 
 The server never imports the experiment or its framework. A self report is not
 independent device or process evidence.
@@ -13,7 +13,7 @@ import struct
 from collections import Counter
 from pathlib import Path
 
-from . import gpu_boundary, gpu_checkpoint, gpu_failures, gpu_meter, gpu_quota
+from . import gpu_boundary, gpu_checkpoint, gpu_failures, gpu_meter, gpu_quota, gpu_transformer
 from .common import Problem, Record, decode, digest, encode, fingerprint, require
 from .files import beneath, read_fd, root_handle
 
@@ -45,6 +45,9 @@ def spec(row: Record) -> Record:
     plan = row["plan"]
     values = plan["parameters"]
     tag = plan["gpu"]
+    if "adapter" in tag:
+        require(tag["adapter"] == gpu_transformer.NAME, "gpu_adapter")
+        return gpu_transformer.delegated(row)
     require(
         tag["purpose"] in ("probe", "train", "retry", "resume")
         and type(tag["ordinal"]) is int
@@ -68,6 +71,8 @@ def spec(row: Record) -> Record:
 
 
 def expected_config(row: Record) -> Record:
+    if row["plan"]["gpu"].get("adapter") == gpu_transformer.NAME:
+        return gpu_transformer.configuration(row)
     return {
         "model": ADAPTER,
         "trainable": 4,
@@ -215,6 +220,8 @@ def check(row: Record, out: Path, files: Record) -> Record:
     params = spec(row)
     purpose = params["purpose"]
     config = expected_config(row)
+    transformer = params.get("adapter") == gpu_transformer.NAME
+    batch = config["effective_batch"]
     cuda = config["backend"] == "cuda"
     pair = params["pair"]
     cp = params.get("checkpoint")
@@ -223,7 +230,7 @@ def check(row: Record, out: Path, files: Record) -> Record:
     pause_at = cp["pause_at"] if cp else None
     receipt = gpu_boundary.Receipt(row, out.parent, params) if "online" in params else None
     require(
-        pair[0] * pair[1] == 16
+        pair[0] * pair[1] == batch
         and pair[0] > 0
         and row["plan"]["parameters"]["phase"] == ("probe" if purpose == "probe" else "train"),
         "config_mismatch",
@@ -235,7 +242,11 @@ def check(row: Record, out: Path, files: Record) -> Record:
         paused = report["status"] == "checkpoint_exit"
         if paused and receipt and receipt.save:
             pause_at = gpu_checkpoint.PAUSE
-        count = 3 if purpose == "probe" else (pause_at or 10)
+        if transformer:
+            require(report["status"] == "complete", "gpu_transformer")
+            count = 4 if purpose == "probe" else 8
+        else:
+            count = 3 if purpose == "probe" else (pause_at or 10)
         require(
             (failed or paused == bool(pause_at))
             and (not paused or row["exit_code"] == gpu_checkpoint.EXIT and row["signal"] is None),
@@ -248,8 +259,13 @@ def check(row: Record, out: Path, files: Record) -> Record:
                 "gpu_failed_output",
             )
         model = decode(sealed(root, files, "model.json", MAX_ROW)) if saved else None
+        if transformer:
+            require(isinstance(model, dict), "gpu_model")
+            assert isinstance(model, dict)
+            gpu_transformer.model_output(row, root, files, model, count)
     require(
-        not saved
+        transformer
+        or not saved
         or isinstance(model, dict)
         and set(model) == {"weights", "ema", "update"}
         and type(model["update"]) is int
@@ -300,7 +316,8 @@ def check(row: Record, out: Path, files: Record) -> Record:
     elapsed_ns = 0
     allocated = reserved = None
     peaks: list[int] = []
-    order = groups(config["seed"])
+    sample_ids: list[str] = []
+    order = [] if transformer else groups(config["seed"])
     for i, earlier in enumerate(order[:offset]):
         width = 8 if i == 0 else 16
         total += width + sum(1 + n % width for n in earlier[1:])
@@ -323,14 +340,22 @@ def check(row: Record, out: Path, files: Record) -> Record:
         sample_hash = loss = None
         units = width = 0
         if applied:
-            samples = order[update]
-            sample_hash = fingerprint(samples)
-            width = 8 if not update else 16
-            units = width + sum(1 + i % width for i in samples[1:])
+            if transformer:
+                width, units = gpu_transformer.WORK[update]
+                sample_hash = step["sample_hash"]
+                sample_ids.append(sample_hash)
+            else:
+                samples = order[update]
+                sample_hash = fingerprint(samples)
+                width = 8 if not update else 16
+                units = width + sum(1 + i % width for i in samples[1:])
             total += units
             update += 1
             loss = step["loss"]
             require(fp32(loss) and loss is not None and loss >= 0, "gpu_loss")
+            if transformer:
+                assert loss is not None
+                gpu_transformer.same_loss(loss / units, gpu_transformer.LOSSES[update - 1])
         if phase == "update":
             if params.get("allocator_test") and update == 2:
                 require(a is not None and a >= gpu_quota.CHUNK * pair[0], "gpu_quota")
@@ -341,7 +366,7 @@ def check(row: Record, out: Path, files: Record) -> Record:
         elif phase in {"validation", "save", "checkpoint"}:
             overhead += elapsed
             if phase == "validation":
-                width, units = 16, 256
+                width, units = (384, 7680) if transformer else (16, 256)
         expected = identity | {
             **control,
             "seq": seq,
@@ -387,7 +412,7 @@ def check(row: Record, out: Path, files: Record) -> Record:
         )
     outcome = receipt.finish(paused, elapsed_ns) if receipt else None
     segments = receipt.segments(update) if receipt else {}
-    measurement = {}
+    measurement = gpu_transformer.inputs(report, sample_ids, count) if transformer else {}
     if gpu_meter.active(row["plan"]):
         if checkpoint and model:
             require(
@@ -450,7 +475,7 @@ def check(row: Record, out: Path, files: Record) -> Record:
         "phases": dict(Counter(phases)),
         "last_seq": len(phases),
         "updates": update,
-        "samples": update * 16,
+        "samples": update * batch,
         "tokens": total,
         "allocated_peak_b": allocated,
         "reserved_peak_b": reserved,
@@ -464,7 +489,7 @@ def check(row: Record, out: Path, files: Record) -> Record:
         "purpose": purpose,
         "updates": update,
         "tokens": total,
-        "samples": update * 16,
+        "samples": update * batch,
         "unit": "tokens",
         "phases": expected["phases"],
         "allocated_b": allocated,
@@ -475,6 +500,8 @@ def check(row: Record, out: Path, files: Record) -> Record:
         "report_hash": files["airm-report.json"]["sha256"],
         "steps_hash": files["airm-steps.jsonl"]["sha256"],
     }
+    if transformer:
+        result["weights_hash"] = files["weights.f32"]["sha256"]
     if outcome:
         result.update(control=outcome, **segments)
     if receipt and receipt.split is not None:

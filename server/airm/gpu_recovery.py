@@ -4,7 +4,7 @@ import os
 import time
 from pathlib import Path
 
-from . import desktop, gpu_meter, gpu_resume
+from . import desktop, gpu_meter, gpu_resume, gpu_transformer
 from . import gpu_failures as failures
 from .common import Problem, Record, encode, fingerprint, now, require
 from .db import DB, Store, one
@@ -217,10 +217,15 @@ def probe_proof(db: DB, parent: Record, a: Record, obs: Record) -> Record:
             409,
         )
         execution = gpu_meter.execution_hashes(row)
+    weights = {}
+    if parent["grant"].get("adapter") == gpu_transformer.NAME:
+        require(report.get("weights_hash"), "gpu_probe_changed", 409)
+        weights["out/weights.f32"] = report["weights_hash"]
     return {
         "run_id": a["run_id"],
         "hashes": {
             **execution,
+            **weights,
             "resources.jsonl": obs["trace_hash"],
             "out/airm-report.json": report["report_hash"],
             "out/airm-steps.jsonl": report["steps_hash"],

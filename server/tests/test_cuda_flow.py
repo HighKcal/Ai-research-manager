@@ -70,6 +70,25 @@ class Synthetic(queue.Rig):
             gpu_meter, "preflight", lambda path, p: {"readings": [fake.copy() for i in range(5)]}
         )
 
+    def artifacts(self, row, out, online, stop):
+        """Construct a test-double envelope without invoking any research interpreter."""
+        tag = row["plan"]["gpu"]
+        mb = row["plan"]["parameters"]["mb"]
+        report, steps = simulated_report(
+            row,
+            out,
+            peak=34 * MIB,
+            elapsed=5 if mb > 1 else 20,
+            stop=stop,
+            shrink_after=1 if online and not stop else None,
+        )
+        resume = tag["purpose"] == "resume"
+        report.update(
+            initial_hash=fingerprint([0.0] * 4 if resume else "initial"),
+            input_hashes=[fingerprint(i) for i in range(4 if resume else 0, report["updates"])],
+        )
+        return report, steps, 1.0
+
     def payload(self, store, r, properties, folder, actual, trial):
         prepare_streams(folder)
         rid = r["run_id"]
@@ -93,15 +112,7 @@ class Synthetic(queue.Rig):
         online = tag.get("online")
         stop = bool(online and self.action == "save")
         out = folder / "out"
-        mb = plan["parameters"]["mb"]
-        report, steps = simulated_report(
-            row,
-            out,
-            peak=34 * MIB,
-            elapsed=5 if mb > 1 else 20,
-            stop=stop,
-            shrink_after=1 if online and not stop else None,
-        )
+        report, steps, score = self.artifacts(row, out, online, stop)
         frames = payload(row, steps)
         for i, f in enumerate(frames):
             f["gpu"].update(driver=self.device["driver"], admission="available")
@@ -112,12 +123,7 @@ class Synthetic(queue.Rig):
                 edge[2] = edge[3] - (1 if i == 2 else int(steps[i - 3]["elapsed_ms"] * 1e6))
         edges = [f["meter"]["edge"] for f in frames if "edge" in f["meter"]]
         resume = tag["purpose"] == "resume"
-        report.update(
-            allocator_b=2048 * MIB,
-            edges=edges,
-            initial_hash=fingerprint([0.0] * 4 if resume else "initial"),
-            input_hashes=[fingerprint(i) for i in range(4 if resume else 0, report["updates"])],
-        )
+        report.update(allocator_b=2048 * MIB, edges=edges)
         if resume:
             report["restored_state_hash"] = actual["resume"]["files"]["state.json"]
         if online:
@@ -136,7 +142,7 @@ class Synthetic(queue.Rig):
                 {
                     "schema": 1,
                     "run_id": rid,
-                    "observations": [plan["evaluation"] | {"value": 1.0, "source": "measured"}],
+                    "observations": [plan["evaluation"] | {"value": score, "source": "measured"}],
                 },
             )
         (folder / "resources.jsonl").write_text("".join(encode(x) + "\n" for x in frames))

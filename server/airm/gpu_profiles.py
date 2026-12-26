@@ -241,7 +241,12 @@ def context(
     # preview, draft, acceptance, issue and consumption. Use the declared form
     # only here. Runtime inspection and the worker's recheck remain separate.
     declared = {"research": p["spec"]["research_environment"]}
-    jobs.check_training_purpose(db, p, rev, jobs.plan_for(p, rev, c, declared))
+    adapter = (
+        profile["spec"].get("adapter")
+        if profile and profile["spec"]["level"] == "L2" and policy.mode in ("reproduce", "auto")
+        else None
+    )
+    jobs.check_training_purpose(db, p, rev, jobs.plan_for(p, rev, c, declared), adapter=adapter)
     return Context(p, rev, profile, c, policy)
 
 

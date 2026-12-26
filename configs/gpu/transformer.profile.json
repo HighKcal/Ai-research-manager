@@ -1,0 +1,20 @@
+{
+  "schema": 1, "level": "L2",
+  "adapter": "t23-transformer-8-v1", "workload": "transformer",
+  "model": {
+    "identity": "synthetic_transformer_v1",
+    "total": 249616, "trainable": 249616, "weights": "fp32", "grads": "fp32",
+    "master": "none", "optimizer": "sgd", "autocast": "none", "load_peak_b": 998464
+  },
+  "shape": {
+    "unit": "tokens", "tokens_max": 384, "vocab": 16, "logit_dtype": "fp32",
+    "fixed_groups": true, "valid_tokens": "padding_mask", "bucket": "tokens96_384",
+    "tensors": [{"start": 0, "end": 1, "elements": 589824, "dtype": "fp32"}]
+  },
+  "bindings": {"micro": "mb", "accum": "ga", "purpose": "phase"},
+  "pairs": [[32, 1], [8, 4]], "effective_batch": 32,
+  "fixed": ["seed", "model", "dataset", "split", "updates", "lr", "optimizer", "autocast"],
+  "loss_reduction": "sum_over_valid_tokens", "report": "airm-training-v1",
+  "restart": "none", "cuda_trial": "bounded-v1",
+  "ram_b": 2147483648, "output_b": 8388608
+}

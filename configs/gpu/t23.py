@@ -169,6 +169,32 @@ class Meter:
         )
 
 
+def update(torch, model, training, backend, micro, ids, lr):
+    """One complete effective batch. Normalize every micro-batch by the same denominator."""
+    x, y = (v.index_select(0, ids) for v in training)
+    if y.ndim == 2:
+        length = int((y != -100).sum(dim=1).max())
+        x, y = x[:, :length], y[:, :length]
+    denominator = int((y != -100).sum())
+    model.zero_grad(set_to_none=True)
+    loss_sum = torch.zeros((), device=backend)
+    for a, b in zip(x.split(micro), y.split(micro), strict=True):
+        b = b.to(backend)
+        logits = model(a.to(backend)) if b.ndim == 1 else model(a.to(backend), b != -100)
+        loss = torch.nn.functional.cross_entropy(
+            logits.flatten(0, -2), b.flatten(), reduction="sum"
+        )
+        (loss / denominator).backward()
+        loss_sum.add_(loss.detach())
+        del logits, loss
+    with torch.no_grad():
+        for param in model.parameters():
+            if param.grad is None or param.grad.device.type != backend:
+                raise RuntimeError("missing gradient on requested device")
+            param.add_(param.grad, alpha=-lr)
+    return x, y, denominator, loss_sum
+
+
 def train(torch, args, backend, seed, out):
     import numpy as np
 
@@ -210,29 +236,9 @@ def train(torch, args, backend, seed, out):
                 start = time.monotonic_ns()
                 ids = torch.randperm(batch, generator=rng) + (step % 4) * batch
                 order.extend(ids.tolist())
-                x, y = (v.index_select(0, ids) for v in training)
-                if y.ndim == 2:
-                    length = int((y != -100).sum(dim=1).max())
-                    x, y = x[:, :length], y[:, :length]
-                denominator = int((y != -100).sum())
-                model.zero_grad(set_to_none=True)
-                loss_sum = torch.zeros((), device=backend)
-                for a, b in zip(x.split(args.mb), y.split(args.mb), strict=True):
-                    b = b.to(backend)
-                    logits = (
-                        model(a.to(backend)) if b.ndim == 1 else model(a.to(backend), b != -100)
-                    )
-                    loss = torch.nn.functional.cross_entropy(
-                        logits.flatten(0, -2), b.flatten(), reduction="sum"
-                    )
-                    (loss / denominator).backward()
-                    loss_sum.add_(loss.detach())
-                    del logits, loss
-                with torch.no_grad():
-                    for param in model.parameters():
-                        if param.grad is None or param.grad.device.type != backend:
-                            raise RuntimeError("missing gradient on requested device")
-                        param.add_(param.grad, alpha=-lr)
+                x, _y, denominator, loss_sum = update(
+                    torch, model, training, backend, args.mb, ids, lr
+                )
                 meter.sync()
                 value = loss_sum.item()
                 if not math.isfinite(value):

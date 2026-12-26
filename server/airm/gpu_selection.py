@@ -2,7 +2,7 @@
 
 import time
 
-from . import gpu_online, gpu_resume
+from . import gpu_online, gpu_resume, gpu_transformer
 from . import gpu_planner as planner
 from . import gpu_recovery as recovery
 from .common import Problem, Record, now, require
@@ -278,8 +278,11 @@ def estimate_time(plan: Record, candidate: Record, attempts: list[Record]) -> li
     if not sample or not prediction["throughput"] or sample.get("overhead_ms") is None:
         return None
     speeds = prediction.get("range") or [prediction["throughput"]]
-    tokens = 0
-    for index, ids in enumerate(groups(str(plan["requested"]["seed"]))):
-        width = 16 if index else 8
-        tokens += width + sum(1 + i % width for i in ids[1:])
+    if plan.get("grant", {}).get("adapter") == gpu_transformer.NAME:
+        tokens = sum(count for _, count in gpu_transformer.WORK)
+    else:
+        tokens = 0
+        for index, ids in enumerate(groups(str(plan["requested"]["seed"]))):
+            width = 16 if index else 8
+            tokens += width + sum(1 + i % width for i in ids[1:])
     return [tokens / rate + sample["overhead_ms"] / 1000 for rate in (max(speeds), min(speeds))]

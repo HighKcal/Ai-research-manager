@@ -6,7 +6,16 @@ from typing import Annotated
 from fastapi import APIRouter, Query
 from pydantic import Field
 
-from . import gpu_consult, gpu_meter, gpu_online, gpu_quota, gpu_resume, jobs, research
+from . import (
+    gpu_consult,
+    gpu_meter,
+    gpu_online,
+    gpu_quota,
+    gpu_resume,
+    gpu_transformer,
+    jobs,
+    research,
+)
 from . import gpu_planner as planner
 from . import gpu_profiles as profiles
 from . import gpu_reports as reports
@@ -242,7 +251,10 @@ def baseline(db: DB, pid: str, c: jobs.Condition):
 
 
 def instrumented(ctx: profiles.Context, profile: planner.Profile):
-    """This version has a verified execution contract only for the separate example."""
+    """Each profile requires its own pinned source, inputs and compatible controls."""
+    if profile.adapter == gpu_transformer.NAME:
+        gpu_transformer.validate(ctx, profile, reports.ENTRY_HASH)
+        return
     spec = ctx.project["spec"]
     versions = spec["research_environment"]["versions"]
     require(
@@ -316,6 +328,9 @@ def grant(ctx: profiles.Context, view: Record) -> Record:
     profile = planner.Profile.model_validate(ctx.profile["spec"])
     if profile.level != "L1" or pol.mode == "auto":
         instrumented(ctx, profile)
+    transformer = profile.level == "L2" and profile.adapter == gpu_transformer.NAME
+    if transformer:
+        gpu_transformer.limits(view["limits"])
     if pol.max_extra_runs:
         require(
             pol.mode == "auto"
@@ -361,6 +376,7 @@ def grant(ctx: profiles.Context, view: Record) -> Record:
         "evaluation": ctx.project["spec"]["evaluation"],
         "max_starts": pol.max_probes + 1 + pol.max_extra_runs,
         "seal_observation": True,
+        **({"adapter": gpu_transformer.NAME} if transformer else {}),
         **gpu_meter.grant(profile, view),
         **gpu_quota.grant(profile, pol, view),
         **gpu_online.grant(pol, profile, view),
@@ -399,6 +415,11 @@ def validate(db: DB, plan: Record, *, draft: bool = False) -> profiles.Context:
     profile = planner.Profile.model_validate(ctx.profile["spec"])
     require(profile.allocator_test == plan["grant"].get("allocator_test"), "gpu_quota", 409)
     require(profile.cuda_trial == plan["grant"].get("cuda_trial"), "gpu_meter", 409)
+    if profile.level == "L2" and profile.adapter == gpu_transformer.NAME:
+        require(plan["grant"].get("adapter") == gpu_transformer.NAME, "gpu_transformer", 409)
+        gpu_transformer.limits(plan["grant"]["limits"])
+    else:
+        require("adapter" not in plan["grant"], "gpu_adapter", 409)
     if profile.level != "L1" or ctx.policy.mode == "auto":
         require(
             ctx.rev["manifest"]["files"].get("code/adapter.py") == reports.ENTRY_HASH,
