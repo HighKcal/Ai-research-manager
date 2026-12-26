@@ -20,6 +20,7 @@ HOST = "127.0.0.1:18453"
 BASE = "https://" + HOST
 ROUTE = "/backend-api/codex/responses"
 ACCOUNT_ROUTE = "/backend-api/wham/accounts/check"
+LITE = "x-openai-internal-codex-responses-lite"
 LIMIT = 2 * 1024 * 1024
 TOOLS = {"apply_patch", "update_plan", "request_user_input"}
 FIELDS = {
@@ -332,10 +333,12 @@ def handler(grant: Record, reserve: Reserve, connect: Open, routing: Routing | N
                 projection = routing.projection if routing else None
                 if projection:
                     require(grant.get("trial") is False and not relay.failure, "model_scope", 403)
+                    require(headers.get(LITE) == "true", "model_route", 403)
                     data = projection.request(data)
                     require(0 < len(data) <= 16384, "model_size")
                     validate(data, grant["model"])
                 outgoing = {
+                    **({LITE: "true"} if projection else {}),
                     "Authorization": auth,
                     "ChatGPT-Account-Id": grant["workspace_id"],
                     "Accept": "text/event-stream",

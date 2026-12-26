@@ -10,7 +10,15 @@ import time
 from pathlib import Path
 
 
-def contact(folder: Path, route: str, workspace: str, body: bytes, *, expected: int = 200):
+def contact(
+    folder: Path,
+    route: str,
+    workspace: str,
+    body: bytes,
+    *,
+    expected: int = 200,
+    lite: str | None = None,
+):
     context = ssl.create_default_context(cafile=str(folder / "relay-ca.pem"))
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(4)
@@ -21,11 +29,12 @@ def contact(folder: Path, route: str, workspace: str, body: bytes, *, expected: 
             os.close(fd)
         with context.wrap_socket(client, server_hostname="127.0.0.1") as secure:
             method = "POST" if body else "GET"
+            marker = f"x-openai-internal-codex-responses-lite: {lite}\r\n" if lite else ""
             secure.sendall(
                 (
                     f"{method} {route} HTTP/1.1\r\nHost: 127.0.0.1:18453\r\n"
                     "Content-Type: application/json\r\nAuthorization: Bearer fixture-only\r\n"
-                    f"ChatGPT-Account-Id: {workspace}\r\nContent-Length: {len(body)}\r\n\r\n"
+                    f"{marker}ChatGPT-Account-Id: {workspace}\r\nContent-Length: {len(body)}\r\n\r\n"
                 ).encode()
                 + body
             )
@@ -141,6 +150,8 @@ def main():
                     "stream": True,
                     "store": False,
                     "tool_choice": "auto",
+                    "reasoning": {"context": "all_turns", "effort": "low"},
+                    "parallel_tool_calls": False,
                     "tools": [{"name": "apply_patch", "type": "function"}],
                     "instructions": "private system text",
                     "prompt_cache_key": "private key",
@@ -162,11 +173,12 @@ def main():
                 }
             ).encode()
             route = "/backend-api/codex/responses"
-            raw = contact(folder, route, workspace, body)
+            lite = {"missing_lite": None, "bad_lite": "false"}.get(case, "true")
+            raw = contact(folder, route, workspace, body, lite=lite)
             if case == "loss_after":
                 return
             if case == "duplicate":
-                contact(folder, route, workspace, body)
+                contact(folder, route, workspace, body, lite=lite)
             last = [json.loads(s[5:]) for s in raw.splitlines() if s.startswith(b"data:")][-1]
             proposal = last["response"]["output"][0]["content"][0]["text"]
             scope = {"threadId": thread["id"], "turnId": turn["id"] if case != "turn" else "other"}

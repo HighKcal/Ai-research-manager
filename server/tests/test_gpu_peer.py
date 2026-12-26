@@ -57,6 +57,7 @@ class Fake:
     def __init__(self, c, monkeypatch, case="ok"):
         self.case = case
         self.contacts = []
+        self.lite_headers = []
         self.folders = []
         self.stop = threading.Event()
 
@@ -79,6 +80,7 @@ class Fake:
             ]
 
         contacts = self.contacts
+        lite_headers = self.lite_headers
 
         class Client:
             def request(self, method, path, body, headers):
@@ -93,6 +95,7 @@ class Fake:
                     assert r["attempted_at"] and r["state"] == "requested"
                     assert c.permit.status(db)["requests_left"] == 0
                     gpu_consult.check_record(db, r)
+                lite_headers.append(headers.get("x-openai-internal-codex-responses-lite"))
                 contacts.append((method, body))
                 stage = "model" if self.post else "account"
                 self.status = {
@@ -195,6 +198,8 @@ def test_t19_old_consent_is_read_only_after_upgrade(lab, monkeypatch, before, le
         ("wrong_thread", "invalid", 1),
         ("missing_start", "invalid", 1),
         ("unexpected_path", "unknown", 1),
+        ("missing_lite", "unknown", 1),
+        ("bad_lite", "unknown", 1),
         ("account_upstream", "unknown", 1),
         ("account_refused", "unknown", 1),
         ("model_refused", "unknown", 2),
@@ -233,6 +238,7 @@ def test_t19_static_summary_over_real_local_relay(lab, monkeypatch, case, expect
         len(fake.contacts),
     )
     assert n == len(fake.contacts) and len(fake.folders) == 1
+    assert fake.lite_headers == [None, "true"][:n]
     assert all(
         k not in encode(result)
         for k in ("private", "fixture-only", "test-turn", "test-thread", "test-item")
