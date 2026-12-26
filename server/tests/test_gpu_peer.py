@@ -134,6 +134,8 @@ class Fake:
     ("case", "expected", "n"),
     [
         ("ok", "verified", 2),
+        ("bootstrap", "verified", 2),
+        ("unexpected_path", "unknown", 1),
         ("account_limit", "limited", 1),
         ("model_limit", "limited", 2),
         ("plan", "unknown", 1),
@@ -172,7 +174,7 @@ def test_t19_static_summary_over_real_local_relay(lab, monkeypatch, case, expect
         k not in encode(result)
         for k in ("private", "fixture-only", "test-turn", "test-thread", "test-item")
     )
-    if case == "ok":
+    if case in ("ok", "bootstrap"):
         assert result["result"]["candidate"] == "B" and len(result["result"]["peer_hash"]) == 64
         assert c.preview()["advice"]["result_hash"] == result["result_hash"]
         assert decode(fake.contacts[-1][1])["tools"] == []

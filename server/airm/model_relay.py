@@ -304,6 +304,16 @@ def handler(grant: Record, reserve: Reserve, connect: Open, routing: Routing | N
             relay = self.server
             assert isinstance(relay, Relay)
             response_started = False
+            # The installed App Server probes Statsig before account discovery.
+            # Refuse it locally without spending a contact or changing the result
+            # of the separate GPU comparison. Other unexpected POSTs still abort.
+            if (
+                routing
+                and routing.projection
+                and self.requestline == "POST /backend-api/wham/statsig/bootstrap HTTP/1.1"
+            ):
+                self.send_error(403)
+                return
             try:
                 headers = self.headers
                 auth = self.authorization("POST", ROUTE)

@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 
-def contact(folder: Path, route: str, workspace: str, body: bytes):
+def contact(folder: Path, route: str, workspace: str, body: bytes, *, expected: int = 200):
     context = ssl.create_default_context(cafile=str(folder / "relay-ca.pem"))
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(4)
@@ -31,7 +31,7 @@ def contact(folder: Path, route: str, workspace: str, body: bytes):
             reply = http.client.HTTPResponse(secure)
             reply.begin()
             data = reply.read()
-            if reply.status != 200:
+            if reply.status != expected:
                 raise SystemExit(1)
             return data
 
@@ -66,6 +66,11 @@ def main():
             continue
         elif method == "account/read":
             assert not req["params"]["refreshToken"]
+            if case in ("bootstrap", "unexpected_path"):
+                path = "/backend-api/wham/statsig/bootstrap"
+                if case == "unexpected_path":
+                    path += "?unexpected=1"
+                assert contact(folder, path, workspace, b"{}", expected=403) == b""
             route = "/backend-api/wham/accounts/check"
             for _ in range(2):
                 assert (
