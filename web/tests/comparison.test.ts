@@ -1,6 +1,7 @@
 import { it, expect } from "vitest";
 import {
   reading,
+  reasonText,
   metricName,
   source,
   comparisonReason,
@@ -17,6 +18,15 @@ const base = {
 } as Run;
 const target = { ...base, run_id: "B", version: 2 };
 const pair = { base, target } as Comparison;
+
+it("distinguishes missing launch evidence from a failed or busy device", () => {
+  expect(reasonText("launch_unconfirmed")).toContain("시작 기록");
+  expect(reasonText("child_unconfirmed")).toContain("프로세스");
+  expect(reasonText("unbound_service")).toContain("감독 서비스");
+  expect(reasonText("creation_uncertain")).toContain("생성");
+  expect(reasonText("lost_directory")).toContain("폴더");
+  expect(reasonText("future_reason")).toBe("사유 확인 필요");
+});
 
 it("keeps precision, signed values and the measured zero distinct", () => {
   expect(reading(0.4)).toBe("0.40");

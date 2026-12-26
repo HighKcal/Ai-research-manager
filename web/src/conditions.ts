@@ -217,6 +217,15 @@ export const reasons: Record<string, string> = {
     "소속을 확인할 수 없는 실행 서비스가 있어 배정을 보류합니다. PC에서 이전 실행을 확인하세요.",
   service_query:
     "이전 실행의 종료 상태를 확인할 수 없습니다. PC에서 사용자 서비스를 확인하세요.",
+  creation_uncertain:
+    "감독 서비스 생성 여부를 확인하지 못했습니다. 같은 요청을 다시 보내지 않습니다.",
+  unbound_service: "실행 ID와 감독 서비스의 연결을 확인하지 못했습니다.",
+  launch_unconfirmed:
+    "시작 권한은 사용됐지만 프로세스의 시작 기록을 확인하지 못했습니다. 같은 실행을 다시 시작하지 않습니다.",
+  child_unconfirmed:
+    "시작 기록에 있는 프로세스가 이 실행에 속해 계속 동작하는지 확인하지 못했습니다.",
+  lost_directory:
+    "원장에 시작 기록이 있지만 실행 폴더를 찾을 수 없습니다. PC에서 저장 위치를 확인하세요.",
   evidence_conflict:
     "실행 원장과 감독 기록을 대조할 수 없어 다음 배정을 보류합니다. PC에서 시작·종료 기록을 확인하세요.",
   evidence_missing:

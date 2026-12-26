@@ -389,8 +389,10 @@ def test_late_writers_and_isolation(lab, services):
     assert not d["consumed_at"] and d["reason"] == "dependency_failed"
 
 
-def test_restart_at_binding_and_consumption(lab, services):
+def test_restart_at_binding_and_consumption(lab, services, browser):
     import subprocess
+
+    from playwright.sync_api import expect
 
     from airm.jobs import reserve
     from airm.worker import exclusive_worker
@@ -447,6 +449,19 @@ def test_restart_at_binding_and_consumption(lab, services):
         services.stop("worker")
         gate.unlink()
         resume.unlink()
+
+    # A transient unknown is useful in the history even after the same run succeeds.
+    for width, secret in [(1280, lab.admin_secret), (375, lab.mobile_secret)]:
+        with browser.new_context(viewport={"width": width, "height": 760}) as context:
+            page = context.new_page()
+            sign(page, services.origin, secret)
+            page.get_by_label("프로젝트 선택").select_option(p)
+            page.get_by_role("button", name="실험", exact=True).click()
+            page.locator(".run-row").filter(has_text=key[:8]).click()
+            page.get_by_text("상태 변경 이력", exact=True).click()
+            expect(page.get_by_text("시작 권한은 사용됐지만", exact=False)).to_be_visible()
+            expect(page.get_by_role("button", name="근거 재검사")).to_have_count(0)
+            assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
 
 
 def test_exit_evidence_lost_after_supervisor_death(lab, services):
