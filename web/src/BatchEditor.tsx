@@ -12,6 +12,7 @@ import {
   initialCondition,
   commandPreview,
   limits,
+  literalText,
   missingArguments,
   sharingText,
   removeCondition,
@@ -371,6 +372,14 @@ export function BatchEditor({ w, done }: { w: Workspace; done: () => void }) {
             등록한 환경과 읽기 전용 입력으로 순차 실행합니다. 결과는 실행마다
             별도 폴더에 남습니다.
           </p>
+          {Object.values(spec.parameters).some((options) =>
+            options.some((value) => typeof value === "string"),
+          ) && (
+            <p>
+              선택 목록에서 문자열의 바깥 따옴표는 전달되지 않습니다.{" "}
+              <code>\n</code>은 줄바꿈, <code>\u0020</code>은 공백 한 칸입니다.
+            </p>
+          )}
           <dl>
             <ResearchScope spec={spec} />
           </dl>
@@ -519,12 +528,14 @@ export function BatchEditor({ w, done }: { w: Workspace; done: () => void }) {
                     })
                   }
                 >
-                  {v.map((option) => (
+                  {v.map((option, index) => (
                     <option
                       key={JSON.stringify(option)}
                       value={JSON.stringify(option)}
                     >
-                      {option}
+                      {typeof option === "number"
+                        ? p.arguments[k][index]
+                        : literalText(option)}
                     </option>
                   ))}
                 </select>

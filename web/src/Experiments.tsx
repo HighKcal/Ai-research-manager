@@ -14,6 +14,7 @@ import {
   gpuStart,
   gpuWarning,
   limits,
+  literalText,
   resourceSummary,
   runVram,
   sharingText,
@@ -55,7 +56,7 @@ function shown(v: unknown) {
   return v == null
     ? "없음"
     : typeof v === "object"
-      ? JSON.stringify(v)
+      ? literalText(v)
       : String(v);
 }
 const settingsNames: Record<string, string> = {
@@ -77,11 +78,12 @@ function difference(c: Comparison) {
           : key === "revision_id"
             ? "코드 버전"
             : (settingsNames[key] ?? key.replace(/^parameters\./, ""));
+    const format = key.startsWith("parameters.") ? literalText : shown;
     return (
       <span className="change" key={key}>
-        <code>{k}</code> <span>{shown(before)}</span>
+        <code>{k}</code> <span>{format(before)}</span>
         <ArrowRight aria-label="에서" />
-        <span>{shown(after)}</span>
+        <span>{format(after)}</span>
       </span>
     );
   });
@@ -348,7 +350,7 @@ function Pair({ w }: { w: Workspace }) {
       (r) => (r.partial ? "부분값 " : "") + metric(r) + " " + r.evaluation.unit,
     ],
     ["장치 · 시드", (r) => r.device.toUpperCase() + " · " + r.seed],
-    ["변수", (r) => JSON.stringify(r.parameters)],
+    ["변수", (r) => literalText(r.parameters)],
     ["평가 데이터", (r) => r.evaluation.dataset + " · " + r.evaluation.split],
     ["분모", (r) => String(r.evaluation.denominator)],
     ["집계", (r) => r.evaluation.aggregation + " · " + r.evaluation.interval],

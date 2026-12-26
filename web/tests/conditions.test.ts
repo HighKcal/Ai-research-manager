@@ -4,6 +4,7 @@ import {
   gpuStart,
   gpuWarning,
   initialCondition,
+  literalText,
   limits,
   missingArguments,
   removeCondition,
@@ -12,6 +13,29 @@ import {
   signed,
 } from "../src/conditions";
 import type { Project } from "../src/types";
+
+it("keeps distinct arguments readable after HTML collapses whitespace", () => {
+  const values = [
+    "",
+    " ",
+    "a  b",
+    "a b",
+    "a\nb",
+    "a\tb",
+    1,
+    "1",
+    "a\u00a0b",
+    "a\\nb",
+    'a"b',
+    "a\u200bb",
+    "a\\u0020\\u0020b",
+  ];
+  const visible = values.map((v) => literalText(v).trim().replace(/\s+/g, " "));
+  expect(new Set(visible).size).toBe(values.length);
+  expect(visible.map((label) => JSON.parse(label))).toEqual(values);
+  const args = ["a b", "a  b", "a\nb", "", "  "];
+  expect(JSON.parse(literalText(args).replace(/\s+/g, " "))).toEqual(args);
+});
 
 const p = {
   form_version: 1,

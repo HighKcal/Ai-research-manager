@@ -1,5 +1,17 @@
 import type { Condition, Project, ResearchOptions } from "./types";
 
+// Native option labels and comparison rows collapse spaces. Keep the label
+// reversible, including empty arguments and literal backslashes.
+export function literalText(value: unknown) {
+  return JSON.stringify(value).replace(
+    / {2,}|[^\S ]|[\u200b-\u200f\u202a-\u202e\u2060-\u206f]/g,
+    (text) =>
+      ("\\u" + text.charCodeAt(0).toString(16).padStart(4, "0")).repeat(
+        text.length,
+      ),
+  );
+}
+
 export function initialCondition(
   p: Project,
   revision_id: string,

@@ -26,7 +26,7 @@ def test_general_cpu_model_and_read_only_venv(lab, services):
     assert r["plan"]["environment"]["research"]["versions"]["torch"].endswith("+cpu")
 
 
-def program(lab, source, settings=None):
+def program(lab, source, settings=None, *, parameters=None):
     root = lab.path / "script"
     root.mkdir()
     (root / "driver.py").write_text(source)
@@ -41,6 +41,7 @@ def program(lab, source, settings=None):
             "name": "custom",
             "dataset": "release-4",
             "evaluation": {"source": "measured"},
+            "parameters": parameters or {},
             "research": {"inputs": {"data": str(data)}, **(settings or {})},
         }
     )
@@ -165,19 +166,21 @@ def test_mobile_batch_pc_comparison_and_restart(lab, services, browser):
         assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
 
 
+ARGV_SCRIPT = """import json, sys
+from pathlib import Path
+Path('/out/argv.json').write_text(json.dumps(sys.argv[1:]))
+"""
+
+
 def test_browser_preserves_multiline_research_args(lab, services, browser):
     from playwright.sync_api import expect
     from test_queue import sign
     from test_reconnect import button
 
-    script = """import json, sys
-from pathlib import Path
-Path('/out/argv.json').write_text(json.dumps(sys.argv[1:]))
-"""
     literal = " 첫 줄\n둘째 줄  "
     p, _ = program(
         lab,
-        script,
+        ARGV_SCRIPT,
         {
             "defaults": {"constructor": literal},
             "arguments": ["{constructor}", "first\nsecond", "{seed}"],
@@ -220,3 +223,48 @@ Path('/out/argv.json').write_text(json.dumps(sys.argv[1:]))
     clean_exit(lab, [key])
     assert lab.pc.get("/runs/" + key)["actual"]["argv"][3:] == expected
     assert decode((lab.store.root / "runs" / key / "out/argv.json").read_bytes()) == expected
+
+
+def test_distinct_research_options_and_comparison(lab, services, browser):
+    from playwright.sync_api import expect
+    from test_queue import sign
+    from test_reconnect import button
+
+    values = ["", " ", "a  b", "a b", "a\nb", "a\tb", 1.0, "1", "a\u00a0b"]
+    p, _ = program(lab, ARGV_SCRIPT, {"arguments": ["{mode}"]}, parameters={"mode": values})
+    with browser.new_context(viewport={"width": 375, "height": 740}, has_touch=True) as context:
+        page = context.new_page()
+        page.set_default_timeout(8500)
+        sign(page, services.origin, lab.admin_secret)
+        page.get_by_label("프로젝트 선택").select_option(p["project_id"])
+        button(page, "실험").click()
+        button(page, "새 묶음").click()
+        page.get_by_label("묶음 이름").fill("비슷한 선택지")
+        options = page.get_by_label("mode", exact=True)
+        labels = options.locator("option").evaluate_all("opts => opts.map(o => o.label)")
+        assert len(set(labels)) == len(values) and [decode(x) for x in labels] == values
+        assert labels[6] == "1.0"
+        options.first.select_option(label=labels[3])
+        button(page, "복제").click()
+        options.last.select_option(label=labels[4])
+        button(page, "순서와 명령 확인").click()
+        assert [decode(x)[3:] for x in page.locator(".entry pre").all_inner_texts()] == [
+            ["a b"],
+            ["a\nb"],
+        ]
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/batches")
+        ) as request:
+            button(page, "2건 등록").click()
+        assert request.value.status == 201
+        keys = request.value.json()["run_ids"]
+        services.start("worker")
+        wait_for(lab, keys[-1], {"succeeded"})
+        clean_exit(lab, keys)
+        for key, arg in zip(keys, values[3:5], strict=True):
+            assert decode((lab.store.root / "runs" / key / "out/argv.json").read_bytes()) == [arg]
+        page.locator(".run-row").nth(1).click()
+        change = page.locator(".pair .change > span")
+        expect(change).to_have_count(2)
+        assert change.all_inner_texts() == labels[3:5]
+        assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
