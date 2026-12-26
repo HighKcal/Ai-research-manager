@@ -77,6 +77,12 @@ python3 -B tests/prepare_gpu_copy.py "$AIRM_GPU_EVIDENCE" "$CHECK_PARENT" --deve
 - PC 1280×840과 모바일 역할 375×740에서 평균 절대 오차 0.40 → 0.35, 차이 −0.05와 다국어 로그 두 구간을 확인했다. 모바일에서 예시 논문·메모를 입력하고 PC에서 판본을 확인했다. 논문 → 코드 → 결과와 역방향이 같은 경로·버전·실행을 가리켰다. 원문·데이터·코드 해시도 재확인했다.
 - 기존 `test_mobile_batch_pc_comparison_and_restart`는 좁은 폭에 PC 자격을 썼다. 이제 모바일 역할로 제출하고 원장의 기기 ID를 확인한다. 새 검사의 초기 실패 원인은 의존성 선택기의 이름 선택 방식과 확인창 자동 취소였다. 인용 확인창의 판본·동작을 대조한 뒤 응답한다. `server/`의 `uv run --locked pytest ../tests/test_workbench.py ../tests/test_evidence_flow.py ../tests/test_research_flow.py -q` 8건, 입력 해시·기기·차이 항목을 추가한 작업실 재검사 1건 통과. 모바일은 Chrome 모의다.
 
+### R5·R6·R8 이관 전 실행 근거 대조
+
+같은 CPU 묶음의 정지된 시험 DB를 여덟 벌로 나눴다. 원래 구현은 계획·종료·감독 파일을 다른 실행의 것으로 바꾸거나 시작·출력·오류 파일을 하나씩 제거한 여섯 사본을 정상으로 판정했다. 기존에도 실제 명령 파일 교체는 거부했다. `server/airm/archive.py`에서 백업 생성과 검증 양쪽에 작업자의 실행 근거 검사를 적용했다. 파일에서 원장을 고치지 않는다. 시작·종료 근거는 원장에 기록된 단계만 요구하고, 시작한 실행의 표준 출력·오류는 각각 존재해야 한다. 로그 내용 해시는 백업을 만들 때부터 대조할 수 있다.
+
+정상 사본 35개 파일 검증과 손상 7벌 거부를 확인했다. `server/`에서 `uv run --locked pytest tests/test_archive.py tests/test_experiments.py tests/test_training.py tests/test_research.py -q` 137건과 `../tests/test_archive_flow.py ../tests/test_evidence_flow.py` 3건 통과. 시작·종료·로그·계획 누락, 실행 간 파일 혼입, 백업 파일 목록과 해시만 일치하는 모순도 검사했다. 정상 C의 원문·코드·실험 관계는 유지됐다.
+
 ## S7 최종 회귀와 재현
 
 2026-12-25 KST, `develop`의 구현 기준 `74e066a`. Ubuntu 26.04.1 LTS x86_64, systemd 259, Bubblewrap 0.11.1, Python 3.14.4·SQLite 3.46.1, uv 0.14.0, FastAPI 0.168.4, Node 26.15.1·npm 11.21.3, React 19.3.1·Vite 8.4.6, Chrome 159.0.8154.112와 Playwright 1.66.1에서 확인했다. [요구별 대조](#요구별-대조)는 현재 판정이며 아래 과거 재현 사례의 수치와 합산하지 않는다.

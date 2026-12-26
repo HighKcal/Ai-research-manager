@@ -6,7 +6,18 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from . import units
-from .common import PLATFORM, Problem, Record, decode, digest, encode, now, require, uid
+from .common import (
+    PLATFORM,
+    Problem,
+    Record,
+    decode,
+    digest,
+    encode,
+    fingerprint,
+    now,
+    require,
+    uid,
+)
 from .db import (
     DB,
     MIGRATIONS,
@@ -69,6 +80,29 @@ def quiet(db: DB):
     integrity(db)
 
 
+def run_evidence(root: Path, run: Record, files: dict[str, str | None], loc: str):
+    """Use the same process evidence at export and verification as at recovery."""
+    from .scheduler import read_evidence
+
+    # There is no recovery or implicit backfill when reading a closed run.
+    facts = read_evidence(root / loc, run)
+    require(all(run[k] == v for k, v in facts.items()), "evidence_conflict", 409)
+    if run["started_at"] is not None:
+        require(
+            all(loc + name in files for name in ("stdout", "stderr")),
+            "archive_stream_missing",
+            409,
+        )
+    plan = loc + "plan.json"
+    if run["consumed_at"] is not None:
+        require(plan in files and run["actual"], "archive_plan", 409)
+    if plan in files:
+        require(fingerprint(run["plan"]) == run["plan_hash"], "archive_plan", 409)
+        files[plan] = fingerprint(
+            {"run_id": run["run_id"], "plan": run["plan"], "hash": run["plan_hash"]}
+        )
+
+
 def records(db: DB, root: Path) -> tuple[dict[str, str | None], list[str]]:
     files: dict[str, str | None] = {}
     missing: list[str] = []
@@ -82,12 +116,13 @@ def records(db: DB, root: Path) -> tuple[dict[str, str | None], list[str]]:
                 files["work/" + c["conversation_id"] + "/" + relative(name)] = sha
     if version(db) >= 3:
         for run in all_rows(db, "SELECT * FROM runs WHERE token IS NOT NULL"):
-            loc = "runs/" + run["run_id"] + "/"
+            loc = "runs/" + relative(run["run_id"]) + "/"
             folder = root / loc
             if folder.exists():
                 with root_handle(folder) as fd:
                     for name in scan(fd, max_files=None if run["plan"].get("research") else 2048):
                         files[loc + name] = None
+            run_evidence(root, run, files, loc)
             if run["actual"]:
                 files[loc + "actual.json"] = digest(encode(run["actual"]).encode())
             for row in all_rows(db, "SELECT * FROM artifacts WHERE run_id=?", run["run_id"]):
