@@ -135,6 +135,40 @@ class Fake:
         return c.read()
 
 
+@pytest.mark.parametrize("part", ["start", "read_state", "duplicate"])
+def test_t19_consume_partial_notice_before_turn(monkeypatch, part):
+    from collections import deque
+
+    from airm import gpu_reply
+    from airm.protocol import Frames, Stdio
+
+    thread = "작업"
+    start = {"method": "thread/started", "params": {"thread": {"id": thread, "cwd": "/work"}}}
+    read = {"method": "thread/readState/changed", "params": {"threadId": thread}}
+    peer = object.__new__(Stdio)
+    peer.pending = deque([] if part == "start" else [start])
+    peer.frames = Frames()
+    wire = (encode(read if part == "read_state" else start) + "\n").encode()
+    cut = wire.index(thread.encode()) + 1
+    assert list(peer.frames.feed(wire[:cut])) == []
+
+    # The rest arrives after a nonblocking poll, within the wait for a complete frame.
+    def remainder(self, seconds):
+        if not seconds:
+            return None
+        assert 0 < seconds <= 2 and self.frames.buffer
+        (frame,) = self.frames.feed(wire[cut:])
+        return frame
+
+    monkeypatch.setattr(Stdio, "_read", remainder)
+    if part == "duplicate":
+        with pytest.raises(Problem, match=gpu_reply.INVALID):
+            gpu_reply.before_turn(peer, thread)
+    else:
+        gpu_reply.before_turn(peer, thread)
+    assert not peer.frames.buffer and not peer.pending
+
+
 @pytest.mark.parametrize("before", ["ready", "requested", "verified", "model_refused"])
 def test_t19_pre_lite_consent_is_read_only_after_upgrade(lab, monkeypatch, before):
     c = Comparison(lab, monkeypatch)
