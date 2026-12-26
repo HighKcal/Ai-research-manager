@@ -3,7 +3,7 @@
 import pytest
 
 from airm import gpu_metrics as metrics
-from airm import gpu_plans, model_relay
+from airm import gpu_plans, gpu_reply, model_relay
 from airm.common import Problem, decode, encode, fingerprint, uid
 from tests.test_cuda_flow import Synthetic
 
@@ -191,6 +191,30 @@ def test_t19_exact_legacy_bytes_cannot_authorize_a_new_request(size, wire_hash):
         )
     with pytest.raises(Problem):
         metrics.wire(data | {"wire_hash": "0" * 64}, archive=True)
+
+
+@pytest.mark.parametrize("tier", ["priority", "fast", "ultrafast", "flex", "scale", "other", [], 0])
+def test_t19_tier_metadata_cannot_opt_into_other_processing(tier):
+    from tests.test_gpu_peer import stream
+
+    data = summary()
+    body = decode(metrics.wire(data))
+    assert "service_tier" not in body
+    for choice in (tier, "auto"):
+        with pytest.raises(Problem, match="model_scope"):
+            model_relay.validate(encode(body | {"service_tier": choice}).encode(), data["model"])
+
+    # An explicit tier change in any response frame invalidates the entire reply.
+    raw = stream(data["model"], "ok")
+    assert gpu_reply.stream(data, raw)["candidate"] == "B"
+    obj = {"id": "r", "service_tier": tier}
+    marker = b"event: response.completed"
+    for key in ("response.queued", "response.in_progress"):
+        extra = {"type": key, "response": obj}
+        frame = b"data: " + encode(extra).encode() + b"\n\n"
+        assert raw.count(marker) == 1
+        with pytest.raises(Problem, match=gpu_reply.INVALID):
+            gpu_reply.stream(data, raw.replace(marker, frame + marker))
 
 
 def test_t19_only_numerically_supported_closed_comparisons():

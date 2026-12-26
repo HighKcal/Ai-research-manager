@@ -31,6 +31,13 @@ def stream(model: str, case: str) -> bytes:
         "type": "response.completed",
         "response": context | {"status": "completed", "output": [message]},
     }
+    if case in ("tier_auto", "tier_default", "tier_changed"):
+        start["response"]["service_tier"] = "auto"
+        complete["response"]["service_tier"] = {
+            "tier_auto": "auto",
+            "tier_default": "default",
+            "tier_changed": "priority",
+        }[case]
     if case == "reroute":
         complete["response"]["model"] = "other"
     if case == "reply_id":
@@ -227,6 +234,9 @@ def test_t19_old_consent_is_read_only_after_upgrade(lab, monkeypatch, before, le
         ("ok", "verified", 2),
         ("bootstrap", "verified", 2),
         ("delayed_start", "verified", 2),
+        ("tier_auto", "verified", 2),
+        ("tier_default", "verified", 2),
+        ("tier_changed", "invalid", 2),
         ("duplicate_start", "invalid", 1),
         ("wrong_folder", "invalid", 1),
         ("wrong_thread", "invalid", 1),
@@ -295,7 +305,7 @@ def test_t19_static_summary_over_real_local_relay(lab, monkeypatch, case, expect
         assert result["result"]["candidate"] == "B" and len(result["result"]["peer_hash"]) == 64
         assert c.preview()["advice"]["result_hash"] == result["result_hash"]
         body = decode(fake.contacts[-1][1])
-        assert "tools" not in body and "instructions" not in body
+        assert "tools" not in body and "instructions" not in body and "service_tier" not in body
         assert body["tool_choice"] == "none" and body["reasoning"] == {"context": "all_turns"}
         assert [item["role"] for item in body["input"]] == ["developer", "user"]
         assert all(item["type"] == "message" for item in body["input"])
