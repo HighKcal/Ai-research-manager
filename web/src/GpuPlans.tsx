@@ -329,8 +329,15 @@ function Plan({ w, plan: p, reopen }: PlanProps & { plan: GPUPlan }) {
       <AdviceRecord link={g.advice} unavailable={p.advice_unavailable} />
       {g.online && (
         <p>
-          <strong>모의 도중 조절 최대 1회</strong> · 여유{" "}
-          {memory(g.online.headroom_b)} 미만이 세 번 연속 관측되면
+          <strong>
+            {g.online.source === "measured" ? "실제 CUDA" : "모의"} 도중 조절
+            최대 1회
+          </strong>{" "}
+          ·{" "}
+          {g.online.cuda_control === "trial_reserve"
+            ? "시험용 여유 기준 8,192 MiB를 사용합니다. 메모리가 충분해도 작동합니다. "
+            : `조절 기준은 여유 메모리 ${memory(g.online.headroom_b)}입니다. `}
+          여유가 기준 미만인 표본이 세 번 이어지면
           {g.online.action === "save_and_exit"
             ? " 4회 갱신 직후에만 저장하고 종료합니다. 요청 없이 계속되면 추가 실행은 없습니다."
             : " 1~9회 갱신 경계에서 같은 계획의 시험을 통과한 더 작은 조합으로 바꿉니다. 이용 가능한 조합이 없으면 유지합니다."}

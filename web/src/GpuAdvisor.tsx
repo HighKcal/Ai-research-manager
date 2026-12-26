@@ -516,9 +516,18 @@ export function GpuAdvisor({
         ...adviceLink(preview, attachment),
       });
   }, [share, preview, profileId, selected, planning, row, attachment]);
+  const measured =
+    preview?.budget.source === "measured" &&
+    profile?.spec.cuda_trial === "bounded-v1";
+  const canMeasure =
+    measured &&
+    limits.unmeasured &&
+    Number(limits.probes) >= allowed.length &&
+    margin >= 1025 &&
+    margin <= 8192;
   const canAdjust =
-    preview?.budget.source === "simulated" &&
-    preview.level === "L3" &&
+    (preview?.budget.source === "simulated" || canMeasure) &&
+    preview?.level === "L3" &&
     preview.draft_blocked === null;
   async function calculate() {
     if (
@@ -832,11 +841,23 @@ export function GpuAdvisor({
                   </p>
                 )}
               {profile?.spec.level === "L3" &&
+                profile.spec.cuda_trial === "bounded-v1" &&
+                limits.online === "off" && (
+                  <p>
+                    실제 CUDA 도중 조절은 기본으로 꺼져 있습니다. 미측정 후보
+                    시험을 허용하고 시험 상한을 선택한 조합 수 이상, 여유를
+                    1,025~8,192 MiB로 정한 뒤 미리 보세요.
+                  </p>
+                )}
+              {profile?.spec.level === "L3" &&
                 profile.spec.restart === "checkpoint" &&
                 (canAdjust || limits.online !== "off") && (
                   <>
                     <label>
-                      모의 실행 중 조절
+                      {measured ||
+                      (limits.online !== "off" && limits.cudaControl)
+                        ? "실제 CUDA 실행 중 조절"
+                        : "모의 실행 중 조절"}
                       <select
                         value={limits.online}
                         disabled={limits.checkpoint}
@@ -844,6 +865,11 @@ export function GpuAdvisor({
                           editLimits({
                             ...limits,
                             online: e.target.value as typeof limits.online,
+                            cudaControl:
+                              (measured || limits.cudaControl) &&
+                              e.target.value !== "off"
+                                ? "margin"
+                                : undefined,
                           })
                         }
                       >
@@ -867,10 +893,31 @@ export function GpuAdvisor({
                         </option>
                       </select>
                     </label>
+                    {limits.online !== "off" && limits.cudaControl && (
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={limits.cudaControl === "trial_reserve"}
+                          onChange={(e) =>
+                            editLimits({
+                              ...limits,
+                              cudaControl: e.target.checked
+                                ? "trial_reserve"
+                                : "margin",
+                            })
+                          }
+                        />
+                        시험용 여유 기준 8,192 MiB 적용
+                      </label>
+                    )}
                     {limits.online !== "off" && (
                       <p>
-                        모의 장치 전용입니다. 여유 메모리가 기준 미만인 표본이
-                        세 번 이어지면
+                        {limits.cudaControl === "trial_reserve"
+                          ? "실제 CUDA에서 8,192 MiB를 조절 기준으로만 사용합니다. 메모리가 충분해도 작동합니다. "
+                          : limits.cudaControl
+                            ? "실제 CUDA의 프로세스 소속과 단계가 확인된 표본만 사용합니다. "
+                            : "모의 장치 전용입니다. "}
+                        여유 메모리가 기준 미만인 표본이 세 번 이어지면
                         {limits.online === "save_and_exit"
                           ? " 4회 갱신 직후에만 저장하고 종료합니다. 늦은 요청은 무시합니다."
                           : " 1~9회 갱신 직후 다음 묶음부터 한 번만 축소합니다. 같은 계획에서 통과한 더 작은 조합이 없으면 유지합니다."}

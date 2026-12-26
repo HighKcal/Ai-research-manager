@@ -1,11 +1,12 @@
-"""Optional, simulated-only L3 control. The existing plan and service own authorization."""
+"""L3 boundary control. Real CUDA needs a separate grant and fresh measured evidence."""
 
 import os
+import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from . import gpu_boundary, gpu_profile
-from .common import Problem, Record, encode, require
+from . import gpu_boundary, gpu_meter, gpu_profile
+from .common import Problem, Record, encode, now, require
 from .files import atomic, root_handle
 from .gpu_boundary import ERR
 from .gpu_checkpoint import PAUSE
@@ -14,9 +15,11 @@ from .gpu_planner import MIB, Policy, Profile
 
 def rules(p: Record) -> Record:
     save = p["reuse"] == "checkpoint"
+    control = p.get("cuda_control")
     return {
-        "source": "simulated",
-        "headroom_b": p["headroom_mib"] * MIB,
+        "source": "measured" if control else "simulated",
+        **({"cuda_control": control} if control else {}),
+        "headroom_b": (8192 if control == "trial_reserve" else p["headroom_mib"]) * MIB,
         "action": "save_and_exit" if save else "shrink_next",
         "valid_until_update": PAUSE if save else 9,
     }
@@ -30,7 +33,18 @@ def grant(pol: Policy, profile: Profile, view: Record) -> Record:
         and profile.level == view["level"] == "L3"
         and profile.restart == "checkpoint"
         and pol.headroom_mib > 0
-        and view["budget"]["source"] == "simulated"
+        and (
+            (
+                profile.cuda_trial == gpu_meter.TRIAL
+                and view["budget"]["source"] == "measured"
+                and pol.headroom_mib >= 1025
+                and pol.max_probes >= len(view["pairs"])
+                and pol.allow_unmeasured_probe
+                and not profile.allocator_test
+            )
+            if pol.cuda_control
+            else view["budget"]["source"] == "simulated" and not profile.cuda_trial
+        )
         and (
             pol.reuse == "checkpoint"
             and pol.max_extra_runs == 1
@@ -57,6 +71,8 @@ def selection(plan: Record, purpose: str, best: Record, allowed: list[Record]) -
     result: Record = {"boundary_check": True}
     if purpose != "train":
         return result
+    if plan["policy"].get("cuda_control"):
+        require(best["prediction"].get("probe_id"), ERR, 409)
     if plan["policy"]["reuse"] == "checkpoint":
         return result | {"control_candidate": best["candidate_id"]}
     # Only a smaller, already tested pair in this same delegation. An absent
@@ -92,7 +108,11 @@ def contract(parent: Record, picked: Record) -> Record:
         picked.get("boundary_check") is True
         and p["mode"] == "auto"
         and grant["level"] == "L3"
-        and picked["budget"]["source"] == "simulated"
+        and (
+            grant.get("cuda_trial") == gpu_meter.TRIAL and picked["budget"]["source"] == "measured"
+            if p.get("cuda_control")
+            else picked["budget"]["source"] == "simulated" and not grant.get("cuda_trial")
+        )
         and encode(grant["online"]) == encode(rules(p)),
         ERR,
         409,
@@ -122,11 +142,32 @@ def contract(parent: Record, picked: Record) -> Record:
         409,
     )
     assert c
-    return {"online": rules(p) | {"candidate_id": target, "pair": c["pair"]}}
+    target_spec = rules(p) | {"candidate_id": target, "pair": c["pair"]}
+    if p.get("cuda_control"):
+        target_spec.update(
+            deadline_ns=parent["created_mono_ns"] + p["valid_for_s"] * 10**9,
+            expires_at=parent["expires_at"],
+        )
+    return {"online": target_spec}
 
 
 def check_link(parent: Record, prior: list[Record], picked: Record):
     online = contract(parent, picked).get("online")
+    if online and online["source"] == "measured":
+        require(
+            any(
+                a["run_id"] == picked["prediction"].get("probe_id")
+                and a["purpose"] == "probe"
+                and a["verdict"] == "passed"
+                and a["candidate_hash"] == picked["candidate_id"]
+                and a["selection"]["pair"] == picked["pair"]
+                and a["selection"]["budget"]["source"] == "measured"
+                and a.get("support")
+                for a in prior
+            ),
+            ERR,
+            409,
+        )
     if online and online["action"] == "shrink_next":
         require(
             any(
@@ -135,7 +176,8 @@ def check_link(parent: Record, prior: list[Record], picked: Record):
                 and a["purpose"] == "probe"
                 and a["candidate_hash"] == online["candidate_id"]
                 and a["selection"]["pair"] == online["pair"]
-                and a["selection"]["budget"]["source"] == "simulated"
+                and a["selection"]["budget"]["source"] == online["source"]
+                and (online["source"] == "simulated" or a.get("support"))
                 for a in prior
             ),
             ERR,
@@ -157,9 +199,68 @@ class Publisher:
         self.frames: list[Record] = []
         self.previous = 0
         self.done = False
+        target = row["plan"]["gpu"]["online"]
+        self.trace = (
+            gpu_meter.Trace(row | {"ended_ns": target["deadline_ns"]})
+            if target.get("source") == "measured"
+            else None
+        )
+
+    def measured(self, folder: Path, frame: Record):
+        """Only publish while the adapter awaits confirmation of this exact update."""
+        if self.done:
+            return
+        try:
+            stamp = gpu_profile.check_sample(frame, self.row, self.previous)
+            if stamp < self.row["started_ns"]:
+                return
+            self.previous = stamp
+            require(
+                frame.get("scope") == "service_cgroup"
+                and frame["gpu"].get("scope") == "whole_device",
+                ERR,
+            )
+            assert self.trace is not None
+            values = frame["gpu"]["run_vram_bytes"]
+            self.trace.feed(frame, sum(values.values()) if values else None)
+            target = self.trace.target
+            require(self.trace.ok and target and not self.trace.missing, ERR)
+            assert target
+            if self.trace.trigger is not None:
+                self.done = True
+                self.publish(folder)
+        except Problem, OSError, TypeError, ValueError, KeyError, OverflowError:
+            self.done = True
+
+    def publish(self, folder: Path):
+        payload = gpu_boundary.request(self.row)
+        # One writer per run. Never replace a command, even after a lost response.
+        with root_handle(folder / "control") as directory:
+            if os.listdir(directory):
+                return
+            if self.trace is not None:
+                target = self.trace.target
+                edge = self.trace.boundaries[-1]
+                stamp = time.monotonic_ns()
+                # Use the earlier phase end, before the supervisor began measuring.
+                require(
+                    target
+                    and self.trace.trigger
+                    and edge["end_ns"]
+                    == self.trace.trigger["observed_ns"]
+                    <= stamp
+                    < target["deadline_ns"]
+                    and stamp - edge["edge"][3] <= gpu_meter.MAX_GAP_NS
+                    and now() < target["expires_at"],
+                    ERR,
+                )
+            atomic(folder / gpu_boundary.PATH, payload)
 
     def offer(self, folder: Path, frame: Record):
         if self.done:
+            return
+        if self.trace is not None:
+            self.measured(folder, frame)
             return
         row = self.row
         try:
@@ -183,10 +284,6 @@ class Publisher:
                 and gpu_profile.recent_pressure(self.frames, h // MIB)["active"]
             ):
                 self.done = True
-                payload = gpu_boundary.request(row)
-                # One writer per run. Never replace a command, even after a lost response.
-                with root_handle(folder / "control") as directory:
-                    if not os.listdir(directory):
-                        atomic(folder / gpu_boundary.PATH, payload)
+                self.publish(folder)
         except Problem, OSError, TypeError, ValueError, KeyError, OverflowError:
             self.frames.clear()

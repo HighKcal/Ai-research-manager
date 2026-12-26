@@ -33,6 +33,7 @@ export type Policy = {
   max_extra_runs?: number;
   reuse?: "none" | "from_start" | "checkpoint";
   online_change?: boolean;
+  cuda_control?: "margin" | "trial_reserve";
   valid_for_s?: number;
 };
 type Calibration = {
@@ -368,6 +369,7 @@ export const initialBudget = {
   restart: false,
   checkpoint: false,
   online: "off" as "off" | "shrink_next" | "save_and_exit",
+  cudaControl: undefined as Policy["cuda_control"],
   goal: "throughput" as "throughput" | "memory",
 };
 export type BudgetInput = typeof initialBudget;
@@ -401,10 +403,20 @@ export function planPolicy(
   )
     return;
   const pause = limits.checkpoint || limits.online === "save_and_exit";
+  const physical = limits.online !== "off" && limits.cudaControl;
+  if (
+    physical &&
+    (!limits.unmeasured ||
+      Number(limits.probes) < base.pairs.length ||
+      base.headroom_mib < 1025 ||
+      base.headroom_mib > 8192)
+  )
+    return;
   return {
     ...base,
     mode,
     ...(limits.online !== "off" && { online_change: true }),
+    ...(physical && { cuda_control: physical }),
     goal: limits.goal,
     max_probes: Number(limits.probes),
     probe_timeout_s: Number(limits.timeout),
@@ -456,6 +468,7 @@ export type Checkpoint = {
   bytes: number;
 };
 export type ControlEvidence = {
+  cuda_control?: Policy["cuda_control"];
   control?: {
     state: "applied" | "rejected" | "unknown" | "idle";
     action: "save_and_exit" | "shrink_next";
@@ -554,7 +567,8 @@ export type GPUPlan = {
       action: "save_and_exit" | "shrink_next";
       headroom_b: number;
       valid_until_update: number;
-      source: "simulated";
+      source: "simulated" | "measured";
+      cuda_control?: Policy["cuda_control"];
     };
     checkpoint?: {
       pause_at: number;

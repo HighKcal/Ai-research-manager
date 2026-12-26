@@ -22,8 +22,9 @@ LEGACY_HASHES = {
     "1909bb59eccd60604cdf7fc88b5fec0cce8683f602e3098dedd1cfeeae611251",
     "fca241e0147ef2ff3857236f68b311ee5e4608ca43bc986309cd841cc6e70563",
     "88c24822746bb4110092376b6ff395fc3e455c6fe9edbddcb2e10c07544bb3a0",
+    "02cfebc9981ae64ee13141d12cfe8cd2d4b489cacbd5025f4d128b5144fb5a90",
 }
-ENTRY_HASH = "02cfebc9981ae64ee13141d12cfe8cd2d4b489cacbd5025f4d128b5144fb5a90"
+ENTRY_HASH = "4d783ff4d9b54469878c404a790fe244a7fd58f5de3dfd54ba9729a3ec25adc3"
 REPORT = "airm-training-v1"
 MAX_REPORT = 256 * 1024
 MAX_ROW = 16 * 1024
@@ -548,6 +549,8 @@ def attach(row: Record, observation: Record, report: Record):
         )
     if "online" in tag:
         gpu_boundary.qualify(row, observation, report)
+        if gpu_meter.active(row["plan"]):
+            report["cuda_control"] = tag["online"]["cuda_control"]
     details["report"] = report
     if tag["purpose"] == "probe":
         details["probe_status"] = (

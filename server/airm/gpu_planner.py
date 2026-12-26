@@ -172,6 +172,9 @@ class Policy(Input):
     max_extra_runs: int = Field(default=0, ge=0, le=8)
     reuse: Literal["none", "from_start", "checkpoint"] = "none"
     online_change: bool = False
+    cuda_control: Literal["margin", "trial_reserve"] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     valid_for_s: int = Field(default=28800, ge=1, le=7 * 86400)
 
     @model_validator(mode="after")
@@ -185,6 +188,17 @@ class Policy(Input):
             self.mode == "auto"
             or not (self.max_probes or self.max_extra_runs or self.online_change),
             "gpu_mode",
+        )
+        require(
+            not self.cuda_control
+            or (
+                self.online_change
+                and self.mode == "auto"
+                and 1025 <= self.headroom_mib <= 8192
+                and self.max_probes >= len(self.pairs) > 0
+                and self.allow_unmeasured_probe
+            ),
+            "gpu_boundary",
         )
         require(not self.max_probes or self.probe_total_s >= self.probe_timeout_s, "gpu_time")
         require(not self.allow_unmeasured_probe or self.max_probes, "gpu_probe")

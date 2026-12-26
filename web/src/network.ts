@@ -36,7 +36,7 @@ const labels: Record<string, string> = {
   gpu_resume:
     "저장 지점을 검증하고 같은 조합으로 재개할 여유를 확인하고 있습니다.",
   gpu_boundary:
-    "도중 조절은 모의 장치에서 검증된 L3 예제에만 허용됩니다. 설정을 끄고 실행 사이에 조합을 선택하세요.",
+    "도중 조절은 모의 장치 또는 별도로 허용한 실제 CUDA 합성 시험의 L3 예제에서만 가능합니다. 장치 출처와 후보 시험 범위를 다시 확인하세요.",
   gpu_control_time: "요청 수신 시각과 갱신 기록이 일치하지 않습니다.",
   gpu_control_unknown: "조절 요청의 수신을 확인할 수 없습니다.",
   gpu_control_evidence: "압박 기록이나 조절 근거를 확인할 수 없습니다.",

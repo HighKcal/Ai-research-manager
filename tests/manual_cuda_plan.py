@@ -111,8 +111,9 @@ def proposal(
     page.get_by_label("남길 여유 (MiB)").fill("1536")
     auto = cap > 1
     allocation = name == "allocator"
-    restore = name == "checkpoint"
-    level = "L3" if restore or name == "continuous" else "L2"
+    restore = name in ("checkpoint", "save")
+    control = name in ("save", "shrink")
+    level = "L3" if restore or control or name == "continuous" else "L2"
     pairs = PAIRS if auto and not restore else PAIRS[:1]
     extra = int(restore or allocation)
     page.get_by_role("combobox", name="실행 방식", exact=True).select_option(
@@ -125,12 +126,23 @@ def proposal(
         page.get_by_label("시험 전체 (초)").fill("200")
         if allocation:
             page.get_by_label("CUDA 메모리 부족 시 처음부터 1회 재시도").check()
-        if restore:
+        if name == "checkpoint":
             page.get_by_label("4회 갱신 후 저장하고 한 번 재개").check()
         page.get_by_label("미측정 후보 시험 허용").check()
         for m, a in pairs:
             expect(page.get_by_label(f"{m}×{a}", exact=True)).to_be_checked()
     preview = post(page, "/gpu-preview", button(page, "계획 미리보기"))
+    if control:
+        require(
+            preview["budget"]["source"] == "measured" and preview["level"] == "L3", "trial_preview"
+        )
+        action = page.get_by_role("combobox", name="실제 CUDA 실행 중 조절", exact=True)
+        expect(action).to_have_value("off")
+        action.select_option("save_and_exit" if restore else "shrink_next")
+        reserve = page.get_by_label("시험용 여유 기준 8,192 MiB 적용")
+        expect(reserve).not_to_be_checked()
+        reserve.check()
+        preview = post(page, "/gpu-preview", button(page, "계획 미리보기"))
     save(lab.path / (name + ".preview.json"), preview)
     require(
         preview["level"] == level
@@ -175,7 +187,20 @@ def proposal(
         and policy["max_probes"] == cap - 1 - extra
         and policy["allow_unmeasured_probe"] == auto
         and (not auto or (policy["probe_timeout_s"] == TIMEOUT and policy["probe_total_s"] == 200))
-        and not policy["online_change"]
+        and policy["online_change"] == control
+        and policy.get("cuda_control") == ("trial_reserve" if control else None)
+        and grant.get("online")
+        == (
+            {
+                "source": "measured",
+                "cuda_control": "trial_reserve",
+                "action": "save_and_exit" if restore else "shrink_next",
+                "valid_until_update": 4 if restore else 9,
+                "headroom_b": 8192 * MIB,
+            }
+            if control
+            else None
+        )
         and policy["max_extra_runs"] == extra
         and policy["advice"] == "off"
         and policy["reuse"] == ("from_start" if allocation else "checkpoint" if restore else "none")
@@ -194,6 +219,21 @@ def proposal(
         expect(card).to_contain_text("128 MiB")
     if restore:
         expect(card).to_contain_text("5회차부터")
+    if control:
+        expect(card).to_contain_text("실제 CUDA 도중 조절 최대 1회")
+        expect(card).to_contain_text("시험용 여유 기준 8,192 MiB")
+    if control:
+        for width in (390, 375, 320):
+            page.set_viewport_size({"width": width, "height": 840})
+            expect(card.get_by_role("button", name="GPU 계획 수락")).to_be_visible()
+            expect(card.get_by_role("button", name="추가 실행 중지")).to_be_visible()
+            require(
+                card.evaluate(
+                    "(e)=>e.scrollWidth<=e.clientWidth+1 && document.documentElement.scrollWidth<=innerWidth+1"
+                ),
+                "trial_layout",
+            )
+        page.set_viewport_size({"width": 1280, "height": 900})
     card.screenshot(path=lab.path / (name + ".grant.png"))
     accepted = post(page, f"/gpu-plans/{key}/accept", button(card, "GPU 계획 수락"))
     require(
@@ -405,8 +445,11 @@ def revisit(browser, lab: Lab, services: Services, ids, name: str, cap: int):
     expect(card.get_by_role("button", name="실행 상세")).to_have_count(cap)
     if name == "allocator":
         expect(card).to_contain_text("시험용 CUDA 할당기 한도 초과")
-    if name == "checkpoint":
+    if name in ("checkpoint", "save"):
         expect(card).to_contain_text("연속 10회 갱신")
+    if name in ("save", "shrink"):
+        expect(card).to_contain_text("실제 CUDA 도중 조절")
+        expect(card).to_contain_text("4회 갱신 직후 저장" if name == "save" else "회차부터 축소")
     button(card, "상태 이력 조회").click()
     expect(card.locator("ol li").first).to_be_visible()
     card.screenshot(path=lab.path / (name + ".result.png"))
@@ -433,8 +476,11 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
     shutil.copyfile(EXAMPLE / "adapter.py", source / "adapter.py")
     uuid = device["uuid"]
     config, profile = recipe(source, venv, uuid)
-    if scenario == "checkpoint":
-        profile.update(level="L3", restart="checkpoint", pairs=PAIRS[:1])
+    expected = 3 if scenario == "shrink" else 4
+    if scenario in ("checkpoint", "save", "shrink"):
+        profile.update(
+            level="L3", restart="checkpoint", pairs=PAIRS if scenario == "shrink" else PAIRS[:1]
+        )
     if scenario == "allocator":
         profile.update(allocator_test=gpu_quota.NAME)
     require(
@@ -465,7 +511,7 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
             "site": runtime["site_hash"],
             "source": gpu_reports.ENTRY_HASH,
             "preflight": preflight(folder, uuid),
-            "max_attempts": 4 if live else 0,
+            "max_attempts": expected if live else 0,
         },
     )
     lab = make_lab(folder)
@@ -493,8 +539,10 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
             try:
                 ids = register(page, profile)
                 cases = (("fixed", 1), ("automatic", 3))
-                if scenario == "checkpoint":
-                    cases = (("continuous", 1), ("checkpoint", 3))
+                if scenario in ("checkpoint", "save"):
+                    cases = (("continuous", 1), (scenario, 3))
+                if scenario == "shrink":
+                    cases = (("shrink", 3),)
                 if scenario == "allocator":
                     cases = (("allocator", 4),)
                     create_secret(
@@ -513,6 +561,7 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
                             }
                         ).encode(),
                     )
+                require(sum(cap for _, cap in cases) == expected, "trial_budget")
                 for name, cap in cases:
                     key, card = proposal(page, lab, ids, name, baseline, cap, uuid)
                     print(name, "accepted", key[:8], "limit", cap, flush=True)
@@ -557,7 +606,7 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
         all_runs = list(db.execute("SELECT * FROM runs ORDER BY started_ns"))
         require(
             not slot(db)["run_id"]
-            and len(all_runs) == (4 if live else 0)
+            and len(all_runs) == (expected if live else 0)
             and all(r["cleaned_at"] and r["ended_at"] for r in all_runs)
             and all(a["ended_ns"] <= b["started_ns"] for a, b in itertools.pairwise(all_runs)),
             "trial_slot",
@@ -577,7 +626,7 @@ if __name__ == "__main__":
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument(
         "--scenario",
-        choices=["selection", "allocator", "checkpoint"],
+        choices=["selection", "allocator", "checkpoint", "save", "shrink"],
         default="selection",
         help="allocator requires specific permission for one deliberate per-process OOM",
     )

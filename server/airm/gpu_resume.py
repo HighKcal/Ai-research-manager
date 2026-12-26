@@ -216,8 +216,12 @@ def proof(db: DB, parent: Record, a: Record, obs: Record, after_ns: int) -> Reco
             tag["online"] == target
             and target["action"] == "save_and_exit"
             and type(received) is int
-            and type(d.get("pressure_first_ns")) is int
-            and row["started_ns"] <= d["pressure_first_ns"] <= received < row["ended_ns"]
+            and (
+                gpu_boundary.measured_receipt(row, obs, report["control"])
+                if target["source"] == "measured"
+                else type(d.get("pressure_first_ns")) is int
+                and row["started_ns"] <= d["pressure_first_ns"] <= received < row["ended_ns"]
+            )
             and encode(report.get("control"))
             == encode(
                 {

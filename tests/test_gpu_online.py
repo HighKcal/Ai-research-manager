@@ -292,3 +292,39 @@ except ValueError:
 raise AssertionError("accepted unsupported backend")
 """
     assert isolated_cpu(case, controls=control, setup=setup) == {}
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_t18_delayed_meter_ack_never_applies_stale_change(tmp_path, stop):
+    """Exercise the real boundary reader with synthetic stamps, no CUDA runtime."""
+    case, control, request = online(tmp_path, save=stop)
+    atomic(control / "request.json", encode(request).encode())
+    setup = """
+import time,json,os,types
+adapter=runpy.run_path('/adapter.py',run_name='inspect_only')
+spec=json.loads(os.environ['AIRM_GPU_SPEC'])
+spec['cuda_trial']='bounded-v1'
+spec['online'].update(source="measured",cuda_control="margin",headroom_b=1536<<20,deadline_ns=time.monotonic_ns()+10**10,expires_at=time.time_ns()//10**6+10000)
+os.environ['AIRM_BACKEND']='cuda'
+adapter['online_contract'](spec)
+journal=adapter['Journal']
+for elapsed in (1_600_000_000,1_000_000):
+    item=journal.__new__(journal)
+    item.online=spec['online']
+    item.key={"run_id":os.environ["AIRM_RUN_ID"],"plan_hash":spec["plan_hash"]}
+    item.update=4
+    item.received=False
+    item.meter=True
+    item.stage='optimizer'
+    item.micro,item.accum=spec['pair']
+    item.edges=[[5,"update",1,time.monotonic_ns()-elapsed]]
+    stop=item.boundary(types.SimpleNamespace(grad=None))
+    applied=elapsed<1_500_000_000
+    save=spec['online']['action']=='save_and_exit'
+    assert stop==(applied and save)
+    assert item.ack['reason']==(None if applied else 'expired')
+    assert [item.micro,item.accum]==(spec['online']['pair'] if applied else spec['pair'])
+    assert not item.boundary(types.SimpleNamespace(grad=None))
+raise SystemExit(0)
+"""
+    assert isolated_cpu(case, controls=control, setup=setup) == {}

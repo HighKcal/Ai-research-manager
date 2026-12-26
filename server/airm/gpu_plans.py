@@ -828,6 +828,7 @@ def accounting(db: DB, plan: Record, rows: list[Record]) -> Record:
             "failure": d.get("failure"),
             "checkpoint": report.get("checkpoint"),
             "control": report.get("control"),
+            **({"cuda_control": report["cuda_control"]} if "cuda_control" in report else {}),
             "segments": report.get("segments"),
             "segment_work": report.get("segment_work"),
             "first_update": report.get("first_update"),

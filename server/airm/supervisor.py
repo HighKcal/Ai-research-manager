@@ -620,7 +620,16 @@ def supervise(store: Store, key: str, token: str):
         if admission:
             actual["memory_events_before"] = devices.memory_events(row["cgroup"])
         if "online" in plan.get("gpu", {}):
-            require(device.get("source") == "simulated", "gpu_boundary", 409)
+            if gpu_meter.active(plan):
+                require(
+                    preflight
+                    and plan["gpu"]["online"].get("source") == "measured"
+                    and device.get("source", "measured") == "measured",
+                    "gpu_boundary",
+                    409,
+                )
+            else:
+                require(device.get("source") == "simulated", "gpu_boundary", 409)
             (folder / "control").mkdir(mode=0o700)
         save(folder, "actual.json", actual)
         if admission:

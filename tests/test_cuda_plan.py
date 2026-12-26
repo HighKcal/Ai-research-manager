@@ -291,3 +291,20 @@ def test_t17_actual_resume_must_match_the_read_only_copy(lab, monkeypatch, chang
         return
     joined, inputs, start = prefix(lab, late, "baseline", steps)
     assert joined == prev + steps and inputs == [str(i) for i in range(10)] and start == "origin"
+
+
+@pytest.mark.parametrize("action", ["save", "shrink"])
+def test_t18_independently_replay_the_command_and_work(lab, monkeypatch, action):
+    from cuda_evidence import verify_control
+
+    from tests.test_cuda_flow import Synthetic
+
+    rig = Synthetic(lab, monkeypatch, action)
+    plan = rig.run()
+    assert plan["state"] == "completed"
+    trained = next(a for a in plan["attempts"] if a["purpose"] == "train")
+    row = lab.pc.get("/runs/" + trained["run_id"])
+    verify_control(lab, row, action == "save")
+    row["gpu_summary"]["details"]["report"]["control"]["received_ns"] += 1
+    with pytest.raises(Problem):
+        verify_control(lab, row, action == "save")

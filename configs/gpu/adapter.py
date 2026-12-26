@@ -93,14 +93,31 @@ def online_contract(spec):
     policy = spec["online"]
     mb, ga = policy["pair"]
     save = policy["action"] == "save_and_exit"
+    fields = {"source", "headroom_b", "action", "candidate_id", "pair", "valid_until_update"}
+    if spec.get("cuda_trial") == "bounded-v1":
+        fields |= {"cuda_control", "deadline_ns", "expires_at"}
+        if (
+            os.environ.get("AIRM_BACKEND") != "cuda"
+            or policy["source"] != "measured"
+            or policy["cuda_control"] not in ("margin", "trial_reserve")
+            or type(policy["deadline_ns"]) is not int
+            or policy["deadline_ns"] <= 0
+            or type(policy["expires_at"]) is not int
+            or policy["expires_at"] <= 0
+            or not (
+                policy["headroom_b"] == 8192 << 20
+                if policy["cuda_control"] == "trial_reserve"
+                else 1025 << 20 <= policy["headroom_b"] <= 8192 << 20
+            )
+        ):
+            raise ValueError("invalid CUDA boundary control contract")
+    elif os.environ.get("AIRM_BACKEND") != "cpu" or policy["source"] != "simulated":
+        raise ValueError("expected simulation contract")
     if (
         spec.get("level") != "L3"
         or spec["purpose"] != "train"
-        or os.environ.get("AIRM_BACKEND") != "cpu"
         or spec["checkpoint"]["pause_at"] is not None
-        or policy["source"] != "simulated"
-        or set(policy)
-        != {"source", "headroom_b", "action", "candidate_id", "pair", "valid_until_update"}
+        or set(policy) != fields
         or type(policy["headroom_b"]) is not int
         or not 0 < policy["headroom_b"] <= 2**51
         or type(policy["valid_until_update"]) is not int
@@ -427,7 +444,18 @@ class Journal:
         self.received_ns = time.monotonic_ns()
         self.received = True
         matches = raw == encode(expected).encode()
-        expired = self.update > expected["valid_until_update"]
+        expired = self.update > expected["valid_until_update"] or (
+            self.meter
+            and (
+                self.received_ns >= self.online["deadline_ns"]
+                # A stalled supervisor or delayed fsync must not make an old command effective.
+                or not self.edges
+                or self.edges[-1][0] != self.update + 1
+                or self.edges[-1][1] not in ("warmup", "update")
+                or not 0 <= self.received_ns - self.edges[-1][3] <= 1_500_000_000
+                or time.time_ns() // 1000000 >= self.online["expires_at"]
+            )
+        )
         self.ack = {
             "seq": 1 if matches else None,
             "after_update": self.update,

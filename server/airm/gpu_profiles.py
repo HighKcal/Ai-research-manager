@@ -402,6 +402,7 @@ def observations(db: DB, ctx: Context, gpu: Record, keys: set[str]) -> dict[str,
         not keys
         or not ctx.profile
         or ctx.profile["spec"].get("allocator_test")
+        or ctx.policy.cuda_control
         or not gpu.get("driver")
         or gpu.get("source", "measured") != "measured"
     ):
@@ -425,6 +426,8 @@ def observations(db: DB, ctx: Context, gpu: Record, keys: set[str]) -> dict[str,
             or actual.get("uuid") != ctx.project["spec"]["gpu_uuid"]
             or row["source"] == "simulated"
         ):
+            continue
+        if row["plan"].get("gpu", {}).get("online", {}).get("cuda_control"):
             continue
         key = history_key(row["plan"], ctx.profile["profile_hash"], gpu["driver"])
         if key not in keys or len(result.get(key, [])) >= planner.HISTORY:

@@ -108,8 +108,19 @@ export function ControlInfo({ data }: { data?: ControlEvidence }) {
   const a = c.ack;
   const saving = c.action === "save_and_exit";
   return (
-    <section aria-label="모의 도중 조절">
-      <strong>모의 도중 조절 · {saving ? "저장 후 종료" : "배치 축소"}</strong>
+    <section
+      aria-label={data?.cuda_control ? "실제 CUDA 도중 조절" : "모의 도중 조절"}
+    >
+      <strong>
+        {data?.cuda_control ? "실제 CUDA" : "모의"} 도중 조절 ·{" "}
+        {saving ? "저장 후 종료" : "배치 축소"}
+      </strong>
+      {data?.cuda_control === "trial_reserve" && (
+        <p>
+          시험용 여유 기준 8,192 MiB를 사용했습니다. 실제 메모리 부족 판정과
+          구분하세요.
+        </p>
+      )}
       {c.state === "idle" ? (
         <p>요청이 없어 처음 조합을 유지했습니다.</p>
       ) : c.state === "applied" && a?.seq === 1 && a.applied_update != null ? (

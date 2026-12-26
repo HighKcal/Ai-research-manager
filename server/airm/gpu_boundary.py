@@ -1,8 +1,10 @@
-"""One bounded request per simulated L3 training run. No message can specify new parameters."""
+"""One bounded request per L3 training run. No message can specify new parameters."""
 
+import itertools
 from pathlib import Path
 
-from .common import Record, digest, encode, fingerprint, require
+from . import gpu_meter
+from .common import Problem, Record, digest, encode, fingerprint, require
 from .files import beneath, read_fd, root_handle
 from .gpu_checkpoint import PAUSE, identifier
 from .gpu_profile import recorded_device
@@ -19,13 +21,32 @@ def spec(row: Record) -> Record:
     target = tag["online"]
     save = target["action"] == "save_and_exit"
     pair = target["pair"]
+    physical = gpu_meter.active(plan)
+    fields = {"source", "headroom_b", "action", "candidate_id", "pair", "valid_until_update"}
+    if physical:
+        fields |= {"cuda_control", "deadline_ns", "expires_at"}
+        require(
+            plan["device"] == "gpu"
+            and target["source"] == "measured"
+            and target["cuda_control"] in ("margin", "trial_reserve")
+            and type(target["deadline_ns"]) is int
+            and target["deadline_ns"] > 0
+            and type(target["expires_at"]) is int
+            and target["expires_at"] > 0
+            and (
+                target["headroom_b"] == 8192 << 20
+                if target["cuda_control"] == "trial_reserve"
+                else 1025 << 20 <= target["headroom_b"] <= 8192 << 20
+            ),
+            ERR,
+        )
+    else:
+        require(target["source"] == "simulated", ERR)
     require(
         tag.get("level") == "L3"
         and tag["purpose"] == "train"
         and tag["checkpoint"]["pause_at"] is None
-        and set(target)
-        == {"source", "headroom_b", "action", "candidate_id", "pair", "valid_until_update"}
-        and target["source"] == "simulated"
+        and set(target) == fields
         and type(target["headroom_b"]) is int
         and 0 < target["headroom_b"] <= 2**51
         and type(target["valid_until_update"]) is int
@@ -50,9 +71,13 @@ def spec(row: Record) -> Record:
 def request(row: Record) -> bytes:
     target = spec(row)["online"]
     require(
-        row["plan"]["device"] == "cpu"
+        (row["plan"]["device"] == "cpu" and target["source"] == "simulated")
         or row["plan"]["device"] == "gpu"
-        and recorded_device(row).get("source") == "simulated",
+        and recorded_device(row).get("source", "measured") == target["source"]
+        and (
+            target["source"] == "simulated"
+            or recorded_device(row).get("uuid") == row["plan"]["gpu_uuid"]
+        ),
         ERR,
     )
     return encode(
@@ -103,7 +128,11 @@ class Receipt:
             and (not self.save or before >= PAUSE),
             "gpu_control_ack",
         )
-        expired = before > self.target["valid_until_update"]
+        received = current.get("received_ns")
+        require(type(received) is int, "gpu_control_time")
+        expired = before > self.target["valid_until_update"] or (
+            self.target.get("source") == "measured" and received >= self.target["deadline_ns"]
+        )
         applies = self.matches and not expired
         stop = applies and self.save
         require(
@@ -122,9 +151,8 @@ class Receipt:
         self.ack = ack
         if applies and not stop:
             self.split = before
-        received = current.get("received_ns")
         require(
-            type(received) is int and self.start + elapsed_ns <= received < self.end,
+            self.start + elapsed_ns <= received < self.end,
             "gpu_control_time",
         )
         self.before_ns = elapsed_ns
@@ -156,6 +184,73 @@ class Receipt:
         }
 
 
+def measured_receipt(row: Record, obs: Record, result: Record) -> bool:
+    """An effective change requires the intended measured edge and the next real step."""
+    try:
+        tag = row["plan"]["gpu"]
+        target = tag["online"]
+        device = recorded_device(row)
+        if not (
+            target["source"] == "measured"
+            and gpu_meter.active(row["plan"])
+            and device.get("source", "measured") == "measured"
+            and device.get("uuid") == row["plan"]["gpu_uuid"]
+            and gpu_meter.qualified(obs, tag)
+        ):
+            return False
+        window = obs["details"]["cuda_window"]
+        trigger = window["control_trigger"]
+        if trigger is None:
+            return (
+                result["state"] == "idle"
+                and result["request_hash"] is None
+                and result["ack"] is None
+            )
+        n = trigger["update"]
+        samples = trigger["samples"]
+        if not (
+            type(n) is int
+            and 1 <= n <= target["valid_until_update"]
+            and (target["action"] != "save_and_exit" or n == PAUSE)
+            and len(samples) == 3
+            and samples[-1][1] == trigger["observed_ns"]
+            and all(
+                row["started_ns"] <= start <= end <= trigger["observed_ns"]
+                and 0 < used <= 3072 << 20
+                and 1024 << 20 <= free < target["headroom_b"]
+                for start, end, used, free in samples
+            )
+            and all(
+                a[1] <= b[0] and b[1] - a[0] <= gpu_meter.MAX_GAP_NS
+                for a, b in itertools.pairwise(samples)
+            )
+        ):
+            return False
+        prev, after = window["boundaries"][n + 1 : n + 3]
+        return bool(
+            result["state"] == "applied"
+            and result["request_hash"] == digest(request(row))
+            and result["action"] == target["action"]
+            and result["ack"]["after_update"] == n
+            and result["ack"]["applied_update"]
+            == (n if target["action"] == "save_and_exit" else n + 1)
+            and result["ack"]["seq"] == 1
+            and result["ack"]["reason"] is None
+            and prev["edge"][1] in ("warmup", "update")
+            and after["edge"][1]
+            == ("checkpoint" if target["action"] == "save_and_exit" else "update")
+            and prev["end_ns"]
+            == trigger["observed_ns"]
+            <= result["received_ns"]
+            <= after["edge"][2]
+            and result["received_ns"] < target["deadline_ns"]
+            and 0 <= result["received_ns"] - prev["edge"][3] <= gpu_meter.MAX_GAP_NS
+            and result["received_ns"] < row["ended_ns"]
+        )
+    except Problem, KeyError, TypeError, ValueError, IndexError, AttributeError:
+        return False
+
+
 def qualify(row: Record, observation: Record, report: Record):
     """Never present an adapter receipt alone as evidence of a supervisor action."""
     target = row["plan"]["gpu"]["online"]
@@ -164,20 +259,24 @@ def qualify(row: Record, observation: Record, report: Record):
     first = observation["details"].get("pressure_first_ns")
     received = outcome.get("received_ns")
     trusted = (
-        observation["quality"] == "complete"
-        and observation["source"] == recorded_device(row).get("source") == "simulated"
-        and isinstance(pressure, dict)
-        and type(pressure.get("headroom_b")) is int
-        and pressure["headroom_b"] == target["headroom_b"]
-        and type(pressure.get("episodes")) is int
-        and (
-            outcome.get("state") == "idle"
-            and pressure["episodes"] == 0
-            or outcome.get("state") in ("applied", "rejected")
-            and pressure["episodes"] > 0
-            and type(first) is int
-            and type(received) is int
-            and row["started_ns"] <= first <= received < row["ended_ns"]
+        measured_receipt(row, observation, outcome)
+        if gpu_meter.active(row["plan"])
+        else (
+            observation["quality"] == "complete"
+            and observation["source"] == recorded_device(row).get("source") == "simulated"
+            and isinstance(pressure, dict)
+            and type(pressure.get("headroom_b")) is int
+            and pressure["headroom_b"] == target["headroom_b"]
+            and type(pressure.get("episodes")) is int
+            and (
+                outcome.get("state") == "idle"
+                and pressure["episodes"] == 0
+                or outcome.get("state") in ("applied", "rejected")
+                and pressure["episodes"] > 0
+                and type(first) is int
+                and type(received) is int
+                and row["started_ns"] <= first <= received < row["ended_ns"]
+            )
         )
     )
     if not trusted and report["status"] in ("verified", "checkpoint_exit"):

@@ -104,6 +104,9 @@ class Trace:
         self.samples = self.gap = self.peak = self.device_gap = self.unresolved = 0
         self.missing = False
         self.ok = True
+        self.target = row["plan"].get("gpu", {}).get("online")
+        self.trigger: Record | None = None
+        self.low: list[list[int]] = []
 
     def feed(self, item: Record, amount: int | None):
         if not self.ok:
@@ -166,6 +169,13 @@ class Trace:
         if not self.boundaries and edge is None:
             return
         require(amount > 0, ERR)
+        if self.target and self.trigger is None:
+            require(item["memory_events"] == {"oom": 0, "oom_kill": 0}, ERR)
+            # The three samples must belong to the same observed CUDA process.
+            if gpu["free_bytes"] < self.target["headroom_b"]:
+                self.low = (self.low + [[stamp, finish, amount, gpu["free_bytes"]]])[-3:]
+            else:
+                self.low.clear()
         if edge is not None:
             require(
                 checked(
@@ -177,6 +187,28 @@ class Trace:
                 and finish <= self.end,
                 ERR,
             )
+            if self.target and self.trigger is None:
+                expected = (
+                    "ready"
+                    if edge[0] == 0
+                    else "load"
+                    if edge[0] == 1
+                    else "warmup"
+                    if edge[0] == 2
+                    else "update"
+                )
+                # No pressure hint after the fixed training prefix.
+                require(edge[1] == expected or edge[0] >= 12 or edge[1] == "failure", ERR)
+            if self.target and self.trigger is None and len(self.low) == 3:
+                update = edge[0] - 1
+                stop = self.target["action"] == "save_and_exit"
+                if (
+                    edge[1] in ("warmup", "update")
+                    and 1 <= update <= self.target["valid_until_update"]
+                    and (not stop or update == 4)
+                    and finish < self.target["deadline_ns"]
+                ):
+                    self.trigger = {"update": update, "samples": self.low, "observed_ns": finish}
             self.boundaries.append(
                 {
                     "edge": edge,
@@ -211,6 +243,7 @@ class Trace:
             "device_max_gap_ns": gap,
             "peak_b": last.get("peak_b"),
             "unresolved_tail": self.unresolved,
+            **({"control_trigger": self.trigger} if self.target else {}),
         }
 
 

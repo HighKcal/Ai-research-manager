@@ -75,7 +75,7 @@ def verify(lab: Lab, key: str, name: str, cap: int, site: str, uuid: str) -> str
         "trial_accept",
     )
     runs = []
-    restore = name == "checkpoint"
+    restore = name in ("checkpoint", "save")
     for a in plan["attempts"]:
         r = lab.pc.get("/runs/" + a["run_id"])
         runs.append(r)
@@ -158,6 +158,8 @@ def verify(lab: Lab, key: str, name: str, cap: int, site: str, uuid: str) -> str
         )
     if name == "allocator":
         verify_allocator(lab, runs)
+    if name in ("save", "shrink"):
+        verify_control(lab, runs[-2 if restore else -1], restore)
     main = runs[-1]
     if restore:
         last = plan["attempts"][-1]
@@ -391,3 +393,106 @@ def quality(lab: Lab, baseline: str, selected: str):
 
 def close(a: float, b: float):
     return math.isfinite(a) and math.isfinite(b) and math.isclose(a, b, abs_tol=1e-5, rel_tol=1e-5)
+
+
+def verify_control(lab: Lab, row: Record, stop: bool):
+    """Cross-check the trial reserve against raw samples and exported work, not real OOM."""
+    tag = row["plan"]["gpu"]
+    target = tag["online"]
+    action = "save_and_exit" if stop else "shrink_next"
+    root = lab.store.root / "runs" / row["run_id"]
+    details = row["gpu_summary"]["details"]
+    report = details["report"]
+    control = report["control"]
+    trigger = details["cuda_window"]["control_trigger"]
+    n = trigger["update"]
+    command = (root / "control" / "request.json").read_bytes()
+    steps = list(map(decode, (root / "out" / "airm-steps.jsonl").read_bytes().splitlines()))
+    receipts = [s for s in steps if "control" in s]
+    require(
+        decode(row["actual"]["env"]["AIRM_GPU_SPEC"])["online"] == target
+        and report["cuda_control"] == target["cuda_control"] == "trial_reserve"
+        and target["source"] == "measured"
+        and target["headroom_b"] == 8192 * MIB
+        and decode(command)
+        == {
+            "run_id": row["run_id"],
+            "plan_hash": row["plan_hash"],
+            "seq": 1,
+            "action": action,
+            "valid_until_update": 4 if stop else 9,
+            "candidate_id": target["candidate_id"],
+        }
+        and len(receipts) == 1
+        and control
+        == {
+            "state": "applied",
+            "action": action,
+            "request_hash": digest(command),
+            "ack": receipts[0]["control"],
+            "received_ns": receipts[0]["received_ns"],
+        }
+        and control["ack"]
+        == {"seq": 1, "after_update": n, "applied_update": n if stop else n + 1, "reason": None}
+        and (n == 4 if stop else 1 <= n < 10)
+        and steps[n + 1] == receipts[0]
+        and steps[n]["optimizer_applied"]
+        and steps[n]["update"] == n
+        and receipts[0]["phase"] == ("checkpoint" if stop else "update")
+        and trigger["observed_ns"] <= control["received_ns"] <= report["edges"][n + 2][2]
+        and control["received_ns"] < target["deadline_ns"]
+        and 0 <= control["received_ns"] - report["edges"][n + 1][3] <= 1_500_000_000,
+        "trial_ack",
+    )
+    stream = list(map(decode, (root / "resources.jsonl").read_bytes().splitlines()))
+    end = next(i for i, s in enumerate(stream) if s["meter"]["ended_ns"] == trigger["observed_ns"])
+    evidence = stream[end - 2 : end + 1]
+    require(
+        len(evidence) == 3
+        and all(
+            s["meter"]["member"]
+            and not s["errors"]
+            and set(s["gpu"]["run_vram_bytes"]) == {str(row["pid"])}
+            and s["gpu"]["source"] == "measured"
+            and 1024 * MIB <= s["gpu"]["free_bytes"] < 8192 * MIB
+            for s in evidence
+        )
+        and trigger["samples"]
+        == [
+            [
+                s["mono_ns"],
+                s["meter"]["ended_ns"],
+                sum(s["gpu"]["run_vram_bytes"].values()),
+                s["gpu"]["free_bytes"],
+            ]
+            for s in evidence
+        ]
+        and evidence[-1]["meter"]["edge"] == report["edges"][n + 1],
+        "trial_pressure",
+    )
+    applied = [s for s in steps if s["optimizer_applied"]]
+    pairs = [[s["micro"], s["accum"]] for s in applied]
+    require(
+        [s["update"] for s in applied] == list(range(1, len(applied) + 1))
+        and pairs == ([PAIRS[0]] * 4 if stop else [PAIRS[1]] * n + [PAIRS[0]] * (10 - n))
+        and sum(s["valid_units"] for s in applied) == report["tokens"]
+        and (
+            stop
+            or (
+                report["tokens"] == 1349
+                and report["samples"] == 160
+                and sum(v["updates"] for v in report["segment_work"]) == 10
+            )
+        ),
+        "trial_segments",
+    )
+    save(
+        lab.path / "control-proof.json",
+        {
+            "trigger": trigger,
+            "receipt": control,
+            "applied_pairs": pairs,
+            "updates": len(applied),
+            "tokens": report["tokens"],
+        },
+    )

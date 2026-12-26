@@ -87,7 +87,17 @@ def select(plan: Record, view: Record, attempts: list[Record], gpu: Record) -> R
     if grant.get("cuda_trial"):
         require(b["source"] == "measured", "gpu_meter", 409)
     if policy.get("online_change"):
-        require(b["source"] == "simulated", "gpu_boundary", 409)
+        require(
+            (
+                grant.get("cuda_trial") == "bounded-v1"
+                and b["source"] == "measured"
+                and grant["online"]["source"] == "measured"
+            )
+            if policy.get("cuda_control")
+            else b["source"] == "simulated",
+            "gpu_boundary",
+            409,
+        )
     if gpu_resume.pending(attempts):
         a = attempts[-1]
         previous = a["selection"]
