@@ -183,6 +183,8 @@ def test_t17_t18_replay_to_collector_and_check_history(lab, monkeypatch, action)
         assert rows[1]["measurement"]["control"]["ack"]["after_update"] == 4
         assert rows[2]["measurement"]["combined"]["tokens"] == 1349
         assert rows[2]["measurement"]["combined"]["resume_first_ms"] == 20
+        assert [r["measurement"]["tokens"] for r in rows] == [375, 496, 853]
+        assert [r["measurement"]["timed_units"] for r in rows] == [290, 411, 853]
     if action == "shrink":
         assert rows[2]["measurement"]["control"]["ack"]["after_update"] == 1
         assert rows[2]["measurement"]["segments"][-1]["pair"] == [1, 16]
@@ -192,3 +194,87 @@ def test_t17_t18_replay_to_collector_and_check_history(lab, monkeypatch, action)
     with lab.store.tx() as db:
         gpu_plans.check_records(db)
         assert not jobs.slot(db)["run_id"]
+
+
+@pytest.mark.parametrize("action", ["save", "retry", "select"])
+def test_t13_t17_effective_rate_counts_only_final_work_over_all_costs(action):
+    def attempt(n, purpose, verdict, tokens):
+        return {
+            "purpose": purpose,
+            "verdict": verdict,
+            "issued_at": n + 100,
+            "issued_mono_ns": (n + 100) * 10**6,
+            "started_ns": (n + 300) * 10**6,
+            "ended_ns": (n + 800) * 10**6 + 250000,
+            "boot": "same",
+            "consumed_at": n + 200,
+            "started_at": n + 300,
+            "ended_at": n + 800,
+            "cleaned_at": n + 900,
+            "processed_at": n + 950,
+            "measurement": {
+                "source": "measured",
+                "duration_ms": 500.25,
+                "tokens": tokens,
+                "report_status": "failed"
+                if verdict == "failed"
+                else "checkpoint_exit"
+                if verdict == "checkpoint_exit"
+                else "verified",
+                "failure": {"class": "cuda_oom_confirmed", "reducible": True}
+                if verdict == "failed"
+                else None,
+            },
+        }
+
+    rows = [attempt(0, "probe", "passed", 375)]
+    if action == "save":
+        rows.append(attempt(1000, "train", "checkpoint_exit", 496))
+        rows.append(attempt(2000, "resume", "completed", 853))
+        rows[-1]["measurement"]["combined"] = {"tokens": 1349}
+    elif action == "retry":
+        rows.append(attempt(1000, "train", "failed", None))
+        rows.append(attempt(2000, "retry", "completed", 1349))
+    else:
+        rows.append(attempt(1000, "probe", "passed", 375))
+        rows.append(attempt(2000, "train", "completed", 1349))
+
+    def rate(attempts, start, end):
+        plan = {"accepted_at": start, "accepted_mono_ns": 50 * 10**6, "accepted_boot": "same"}
+        return gpu_plans.effective_rate(attempts, plan, end)
+
+    assert rate(rows, 50, 4050) == {"tokens": 1349, "tokens_per_second": 1349 / 4}
+    assert rate(rows, 50, 2949) is None
+    assert rate(rows, 50, 50) is None
+    assert rate(rows, 101, 4050) is None
+    assert rate(rows[:-1], 50, 4050) is None
+    first = rows[0]
+    assert rate([first | {"verdict": "unverified"}, *rows[1:]], 50, 4050) is None
+    shifted = [first] + [
+        {k: (v + 60000 if k.endswith("_at") else v) for k, v in r.items()} for r in rows[1:]
+    ]
+    assert rate(shifted, 50, 64050) is None
+    for change in (
+        {"cleaned_at": None},
+        {"started_at": 199},
+        {"ended_at": 805},
+        {"processed_at": 1199},
+        {"boot": "other"},
+        {"issued_mono_ns": None},
+        {"started_ns": 10**9},
+        {"ended_ns": 123},
+    ):
+        assert rate([first | change, *rows[1:]], 50, 4050) is None
+    for change in (
+        {"source": "simulated"},
+        {"duration_ms": None},
+        {"tokens": None},
+        {"report_status": "unverified"},
+    ):
+        invalid = first | {"measurement": first["measurement"] | change}
+        assert rate([invalid, *rows[1:]], 50, 4050) is None
+    if action == "save":
+        rows[-1]["measurement"]["combined"] = None
+    else:
+        rows[-1]["measurement"]["tokens"] = None
+    assert rate(rows, 50, 4050) is None

@@ -514,7 +514,7 @@ export type Comparison = Read & {
   incompatible: string[];
   comparability?: "controlled" | "qualified" | "new_condition" | "incompatible";
   control_differences?: Record<string, unknown>;
-  requested_vs_applied?: unknown[];
+  requested_vs_applied?: { purpose: string }[];
   evidence_ids?: string[];
   resource_delta?: {
     throughput: number | null;
@@ -522,7 +522,7 @@ export type Comparison = Read & {
     duration_ms: number | null;
     unit: string | null;
   } | null;
-  excluded_cost?: unknown[];
+  excluded_cost?: (import("./gpu").GPUPlan["cost"] | null)[];
 };
 export type Log = Read & {
   text: string;

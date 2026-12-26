@@ -180,6 +180,14 @@ def test_t11_t13_t22_probe_evidence_and_cost(lab, services, browser, monkeypatch
             page.locator(".gpu-plan > summary").click()
             plan = page.locator(".gpu-plan")
             expect(plan).to_contain_text("시험 4.8초")
+            expect(plan).to_contain_text("실행 본문 1.6초")
+            expect(plan).to_contain_text("첫 갱신 제외")
+            expect(plan).not_to_contain_text("계획 전체 처리량")
+            selected = plan.locator(".gpu-candidate").last
+            selected.get_by_text("배정 근거와 예측 오차").click()
+            expect(selected.get_by_text("시험 처리량으로 예상한", exact=False)).to_be_visible()
+            expect(selected).to_contain_text("첫 갱신의 추가 비용")
+            selected.get_by_text("배정 근거와 예측 오차").click()
             expect(plan).to_contain_text("성공한 본 실행 1.6초")
             expect(plan).to_contain_text("시험 통과 최대 배치 4")
             plan.get_by_role("button", name="상태 이력 조회").click()
@@ -685,6 +693,9 @@ def test_t17_t22_resumed_attempts_remain_separate(lab, services, browser, monkey
             expect(plan).to_contain_text("연속 10회 갱신")
             expect(plan).to_contain_text("재개 직후 첫 갱신 시간도 포함합니다.")
             expect(plan).to_contain_text("저장 후 종료 1.6초")
+            expect(plan).to_contain_text("재개 구간 첫 갱신 포함")
+            expect(plan).to_contain_text("150 ms")
+            expect(plan).to_contain_text("실행 본문 1.6초")
             expect(plan).not_to_contain_text("이전 실패 실행")
             plan.get_by_text("복원 원본", exact=False).first.click()
             expect(plan.get_by_text(old["run_id"], exact=True)).to_be_visible()
@@ -886,6 +897,7 @@ def test_t18_t22_unknown_response_has_no_applied_label(lab, services, browser, m
         evidence = plan.get_by_label("모의 도중 조절")
         expect(evidence).to_contain_text("적용 여부와 처리량을 확정하지 않았습니다.")
         expect(evidence).not_to_contain_text("회차부터 축소")
+        expect(plan.locator(".gpu-candidate").last).to_contain_text("처리량 미확정")
         within_viewport(page)
 
 
@@ -923,3 +935,34 @@ def test_t18_t22_save_is_conditional_on_pressure(lab, services, browser, monkeyp
             expect(plan).not_to_contain_text("연속 10회 갱신")
         within_viewport(page)
         plan.locator(".gpu-candidate").last.screenshot(path=lab.path / f"save-{save}-320.png")
+
+
+def test_t13_t17_t22_compare_the_whole_resumed_run(lab, services, browser, monkeypatch):
+    from tests.test_gpu_resume import comparison_pair
+
+    fixed, split = comparison_pair(lab, monkeypatch)
+    baseline = fixed["attempts"][0]["run_id"]
+    with browser.new_context(
+        viewport={"width": 1280, "height": 890}, service_workers="block"
+    ) as ctx:
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        enter(page, services, lab.admin_secret, split["project_id"])
+        card = page.locator(".gpu-plan").filter(has_text="split").first
+        card.locator(":scope > summary").click()
+        card.get_by_role("button", name="실행 상세").last.click()
+        expect(page.get_by_role("combobox", name="기준 실행")).to_have_value(baseline)
+        panel = page.locator(".gpu-panel").filter(has_text="통제 차이와 적용 근거")
+        expect(panel).to_contain_text("실행 본문 +1.6 초")
+        expect(panel).to_contain_text("첫 갱신 제외 처리량 차이 0 tokens/s")
+        expect(panel).to_contain_text("저장 전 구간과 재개 직후 첫 갱신")
+        expect(panel).to_contain_text("대상 계획 전체 · 시험·대기 포함")
+        expect(panel).to_contain_text("모의 본문 시간은 계획의 실제 경과 시간과 다를 수 있습니다.")
+        expect(panel).not_to_contain_text("토큰/초")
+        for width in (1280, 390, 375, 320):
+            page.set_viewport_size({"width": width, "height": 840})
+            expect(panel).to_be_visible()
+            within_viewport(page)
+            panel.screenshot(path=lab.path / f"compare-resume-{width}.png")
+        assert not errors

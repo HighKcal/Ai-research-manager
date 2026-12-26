@@ -99,8 +99,8 @@ function AttemptRow({ w, a }: { w: Workspace; a: Attempt }) {
           {source(m.combined.source)} · 두 실행 합산 · 연속 {m.combined.updates}
           회 갱신 · 총 {m.combined.tokens.toLocaleString("ko-KR")}토큰 · 1회차만
           제외 {m.combined.timed_units.toLocaleString("ko-KR")}토큰 /{" "}
-          {duration(m.combined.timed_ms)} · {m.combined.throughput.toFixed(1)}{" "}
-          tokens/s. 재개 직후 첫 갱신 시간도 포함합니다.
+          {duration(m.combined.timed_ms)} · {m.combined.throughput.toFixed(1)}
+          &nbsp;tokens/s. 재개 직후 첫 갱신 시간도 포함합니다.
           {m.combined.resume_first_ms != null && (
             <>
               {" "}
@@ -141,12 +141,23 @@ function AttemptRow({ w, a }: { w: Workspace; a: Attempt }) {
         {s.timeout_s ? s.timeout_s + "초 한도" : "시간 한도 없음"}
       </p>
       <small>
-        {m.source ? source(m.source) : "미측정"} · {duration(m.duration_ms)} ·
-        피크 {memory(m.peak_b)} ·{" "}
-        {a.purpose === "resume" ? "재개 구간 " : m.segments && "전체 구간 "}
-        {m.throughput != null
-          ? m.throughput.toFixed(1) + " " + m.unit + "/s"
-          : "처리량 미측정"}
+        {m.source ? source(m.source) : "미측정"} · 실행 본문{" "}
+        {duration(m.duration_ms)}
+        {m.tokens != null && <> · {m.tokens.toLocaleString("ko-KR")}토큰</>} ·
+        피크 {memory(m.peak_b)}
+        <br />
+        {m.throughput != null && m.timed_ms != null && m.timed_units != null ? (
+          <>
+            {a.purpose === "resume" ? "재개 구간 첫 갱신 포함" : "첫 갱신 제외"}{" "}
+            · {m.timed_units.toLocaleString("ko-KR")}토큰 /{" "}
+            {m.timed_ms.toLocaleString("ko-KR", { maximumFractionDigits: 3 })}
+            &nbsp;ms ·{" "}
+            {m.throughput.toLocaleString("ko-KR", { maximumFractionDigits: 2 })}
+            &nbsp;{m.unit}/s
+          </>
+        ) : (
+          "처리량 미확정"
+        )}
       </small>
       <details>
         <summary>배정 근거와 예측 오차</summary>
@@ -156,9 +167,9 @@ function AttemptRow({ w, a }: { w: Workspace; a: Attempt }) {
         </p>
         {s.estimated_s && (
           <p>
-            예상 학습 시간{" "}
-            {s.estimated_s.map((t) => duration(t * 1000)).join(" ~ ")} ·
-            준비·대기 제외
+            시험 처리량으로 예상한 갱신·검증·저장 시간{" "}
+            {s.estimated_s.map((t) => duration(t * 1000)).join(" ~ ")}. 초기
+            구동, 첫 갱신의 추가 비용, 단계 확인과 대기 시간은 제외합니다.
           </p>
         )}
         <pre>{JSON.stringify({ selection: s, measurement: m }, null, 2)}</pre>
@@ -473,7 +484,7 @@ function Plan({ w, plan: p, reopen }: PlanProps & { plan: GPUPlan }) {
             </small>
           )}
           <p>
-            대기 포함 경과 {duration(c.elapsed_ms)} · 시험{" "}
+            수락 후 대기 포함 경과 {duration(c.elapsed_ms)} · 시험{" "}
             {duration(c.observed_ms.probe)} · 성공한 본 실행{" "}
             {duration(c.observed_ms.successful_main)} · 실패·미확인{" "}
             {duration(c.observed_ms.failed_main)}
@@ -481,6 +492,18 @@ function Plan({ w, plan: p, reopen }: PlanProps & { plan: GPUPlan }) {
               <> · 저장 후 종료 {duration(c.observed_ms.checkpoint ?? null)}</>
             )}
           </p>
+          {c.effective && (
+            <p>
+              계획 전체 처리량{" "}
+              {c.effective.tokens_per_second.toLocaleString("ko-KR", {
+                maximumFractionDigits: 2,
+              })}
+              &nbsp;토큰/초 · 최종 학습{" "}
+              {c.effective.tokens.toLocaleString("ko-KR")}
+              토큰을 수락부터 종료까지의 시간으로 나눴습니다. 시험·실패·정리
+              시간도 포함합니다.
+            </p>
+          )}
           <small>
             발급 후 준비·대기 {duration(c.prepare_ms)} · 정리{" "}
             {duration(c.cleanup_ms)} · 실행 시간 누락 {c.unmeasured_runs}건 ·

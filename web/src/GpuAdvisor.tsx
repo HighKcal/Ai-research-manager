@@ -357,6 +357,18 @@ export function ChoiceRecord({ choice: c }: { choice: Choice }) {
     </section>
   );
 }
+function difference(value: number | null | undefined, unit: string, scale = 1) {
+  if (value == null) return "비교 불가";
+  return (
+    (value / scale).toLocaleString("ko-KR", {
+      signDisplay: "exceptZero",
+      maximumSignificantDigits: 6,
+    }) +
+    "\u00a0" +
+    unit
+  );
+}
+
 export function ControlDifferences({ c }: { c: Comparison }) {
   if (!c.comparability) return null;
   const delta = c.resource_delta;
@@ -369,12 +381,43 @@ export function ControlDifferences({ c }: { c: Comparison }) {
         </p>
       )}
       <p>
-        처리량 차이{" "}
-        {delta?.throughput == null
-          ? "비교 불가"
-          : delta.throughput + " " + delta.unit + "/s"}{" "}
-        · 외부 부하에 따라 달라질 수 있습니다.
+        대상 − 기준 · 실행 본문 {difference(delta?.duration_ms, "초", 1000)} ·
+        전체 관측 피크 {difference(delta?.run_peak_b, "MiB", 2 ** 20)}
       </p>
+      <p>
+        첫 갱신 제외 처리량 차이{" "}
+        {difference(delta?.throughput, (delta?.unit ?? "tokens") + "/s")}.
+        {delta?.throughput != null &&
+          c.requested_vs_applied?.some((r) => r.purpose === "resume") &&
+          " 재개한 실행은 저장 전 구간과 재개 직후 첫 갱신을 포함합니다."}{" "}
+        외부 부하에 따라 달라질 수 있습니다.
+      </p>
+      {c.excluded_cost?.some((cost) => cost?.includes_simulation) && (
+        <small>
+          모의 결과가 포함됐습니다. 모의 본문 시간은 계획의 실제 경과 시간과
+          다를 수 있습니다.
+        </small>
+      )}
+      {c.excluded_cost?.map(
+        (cost, i) =>
+          cost?.closed &&
+          cost.elapsed_ms != null && (
+            <small key={i}>
+              {i ? "대상" : "기준"} 계획 전체 · 시험·대기 포함{" "}
+              {(cost.elapsed_ms / 1000).toLocaleString("ko-KR")}초
+              {cost.effective && (
+                <>
+                  {" "}
+                  ·{" "}
+                  {cost.effective.tokens_per_second.toLocaleString("ko-KR", {
+                    maximumFractionDigits: 2,
+                  })}{" "}
+                  토큰/초
+                </>
+              )}
+            </small>
+          ),
+      )}
       <details>
         <summary>통제 차이와 적용 근거</summary>
         <pre>

@@ -514,6 +514,9 @@ export type Attempt = AttemptTag & {
     peak_b: number | null;
     error_b: number | null;
     throughput: number | null;
+    timed_ms?: number | null;
+    timed_units?: number | null;
+    tokens?: number | null;
     unit: string | null;
     probe_status: string | null;
     report_status: string | null;
@@ -595,6 +598,8 @@ export type GPUPlan = {
     cleanup_ms: number;
     unmeasured_runs: number;
     elapsed_ms: number | null;
+    effective?: { tokens: number; tokens_per_second: number } | null;
+    includes_simulation?: boolean;
     probes_left: number;
     probes_issued: number;
     probe_time_left_ms: number | null;

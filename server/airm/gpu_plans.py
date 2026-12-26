@@ -83,7 +83,7 @@ def get(db: DB, key: str) -> Record:
 def attempts(db: DB, key: str) -> list[Record]:
     return all_rows(
         db,
-        "SELECT a.*,r.state,r.reason,r.batch_id,r.started_at,r.ended_at,"
+        "SELECT a.*,r.state,r.reason,r.batch_id,r.started_at,r.ended_at,r.boot,r.started_ns,r.ended_ns,"
         "r.cleaned_at,r.consumed_at,r.collection,r.exit_code,r.released_at,r.retry_of "
         "FROM gpu_attempts a JOIN runs r USING(project_id,run_id) WHERE a.gpu_plan_id=? ORDER BY ordinal",
         key,
@@ -658,6 +658,9 @@ def display(db: DB, plan: Record, *, full: bool = False) -> Record:
     data = receipt(db, plan)
     data["attempts"] = attempts(db, plan["gpu_plan_id"])
     data["cost"] = accounting(db, plan, data["attempts"])
+    for row in data["attempts"]:
+        for internal in ("boot", "started_ns", "ended_ns"):
+            del row[internal]
     if full:
         data["history"] = all_rows(
             db,
@@ -821,6 +824,81 @@ def check_record(db: DB, plan: Record, *, archived: bool = False):
         )
 
 
+def effective_rate(rows: list[Record], plan: Record, end: int) -> Record | None:
+    """Count the delivered model's tokens once over the full accepted plan."""
+    start, mono = plan["accepted_at"], plan["accepted_mono_ns"]
+    if (
+        not rows
+        or type(start) is not int
+        or type(mono) is not int
+        or end <= start
+        or rows[-1]["verdict"] != "completed"
+        or not plan["accepted_boot"]
+    ):
+        return None
+    cursor = start
+    for row in rows:
+        m = row["measurement"]
+        if (
+            m["source"] != "measured"
+            or m["duration_ms"] is None
+            or row["boot"] != plan["accepted_boot"]
+        ):
+            return None
+        verdict = row["verdict"]
+        if verdict == "failed":
+            failure = m.get("failure") or {}
+            if (
+                m["report_status"] != "failed"
+                or failure.get("class") != "cuda_oom_confirmed"
+                or not failure.get("reducible")
+            ):
+                return None
+        elif (
+            verdict not in ("passed", "completed", "checkpoint_exit")
+            or m["report_status"]
+            != ("checkpoint_exit" if verdict == "checkpoint_exit" else "verified")
+            or type(m["tokens"]) is not int
+            or m["tokens"] <= 0
+        ):
+            return None
+        for key in (
+            "issued_at",
+            "consumed_at",
+            "started_at",
+            "ended_at",
+            "cleaned_at",
+            "processed_at",
+        ):
+            if row[key] is None or not cursor <= row[key] <= end:
+                return None
+            cursor = row[key]
+        # Check waits as well as training across the same boot. Absolute
+        # timestamps are recorded to one millisecond.
+        for wall_key, ns_key in (
+            ("issued_at", "issued_mono_ns"),
+            ("started_at", "started_ns"),
+            ("ended_at", "ended_ns"),
+        ):
+            stamp = row[ns_key]
+            if (
+                type(stamp) is not int
+                or stamp < mono
+                or abs((row[wall_key] - start) * 1_000_000 - (stamp - mono)) > 1_000_000
+            ):
+                return None
+        if (row["ended_ns"] - row["started_ns"]) / 1e6 != m["duration_ms"]:
+            return None
+    final = rows[-1]
+    m = final["measurement"]
+    if final["purpose"] == "resume":
+        m = m.get("combined") or {}
+    tokens = m.get("tokens")
+    if type(tokens) is not int or tokens <= 0:
+        return None
+    return {"tokens": tokens, "tokens_per_second": tokens * 1000 / (end - start)}
+
+
 def accounting(db: DB, plan: Record, rows: list[Record]) -> Record:
     """Show failed work, preparation, pauses and cleanup in addition to train duration."""
     from . import gpu_profile
@@ -835,10 +913,23 @@ def accounting(db: DB, plan: Record, rows: list[Record]) -> Record:
         d = measure["details"] if measure and isinstance(measure["details"], dict) else {}
         report = d["report"] if isinstance(d.get("report"), dict) else {}
         upper = row["selection"]["prediction"]["upper_b"]
+        qualified = measure and gpu_meter.qualified(measure, plan["grant"])
         actual = (
             max(measure["run_peak_b"] or 0, report["reserved_b"])
-            if measure and gpu_meter.qualified(measure, plan["grant"]) and report.get("reserved_b")
+            if qualified and measure and report.get("reserved_b")
             else None
+        )
+        timing = (
+            report
+            if qualified
+            and (
+                (row["verdict"] in ("passed", "completed") and report.get("status") == "verified")
+                or (
+                    row["verdict"] == "checkpoint_exit"
+                    and report.get("status") == "checkpoint_exit"
+                )
+            )
+            else {}
         )
         row["measurement"] = {
             "duration_ms": d.get("duration_ms"),
@@ -848,7 +939,10 @@ def accounting(db: DB, plan: Record, rows: list[Record]) -> Record:
             "peak_b": actual,
             "error_b": actual - upper if actual is not None and upper is not None else None,
             "unit": report.get("unit"),
-            "throughput": report.get("throughput"),
+            "throughput": timing.get("throughput"),
+            "timed_ms": timing.get("timed_ms"),
+            "timed_units": timing.get("timed_units"),
+            "tokens": timing.get("timed_units" if row["purpose"] == "resume" else "tokens"),
             "probe_status": d.get("probe_status"),
             "report_status": report.get("status"),
             "failure": d.get("failure"),
@@ -902,6 +996,10 @@ def accounting(db: DB, plan: Record, rows: list[Record]) -> Record:
         **phases,
         "missing_phases": missing,
         "elapsed_ms": end - anchor if anchor and end >= anchor else None,
+        "includes_simulation": any(row["measurement"]["source"] == "simulated" for row in rows),
+        "effective": effective_rate(rows, plan, end)
+        if closed and plan["state"] == "completed"
+        else None,
         "closed": closed,
         "probes_issued": issued,
         "probes_left": policy["max_probes"] - issued,

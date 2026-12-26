@@ -199,12 +199,18 @@ def test_t11_only_complete_probes_then_one_train(lab, monkeypatch):
     assert [t["selection"]["pair"] for t in a] == [[1, 16], [2, 8], [4, 4], [4, 4]]
     assert len({t["batch_id"] for t in a}) == len(set(rig.starts)) == 4
     assert plan["remaining"] == 0 and not rig.services
+    assert plan["cost"]["effective"] is None  # Synthetic times cannot be mixed with wall time.
     for t in a:
         r = lab.pc.get("/runs/" + t["run_id"])
         assert r["state"] == "succeeded" and r["retry_of"] is None
         assert (
             r["gpu_summary"]["source"] == "simulated" and r["gpu_summary"]["quality"] == "complete"
         )
+        timing = t["measurement"]
+        report = r["gpu_summary"]["details"]["report"]
+        assert timing["timed_units"] == report["timed_units"] < timing["tokens"]
+        assert timing["timed_ms"] == report["timed_ms"]
+        assert timing["throughput"] == timing["timed_units"] * 1000 / timing["timed_ms"]
         if t["purpose"] == "probe":
             assert r["collection"] is r["metrics"] is None
             assert r["probe_status"] == "passed" and not r["baseline_id"]
@@ -244,6 +250,9 @@ def test_t11_no_train_after_invalid_probe(lab, monkeypatch, issue):
     plan = rig.run()
     assert plan["state"] == "review" and len(rig.starts) == 1
     assert plan["attempts"][0]["verdict"] != "passed"
+    m = plan["attempts"][0]["measurement"]
+    assert m["throughput"] is None
+    assert not any(m.get(k) is not None for k in ("timed_units", "timed_ms", "tokens"))
 
 
 def test_t11_unmeasured_opt_in_and_stopped_worker(lab, monkeypatch):
