@@ -102,6 +102,8 @@ class Trace:
         self.end = row["ended_ns"]
         self.boundaries: list[Record] = []
         self.samples = self.gap = self.peak = self.device_gap = self.unresolved = 0
+        self.timed: bool | None = None
+        self.post_exit_ns: int | None = None
         self.missing = False
         self.ok = True
         self.target = row["plan"].get("gpu", {}).get("online")
@@ -109,6 +111,11 @@ class Trace:
         self.low: list[list[int]] = []
 
     def feed(self, item: Record, amount: int | None):
+        # Mixing clock formats would let an untimed PID reading change the
+        # service peak. Reject the entire trace, not just the phase certificate.
+        timed = "nvml_ns" in item["gpu"]
+        require(self.timed is None or self.timed == timed, "cuda_evidence", 409)
+        self.timed = timed
         if not self.ok:
             return
         try:
@@ -130,7 +137,7 @@ class Trace:
             and type(pending) is int
             and 0 <= pending <= gpu["total_bytes"]
             and type(value["member"]) is bool
-            and not item["errors"]
+            and self.post_exit_ns is None
             and type(item["memory_bytes"]) is int
             and item.get("memory_events") is not None
             and gpu.get("source") == "measured"
@@ -145,6 +152,40 @@ class Trace:
             and all(item[k] == row[k] for k in ("boot", "invocation", "cgroup", "run_id")),
             ERR,
         )
+        if item["errors"]:
+            # The raw trace and the live guards still report this as missing. Only
+            # the final, wholly post-exit GPU query can fall outside the certificate.
+            lost = gpu["lost_payload"]
+            nvml, scope = gpu["nvml_ns"], gpu["scope_ns"]
+            require(
+                active(row["plan"])
+                and type(row["exit_code"]) is int
+                and row["exit_code"] == 0
+                and self.boundaries
+                and self.boundaries[-1]["edge"][1] == "save"
+                and self.end - self.first <= MAX_GAP_NS
+                and type(nvml) is type(scope) is int
+                and stamp <= self.end < nvml <= scope <= finish
+                and item["errors"] == ["pid_scope"]
+                and item["memory_events"] == {"oom": 0, "oom_kill": 0}
+                and 0 <= item["memory_bytes"] <= row["plan"]["research"]["memory_limit_mib"] * MIB
+                and gpu["admission"] == "available"
+                and gpu["state"] == "busy"
+                and type(gpu["external_count"]) is int
+                and gpu["external_count"] >= 0
+                and lost["pid"] == str(row["pid"])
+                and (lost["bytes"] is None or type(lost["bytes"]) is int and lost["bytes"] == 0)
+                and not value["member"]
+                and "edge" not in value
+                and not pending
+                and "unresolved_b" not in gpu
+                and amount is None
+                and gpu["run_vram_bytes"] == {},
+                ERR,
+            )
+            self.post_exit_ns = nvml
+            return
+        require("lost_payload" not in gpu, ERR)
         self.device_gap = max(self.device_gap, finish - self.previous)
         self.previous, self.last = stamp, finish
         edge = value.get("edge")
@@ -243,6 +284,7 @@ class Trace:
             "device_max_gap_ns": gap,
             "peak_b": last.get("peak_b"),
             "unresolved_tail": self.unresolved,
+            **({"post_exit_ns": self.post_exit_ns} if self.post_exit_ns else {}),
             **({"control_trigger": self.trigger} if self.target else {}),
         }
 
@@ -259,7 +301,11 @@ def reconcile(row: Record, observation: Record, report: Record) -> bool:
         and observation["source"] == "measured"
         and observation["quality"] in ("complete", "partial")
         and details.get("attributed")
-        and not details.get("errors")
+        and (
+            details.get("errors") == {"pid_scope": 1} and report["status"] == "verified"
+            if win.get("post_exit_ns")
+            else not details.get("errors")
+        )
         and details.get("events_complete")
         and details.get("memory_events") == {"oom": 0, "oom_kill": 0}
         and observation.get("run_peak_b")
