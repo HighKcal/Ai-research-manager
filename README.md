@@ -379,6 +379,8 @@ GPU 조건이 둘 이상이면 각 행의 **추천 계산** 후 **GPU 조건 공
 
 개발용 재현에는 기존 `configs/training`의 잠긴 CPU 환경을 준비한 뒤 §7의 빈 검사 경로에서 `tests/test_gpu_adapter.py`와 `server/tests/test_gpu_reports.py`를 사용한다. 일반 학습과 달리 사전 시험에는 서버에서 위임한 명세가 필요하다. 시험은 첫 갱신 한 번과 상한 입력 갱신 두 번, 고정 검증과 저장을 수행한다. 본 학습은 같은 초기 가중치에서 열 번 갱신한다. 서버는 연구 코드를 가져오지 않고 봉인된 보고서·단계·모델 파일과 명세를 대조한다.
 
+**격리 CPU 검사에서 실행 파일을 찾지 못할 때** GPU `46d70cd`와 V1 `7c3d33e`의 [저장·재개](tests/test_gpu_checkpoint.py)와 [도중 조절](tests/test_gpu_online.py) 검사에서 `bwrap: execvp /venv/bin/python: No such file or directory`가 나오면 저장소 루트에서 `readlink configs/training/.venv/bin/python`으로 첫 링크를 확인한다. 호스트의 `/usr/bin/python3`과 `/usr/bin/python3.14`가 같은 파일을 가리켜도 [격리 환경](server/airm/isolate.py)은 버전을 명시한 경로만 제공한다. 첫 링크가 `/usr/bin/python3`인 경우 새 검사 사본에서 §1의 CPU 설치 명령에 `--python /usr/bin/python3.14`를 지정해 환경을 만들고 §7의 검사를 다시 실행한다. V1의 후속 변경 `17177e5`는 검사 도구에서 링크 대상을 확인하고 격리 환경 안의 버전 경로를 사용한다. 시스템 링크와 격리 범위는 그대로 둔다.
+
 합성 예제의 일반 학습은 `phase=train`을 선택한다. `phase=probe`는 위임한 시험에서 서버가 지정한다. 다른 연구 코드에서도 같은 버전의 활성 L2·L3 프로필에 등록된 시험용 인자는 추천·원안 재현·일반 등록과 재실행에 쓸 수 없다. 충돌하면 PC에서 프로필과 실제 인자를 대조한다. 이미 시작한 실행은 계속 추적한다.
 
 ### 계획을 검토하고 중지하기
