@@ -195,6 +195,8 @@ def train(torch, args, backend, seed, out):
         training = dataset(torch, kind, seed, False)
         validation = dataset(torch, kind, seed, True)
         initial_loss, _, _ = evaluate(torch, model, validation, backend)
+        if not math.isfinite(initial_loss):
+            raise RuntimeError("non-finite initial loss")
         model.train()
 
     lr = 0.06 if kind == "cnn" else 0.10
@@ -251,7 +253,7 @@ def train(torch, args, backend, seed, out):
         score, correct, count = evaluate(torch, model, validation, backend)
     with meter.measure("save"):
         final = sha(model.parameters())
-        if before == final or not all(math.isfinite(x) for x in (initial_loss, score)):
+        if before == final or not math.isfinite(score):
             raise RuntimeError("unverified update")
         checkpoint = out / "weights.npz"
         with checkpoint.open("xb") as stream:

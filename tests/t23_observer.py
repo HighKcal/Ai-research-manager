@@ -15,7 +15,7 @@ from airm.jobs import TERMINAL, run_row, slot
 from tests.support import Lab
 
 
-def read_gpu(uuid: str, service: Path | None = None) -> Record:
+def read_gpu(uuid: str, service: Path | None = None, seen: set[str] | None = None) -> Record:
     def members():
         return set((service / "cgroup.procs").read_text().split()) if service else set()
 
@@ -38,7 +38,13 @@ def read_gpu(uuid: str, service: Path | None = None) -> Record:
         "unknown_memory",
     )
     ours = compute.keys() & before & after
-    external = compute.keys() - before - after
+    # The driver can still list an exiting payload after it leaves cgroup.procs.
+    # Do not silently transfer its memory to another job, or reclaim a reused PID.
+    if seen is None:
+        seen = set()
+    seen.update(compute.keys() & (before | after))
+    external = compute.keys() - seen
+    unresolved = compute.keys() - ours - external
     ram = int((service / "memory.current").read_text()) if service else None
     return {
         "start_ns": begin,
@@ -50,6 +56,8 @@ def read_gpu(uuid: str, service: Path | None = None) -> Record:
         "external_count": len(external),
         "compute_only": len(external - set(gpu["graphics"])),
         "external_b": sum(compute[pid] for pid in external),
+        "unresolved_count": len(unresolved),
+        "unresolved_b": sum(compute[pid] for pid in unresolved),
         "members": len(ours),
         "pid_sum_b": sum(compute[pid] for pid in ours) if ours else None,
         "ram_b": ram,
@@ -69,7 +77,7 @@ def safe(s: Record) -> bool:
     return (
         s["free_b"] >= 1024 * MIB
         and s["temperature"] < 80
-        and (s["pid_sum_b"] is None or s["pid_sum_b"] <= VRAM * MIB)
+        and (s["pid_sum_b"] or 0) + s["unresolved_b"] <= VRAM * MIB
         and 0 <= s["ram_b"] <= RAM * MIB
     )
 
@@ -94,6 +102,7 @@ def observe(lab: Lab, key: str, uuid: str, output: Path):
     """Independent samples have start and end bounds. Discard straddlers in analysis."""
     timeout = time.monotonic() + TIMEOUT + 90
     folder = lab.store.root / "runs" / key
+    seen: set[str] = set()
     with output.open("x") as out:
         while time.monotonic() < timeout:
             with lab.store.tx() as db:
@@ -117,7 +126,7 @@ def observe(lab: Lab, key: str, uuid: str, output: Path):
                 service = Path("/sys/fs/cgroup" + r["cgroup"])
                 sample_until = time.monotonic() + 0.25
                 while time.monotonic() < sample_until and not (folder / "end.json").exists():
-                    reading = read_gpu(uuid, service)
+                    reading = read_gpu(uuid, service, seen)
                     out.write(encode(reading) + "\n")
                     require(safe(reading), "trial_stop")
                     time.sleep(0.003)

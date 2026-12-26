@@ -147,3 +147,29 @@ def test_t23_cooperative_stop(tmp_path):
     )
     assert result.returncode != 0 and "trial stopped by observer" in result.stderr
     assert sorted(p.name for p in tmp_path.iterdir()) == ["stop_requested"]
+
+
+def test_nonfinite_initial_evaluation_cannot_start_updates(tmp_path):
+    # Use the isolated CPU interpreter. Never import the fixture into the server.
+    code = """
+import runpy, sys, torch
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+train = runpy.run_path(sys.argv[1])["train"]
+train.__globals__["evaluate"] = lambda *_: (float("nan"), 0, 64)
+with patch.object(torch, "randperm", side_effect=AssertionError("update attempted")):
+    args = SimpleNamespace(model="cnn", updates=2, mb=64, ga=1)
+    train(torch, args, "cpu", 173, Path(sys.argv[2]))
+"""
+    result = subprocess.run(
+        [CPU, "-IBc", code, PROGRAM, tmp_path],
+        env={"HOME": str(tmp_path), "CUDA_VISIBLE_DEVICES": ""},
+        capture_output=True,
+        timeout=30,
+        check=False,
+        text=True,
+    )
+    assert result.returncode != 0 and "non-finite initial loss" in result.stderr
+    assert not list(tmp_path.iterdir())

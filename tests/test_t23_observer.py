@@ -42,6 +42,7 @@ def test_observer_intersects_membership_and_masks_foreign_ids(tmp_path, monkeypa
     report = observer.read_gpu("fixture", tmp_path)
     assert (report["members"], report["pid_sum_b"], report["external_b"]) == (1, 103, 601)
     assert report["compute_only"] == 0 and report["ram_b"] == 300
+    assert report["unresolved_b"] == 204 and report["unresolved_count"] == 1
     assert "compute" not in report and "graphics" not in report
     assert observer.ready(report) and observer.safe(report)
     no_owners = observer.read_gpu("fixture")
@@ -83,7 +84,13 @@ def test_cooperative_stop_is_limited_to_current_fixture(lab, tmp_path, monkeypat
     }
     monkeypatch.setattr(observer, "run_row", Mock(return_value=row))
     monkeypatch.setattr(observer, "slot", Mock(return_value={"run_id": key}))
-    ok = {"temperature": 79, "free_b": 1024 * MIB, "pid_sum_b": 3072 * MIB, "ram_b": 6144 * MIB}
+    ok = {
+        "temperature": 79,
+        "free_b": 1024 * MIB,
+        "pid_sum_b": 3072 * MIB,
+        "ram_b": 6144 * MIB,
+        "unresolved_b": 0,
+    }
     assert observer.safe(ok)
     monkeypatch.setattr(observer, "read_gpu", Mock(return_value=ok | fault))
     services = fake_services(monkeypatch)
@@ -137,7 +144,13 @@ def test_observer_waits_through_uncertain_launch_without_dispatch(lab, monkeypat
 
     def latest(*_):
         (folder / "end.json").touch()
-        return {"temperature": 60, "free_b": 4096 * MIB, "pid_sum_b": None, "ram_b": 128 * MIB}
+        return {
+            "temperature": 60,
+            "free_b": 4096 * MIB,
+            "pid_sum_b": None,
+            "ram_b": 128 * MIB,
+            "unresolved_b": 0,
+        }
 
     monkeypatch.setattr(observer, "read_gpu", latest)
     services = fake_services(monkeypatch)
@@ -145,3 +158,27 @@ def test_observer_waits_through_uncertain_launch_without_dispatch(lab, monkeypat
     services.start.assert_called_once_with("worker")
     services.stop.assert_called_once_with("worker")
     assert rows.call_count == 3 and not (folder / "out/stop_requested").exists()
+
+
+def test_late_nvml_release_is_unresolved_not_a_new_external_load(tmp_path, monkeypatch):
+    gpu = fake_gpu()
+    # During teardown the cgroup can lose the process before NVML drops it.
+    group = tmp_path / "cgroup.procs"
+    group.write_text("1\n2\n")
+    (tmp_path / "memory.current").write_text("300\n")
+    monkeypatch.setattr(observer.devices, "nvml_snapshot", Mock(return_value=gpu))
+    seen: set[str] = set()
+    before = observer.read_gpu("fixture", tmp_path, seen)
+    assert before["pid_sum_b"] == 307 and before["unresolved_b"] == 0
+    group.write_text("2\n")
+    after = observer.read_gpu("fixture", tmp_path, seen)
+    assert after["pid_sum_b"] == 204
+    assert after["unresolved_b"] == 103 and after["unresolved_count"] == 1
+    assert after["external_b"] == before["external_b"] == 601
+    assert after["compute_only"] == 0
+    assert not observer.safe(after | {"unresolved_b": 3072 * MIB})
+    # A newly observed, unrelated PID must remain in the external total.
+    gpu["compute"] = {"2": 204, "3": 601, "4": 103}
+    later = observer.read_gpu("fixture", tmp_path, seen)
+    assert later["external_b"] == 704 and later["compute_only"] == 1
+    assert later["unresolved_b"] == 0
