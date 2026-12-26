@@ -683,6 +683,7 @@ def test_t17_t22_resumed_attempts_remain_separate(lab, services, browser, monkey
             expect(plan).to_contain_text("협력 저장 후 종료")
             expect(plan).to_contain_text("갱신 5~10회")
             expect(plan).to_contain_text("연속 10회 갱신")
+            expect(plan).to_contain_text("재개 직후 첫 갱신 시간도 포함합니다.")
             expect(plan).to_contain_text("저장 후 종료 1.6초")
             expect(plan).not_to_contain_text("이전 실패 실행")
             plan.get_by_text("복원 원본", exact=False).first.click()
@@ -915,6 +916,7 @@ def test_t18_t22_save_is_conditional_on_pressure(lab, services, browser, monkeyp
             expect(plan).to_contain_text("4회 갱신 직후 저장")
             expect(plan).to_contain_text("갱신 5~10회")
             expect(plan).to_contain_text("연속 10회 갱신")
+            expect(plan).to_contain_text("재개 직후 첫 갱신 시간도 포함합니다.")
         else:
             expect(plan).to_contain_text("요청이 없어 처음 조합을 유지했습니다.")
             expect(plan).to_contain_text("갱신 1~10회")

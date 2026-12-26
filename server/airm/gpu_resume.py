@@ -533,7 +533,14 @@ def combined(db: DB, previous: Record | None, current: Record, obs: Record | Non
         return None
     timed = old["timed_ms"] + new["timed_ms"]
     units = old["timed_units"] + new["timed_units"]
+    # Only update 1 is warmup. Show the cost of the resumed process's first
+    # update separately without removing it from the verified denominator.
+    first_ms = next(
+        ((end - start) / 1e6 for _, phase, start, end in new.get("edges", []) if phase == "update"),
+        None,
+    )
     return {
+        **({"resume_first_ms": first_ms} if first_ms is not None else {}),
         "source": obs["source"],
         "updates": new["updates"],
         "samples": new["samples"],

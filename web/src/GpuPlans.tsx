@@ -95,11 +95,21 @@ function AttemptRow({ w, a }: { w: Workspace; a: Attempt }) {
       )}
       {m.combined && (
         <p>
-          {source(m.combined.source)} · 연속 {m.combined.updates}회 갱신 · 총{" "}
-          {m.combined.tokens.toLocaleString("ko-KR")}토큰 · 첫 갱신 제외{" "}
-          {m.combined.timed_units.toLocaleString("ko-KR")}토큰 /{" "}
+          {source(m.combined.source)} · 두 실행 합산 · 연속 {m.combined.updates}
+          회 갱신 · 총 {m.combined.tokens.toLocaleString("ko-KR")}토큰 · 1회차만
+          제외 {m.combined.timed_units.toLocaleString("ko-KR")}토큰 /{" "}
           {duration(m.combined.timed_ms)} · {m.combined.throughput.toFixed(1)}{" "}
-          tokens/s
+          tokens/s. 재개 직후 첫 갱신 시간도 포함합니다.
+          {m.combined.resume_first_ms != null && (
+            <>
+              {" "}
+              재개 첫 갱신{" "}
+              {m.combined.resume_first_ms.toLocaleString("ko-KR", {
+                maximumFractionDigits: 2,
+              })}
+              ms
+            </>
+          )}
         </p>
       )}
       {m.quality === "invalid" && (
@@ -131,7 +141,8 @@ function AttemptRow({ w, a }: { w: Workspace; a: Attempt }) {
       </p>
       <small>
         {m.source ? source(m.source) : "미측정"} · {duration(m.duration_ms)} ·
-        피크 {memory(m.peak_b)} · {m.segments && "전체 구간 "}
+        피크 {memory(m.peak_b)} ·{" "}
+        {a.purpose === "resume" ? "재개 구간 " : m.segments && "전체 구간 "}
         {m.throughput != null
           ? m.throughput.toFixed(1) + " " + m.unit + "/s"
           : "처리량 미측정"}

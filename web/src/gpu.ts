@@ -526,6 +526,7 @@ export type Attempt = AttemptTag & {
       tokens: number;
       updates: number;
       timed_ms: number;
+      resume_first_ms?: number;
     } | null;
     failure?: Failure | null;
     pressure?: Pressure | null;

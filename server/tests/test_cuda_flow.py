@@ -176,6 +176,7 @@ def test_t17_t18_replay_to_collector_and_check_history(lab, monkeypatch, action)
     if action == "save":
         assert rows[1]["measurement"]["control"]["ack"]["after_update"] == 4
         assert rows[2]["measurement"]["combined"]["tokens"] == 1349
+        assert rows[2]["measurement"]["combined"]["resume_first_ms"] == 20
     if action == "shrink":
         assert rows[2]["measurement"]["control"]["ack"]["after_update"] == 1
         assert rows[2]["measurement"]["segments"][-1]["pair"] == [1, 16]
