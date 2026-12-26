@@ -231,6 +231,31 @@ def detail(key: str, api: Api, history: bool = False, project_id: str | None = N
     return api.read(lambda db, a: detail_row(db, api.store.root, key, history, project_id))
 
 
+def utf8_edge(data: bytes, position: int, *, forward: bool) -> int:
+    """Move a cut inside a valid character. Count malformed bytes individually."""
+    start = max(0, position - 3)
+    for char in data[start : position + 3].decode("utf-8", "surrogateescape"):
+        end = start + len(char.encode("utf-8", "surrogateescape"))
+        if start < position < end:
+            return end if forward else start
+        start = end
+    return position
+
+
+def log_slice(fd: int, size: int, start: int, limit: int) -> tuple[int, bytes]:
+    # A UTF-8 character spans at most four bytes. Read both boundaries from
+    # the same descriptor, capped at the size observed before a possible append.
+    stop = min(size, start + limit)
+    left, right = max(0, start - 3), min(size, stop + 3)
+    data = read_fd(fd, right - left, left, True)
+    require(len(data) == right - left, "file_changed", 409)
+    first = utf8_edge(data, start - left, forward=True)
+    last = utf8_edge(data, stop - left, forward=False)
+    if first >= last:  # Tiny byte budgets must still make progress.
+        return start, data[start - left : stop - left]
+    return left + first, data[first:last]
+
+
 @router.get("/runs/{key}/log")
 def logs(
     key: str,
@@ -261,7 +286,7 @@ def logs(
                 with beneath(root, stream) as fd:
                     size = os.fstat(fd).st_size
                     start = max(size - limit, 0) if offset is None else min(size, offset)
-                    value = read_fd(fd, limit, start, True)
+                    start, value = log_slice(fd, size, start, limit)
                     return {
                         **result,
                         "missing": False,

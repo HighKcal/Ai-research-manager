@@ -207,6 +207,79 @@ def test_pc_withdraw_cannot_release_reserved_or_unknown_run(lab, queue):
         lab.pc.post(f"/projects/{pid}/archive", version, code=409)
 
 
+@pytest.mark.parametrize("limit", [4, 5, 7, 16384])
+def test_utf8_log_pages_reassemble_in_both_directions(lab, queue, limit):
+    url, create = queue
+    (key,) = lab.pc.post(url, **create(1))["run_ids"]
+    folder = lab.store.root / "runs" / key
+    folder.mkdir(exist_ok=True)
+    sample = "측정🌱μ=둘\n"
+    text = "0" + sample * (2 * limit // len(sample.encode()) + 3) + "끝"
+    data = text.encode()
+    (folder / "stdout").write_bytes(data)
+    path = f"/runs/{key}/log?"
+
+    def read(client, offset=None, length=limit):
+        request = f"limit={length}"
+        if offset is not None:
+            request += f"&offset={offset}"
+        result = client.get(path + request)
+        start, end = result["offset"], result["next"]
+        assert 0 < end - start <= length
+        assert result["size"] == len(data)
+        assert result["text"].encode() == data[start:end]
+        return start, end, result["text"]
+
+    start, end, assembled = read(lab.phone)
+    assert end == len(data)
+    while start:
+        length = min(start, limit)
+        earlier, boundary, part = read(lab.phone, start - length, length)
+        assert boundary == start
+        assembled = part + assembled
+        start = earlier
+    assert assembled == text
+    assembled = ""
+    cursor = 0
+    while cursor < len(data):
+        begin, end, part = read(lab.pc, cursor)
+        assert begin == cursor
+        assembled += part
+        cursor = end
+    assert assembled == text and (folder / "stdout").read_bytes() == data
+
+
+def test_malformed_log_and_tiny_byte_requests_always_advance(lab, queue):
+    url, create = queue
+    (key,) = lab.pc.post(url, **create(1))["run_ids"]
+    folder = lab.store.root / "runs" / key
+    folder.mkdir(exist_ok=True)
+    data = b"a\x80\x81\xc0\xaf" + "끝".encode() + b"\xc2"
+    (folder / "stderr").write_bytes(data)
+    path = f"/runs/{key}/log?stream=stderr"
+    assert lab.pc.get(path)["text"] == data.decode("utf8", errors="replace")
+    for position in range(len(data)):
+        row = lab.pc.get(path + f"&offset={position}&limit=1")
+        assert (row["offset"], row["next"]) == (position, position + 1)
+    tail = lab.pc.get(path + "&offset=10000")
+    assert tail["offset"] == tail["next"] == len(data)
+    assert tail["text"] == "" and tail["truncated"]
+
+
+def test_log_page_respects_size_observed_before_append_and_rejects_shrink(tmp_path):
+    from airm.experiments import log_slice
+
+    data = "이미 수집한 부분".encode()
+    with (tmp_path / "stdout").open("w+b", buffering=0) as f:
+        f.write(data)
+        size = f.tell()
+        f.write(b"later")
+        assert log_slice(f.fileno(), size, 0, 65536) == (0, data)
+        f.truncate(1)
+        with pytest.raises(Problem, match="file_changed"):
+            log_slice(f.fileno(), size, 0, 65536)
+
+
 def test_pc_argument_text_survives_browser_number_roundtrip(lab):
     from airm.catalog import Specification, register_root
 
