@@ -8,6 +8,7 @@ import {
   literalText,
   limits,
   missingArguments,
+  parameterChoices,
   removeCondition,
   resourceSummary,
   runVram,
@@ -57,6 +58,20 @@ it("uses the registered argv independent of the native option label", () => {
   );
 });
 
+it("preserves the typed values of the preset learning-rate controls", () => {
+  const lr = ["0.01", "0.05"];
+  for (const training of ["cpu", "cuda"] as const) {
+    const preset = {
+      ...p,
+      spec: { ...p.spec, training, parameters: { lr } },
+      arguments: { lr },
+    };
+    const [select] = parameterChoices(preset);
+    expect(select.values).toEqual(['"0.01"', '"0.05"']);
+    expect(lr.map((rate) => argumentText(preset, "lr", rate))).toEqual(lr);
+  }
+});
+
 it("allows a research seed and literal argv without imposing a demo limit", () => {
   const f = {
     arguments: ["--scale={scale}", "{depth}", "{note}", "{seed}", "$HOME", ""],
@@ -87,6 +102,13 @@ it("allows a research seed and literal argv without imposing a demo limit", () =
       },
     },
   } as Project;
+  const modes = ["train", "probe", "a b", "a\nb"];
+  const [control] = parameterChoices({
+    ...project,
+    spec: { ...project.spec, parameters: { mode: modes } },
+    arguments: { mode: modes },
+  });
+  expect(control.values).toEqual(modes);
   const row = initialCondition(project, "v", 1);
   expect(row.device).toBe("gpu");
   expect(row.research?.exclusive).toBe(false);

@@ -60,6 +60,18 @@ export function argumentText(p: Project, key: string, value: number | string) {
   return p.arguments[key][p.spec.parameters[key].indexOf(value)];
 }
 
+export function parameterChoices(p: Project) {
+  return Object.entries(p.spec.parameters).map(([key, options]) => ({
+    key,
+    options,
+    // Built-in forms identify options by JSON value. User programs expose
+    // the registered argv instead. Neither depends on the rendered label.
+    values: p.spec.research
+      ? p.arguments[key]
+      : options.map((value) => JSON.stringify(value)),
+  }));
+}
+
 export function commandPreview(p: Project, c: Condition) {
   if (c.research) {
     const values = new Map<string, string>([["seed", String(c.seed)]]);

@@ -9,12 +9,12 @@ import type {
 } from "./types";
 import { Title, short, time } from "./ui";
 import {
-  argumentText,
   initialCondition,
   commandPreview,
   limits,
   literalText,
   missingArguments,
+  parameterChoices,
   sharingText,
   removeCondition,
 } from "./conditions";
@@ -249,6 +249,7 @@ function ResearchFields({
 export function BatchEditor({ w, done }: { w: Workspace; done: () => void }) {
   const p = w.snap.project!;
   const spec = p.spec;
+  const selectors = parameterChoices(p);
   const revisions = w.snap.revisions!;
   const pair = spec.training === "cuda";
   const research = spec.research;
@@ -509,15 +510,15 @@ export function BatchEditor({ w, done }: { w: Workspace; done: () => void }) {
                 )}
               </select>
             </label>
-            {Object.entries(spec.parameters).map(([k, v]) => (
+            {selectors.map(({ key: k, options, values }) => (
               <label key={k}>
                 {k}
                 <select
                   disabled={pair}
                   aria-label={k}
-                  value={argumentText(p, k, r.parameters[k])}
+                  value={values[options.indexOf(r.parameters[k])]}
                   onChange={(e) => {
-                    const selected = v[e.currentTarget.selectedIndex];
+                    const selected = options[e.currentTarget.selectedIndex];
                     if (selected === undefined) return;
                     update(i, {
                       ...(spec.training &&
@@ -528,11 +529,8 @@ export function BatchEditor({ w, done }: { w: Workspace; done: () => void }) {
                     });
                   }}
                 >
-                  {v.map((option, index) => (
-                    <option
-                      key={p.arguments[k][index]}
-                      value={p.arguments[k][index]}
-                    >
+                  {options.map((option, index) => (
+                    <option key={values[index]} value={values[index]}>
                       {typeof option === "number"
                         ? p.arguments[k][index]
                         : literalText(option)}
