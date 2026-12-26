@@ -79,7 +79,9 @@ export function changedRange(before: string, after: string) {
   return { before: segments(a, left), after: segments(b, right), rangeOnly };
 }
 
-export function completeFiles(r: Review) {
+export function completeFiles(
+  r: Pick<Review, "kind" | "can_accept" | "target">,
+) {
   const t = r.target,
     files = t?.files;
   if (

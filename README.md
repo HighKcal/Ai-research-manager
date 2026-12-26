@@ -13,7 +13,11 @@ Ubuntu PC 한 대에서 작업 요청, 실험, 논문 근거를 함께 관리한
 
 ## 1. 준비와 설치
 
-확인한 환경은 Ubuntu 26.04.1 LTS x86_64, Python 3.14.4, Python에 연결된 SQLite 3.46.1, uv 0.14.0, Node 26.15.1, npm 11.21.3이다. GPU 점유는 AIRM 기동, 대화와 독립적인 CPU 작업을 막지 않는다. 실험에는 로그인한 사용자 계정의 systemd 259, cgroup v2, Bubblewrap 0.11.1과 사용 가능한 사용자 네임스페이스가 필요하다. 고정 런타임은 `/usr/bin/python3.14`와 Ubuntu 표준 라이브러리다. Git 이력은 `/usr/bin/git`, 통합 검사는 `/usr/bin/google-chrome`을 사용한다. 이 도구와 OS 설정은 설치 명령이 변경하지 않는다.
+**[Ubuntu PC 설치본](docs/REMOTE_BUILD.md#ubuntu-pc-설치본)**은 Python 3.14 환경에서 오프라인으로 설치할 수 있다. 설치 전에는 별도로 확인한 SHA-256과 내려받은 파일을 대조한다. 기존 관리 계정과 자료 경로를 유지하려면 [판본 교체](docs/REMOTE_BUILD.md#설치한-pc-업데이트)를 따른다. PC 화면은 원격 서비스 없이 사용할 수 있다.
+
+원격 사용에는 운영자가 준비한 [전용 서비스](docs/REMOTE_BUILD.md#개인-서비스-준비)가 필요하다. **PC 관리 → 내 iPhone 연결**에서 읽기를 허용할 프로젝트를 선택하고 QR을 발급한다. [기기 연결과 다시 열기](docs/REMOTE_BUILD.md#일반-사용)에서 홈 화면 추가, 패스키 생성, PC 확인과 로그인을 순서대로 진행한다.
+
+다음은 소스에서 개발·실험하는 절차다. 확인한 환경은 Ubuntu 26.04.1 LTS x86_64, Python 3.14.4, Python에 연결된 SQLite 3.46.1, uv 0.14.0, Node 26.15.1, npm 11.21.3이다. GPU 점유는 AIRM 기동, 대화와 독립적인 CPU 작업을 막지 않는다. 실험에는 로그인한 사용자 계정의 systemd 259, cgroup v2, Bubblewrap 0.11.1과 사용 가능한 사용자 네임스페이스가 필요하다. 고정 런타임은 `/usr/bin/python3.14`와 Ubuntu 표준 라이브러리다. Git 이력은 `/usr/bin/git`, 통합 검사는 `/usr/bin/google-chrome`을 사용한다. 이 도구와 OS 설정은 설치 명령이 변경하지 않는다.
 
 저장소 루트에서 서버·웹·학습 환경의 세 잠금 파일로 설치한다. 처음에는 패키지 저장소 접근이 필요하다. CPU 학습 환경은 §7 전체 검사와 §8에서 사용한다. GPU 드라이버를 설치하지 않는다. 웹은 FastAPI가 같은 출처에서 제공한다.
 
@@ -22,6 +26,8 @@ Ubuntu PC 한 대에서 작업 요청, 실험, 논문 근거를 함께 관리한
 (cd configs/training && uv sync --locked --no-dev --extra cpu --link-mode copy --python /usr/bin/python3.14)
 (cd web && npm ci --no-audit --no-fund && npm run build)
 ```
+
+이 브랜치의 원격 접속 2.0은 기본 꺼짐이다. 원격 서비스와 §7의 전체 검사에는 [Noise 네이티브 모듈·WASM과 중계 빌드](docs/REMOTE_BUILD.md)가 더 필요하다. 기존 [사설 접속](#10-사설-접속과-알림)의 iPhone 결과와 [새 원격 경로의 검증 기록](docs/VALIDATION.md#원격-접속-20--n0)을 구분한다.
 
 ## 2. 처음 한 번만 할 설정
 
@@ -191,11 +197,12 @@ PC가 읽고 실행해도 되는 프로젝트와 환경만 등록한다. 저장�
 
 일반 작업자와 다른 사본의 통합 검사가 없는 시간에 실행한다. 설치판을 호출하지 않는 격리 회귀는 §9의 네임스페이스를 만들 수 있는 개발 터미널에서 실행한다. §5에서 남은 감독 서비스도 먼저 확인한다. 이 버전의 `tests/`는 같은 Ubuntu 사용자의 다른 통합 검사 묶음이 끝날 때까지 최대 10분 기다린다. 이 잠금은 검사 전용이다. §8에서 장치 없이 등록하는 `--check-in`도 같은 순서를 기다린다. 실제 GPU 도우미는 검사 중 자동으로 시작하지 않으며 충돌 시 즉시 중단한다. 이전 사본의 검사·일반 작업자와 실행 서비스는 따로 중지 여부를 확인한다. 같은 OS 사용자의 작업자는 자료 경로가 달라도 한 개만 허용한다. `already_running`, `worker exited` 또는 `other AIRM service`가 나오면 원래 작업자가 자기 실행을 수습할 때까지 기다린다. `active/exited`도 다른 사본에서 지우지 않는다. 서비스가 남으면 해당 자료의 소유자가 대기열과 승인 범위를 확인한 뒤 원래 자료 경로에서 §5의 복구 절차를 따른다.
 
-저장소 루트에서 다음을 실행한다. 서버 검사는 격리 사본과 모의 stdio를 사용한다. 통합 검사는 루프백 서버, 임시 사용자 서비스, 실제 짧은 CPU 작업과 새 Chrome 프로필을 사용한다. 실제 계정, GPU 실행, 실기기와 외부 전송은 포함하지 않는다.
+§1과 [원격 모듈 설치·검사](docs/REMOTE_BUILD.md)를 마친 뒤 저장소 루트에서 다음을 실행한다. 서버 검사는 격리 사본과 모의 stdio를 사용한다. 통합 검사는 루프백 서버, 임시 사용자 서비스, 실제 짧은 CPU 작업과 새 Chrome 프로필을 사용한다. 실제 계정, GPU 실행, 실기기와 외부 전송은 포함하지 않는다.
 
 ```sh
 export AIRM_CHECK="$(mktemp -d /tmp/airm.XXXXXXXX)"
-(cd web && npx --no-install prettier --check src tests scripts && npm run test && npm run typecheck && npm run build)
+(cd web/relay && npm run typecheck && npm test)
+(cd web && npx --no-install prettier --check src tests scripts relay/src relay/tests && npm run test && npm run typecheck && npm run build)
 (cd server && uv run --locked pytest tests -q --basetemp="$AIRM_CHECK/server" && uv run --locked pyright)
 (cd server && uv run --locked ruff check airm tests ../tests ../configs)
 (cd server && uv run --locked ruff format --check airm tests ../tests ../configs)

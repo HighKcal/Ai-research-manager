@@ -1,6 +1,12 @@
 import type { Read, Route } from "./types";
 
 const labels: Record<string, string> = {
+  remote_disabled: "PC에서 원격 서비스를 준비하세요.",
+  remote_unavailable: "PC 연결과 정적 앱을 확인한 뒤 다시 시도하세요.",
+  already_paired: "기존 iPhone을 철회한 뒤 연결하세요.",
+  pair_not_ready: "iPhone의 패스키와 저장 확인을 기다리세요.",
+  pair_expired: "초대가 만료됐습니다. 새 QR을 발급하세요.",
+  release_changed: "정적 앱과 PC의 배포 버전이 다릅니다.",
   source_scope: "이 대화에서 선택할 수 있는 코드 파일을 확인하세요.",
   source_changed: "선택한 파일이 달라졌습니다. 사본을 다시 확인하세요.",
   source_too_large:

@@ -8,6 +8,7 @@ from fastapi import APIRouter
 from pydantic import Field
 
 from .access import Api, Id, Withdrawal, Write
+from .access import Business as SharedApi
 from .catalog import project
 from .common import Problem, Record, digest, encode, now, require, uid
 from .db import DB, all_rows, event, expect, one
@@ -204,8 +205,15 @@ def interrupt(db: DB, t: Record, reason: str, actor: Record | None = None) -> Re
     return result
 
 
-def revoke_unattempted(db: DB, device: str):
-    for row in all_rows(db, "SELECT * FROM intents WHERE device_id=? AND state='queued'", device):
+def revoke_unattempted(db: DB, device: str, *, project_id: str | None = None):
+    for row in all_rows(
+        db,
+        "SELECT * FROM intents WHERE device_id=? AND state='queued' "
+        "AND (? IS NULL OR project_id=?)",
+        device,
+        project_id,
+        project_id,
+    ):
         action = row["action"]
         c = conversation(db, row["conversation_id"])
         if action == "begin":
@@ -223,7 +231,12 @@ def revoke_unattempted(db: DB, device: str):
             elif action == "interrupt":
                 intent(db, c, "interrupt", None, task(db, row["task_id"]))
     for row in all_rows(
-        db, "SELECT * FROM requests WHERE decision_by=? AND delivery='none'", device
+        db,
+        "SELECT * FROM requests WHERE decision_by=? AND delivery='none' "
+        "AND (? IS NULL OR project_id=?)",
+        device,
+        project_id,
+        project_id,
     ):
         current = one(db, "SELECT * FROM requests WHERE request_id=?", row["request_id"])
         invalidate(db, current, "device_revoked")
@@ -341,66 +354,70 @@ def trial_action(account: str, actor: Record) -> bool:
 @router.post("/projects/{key}/conversations")
 def create_conversation(key: str, body: Open, api: Api):
     def commit(db: DB, a: Record):
-        p = project(db, key)
-        expect(p, body.version)
-        account = "simulation"
-        if body.mode == "codex":
-            from .worker import worker_status
-
-            grant = load_permit(api.store)
-            grant.check(db)
-            require(
-                grant.key == body.permit == worker_status(api.store)[1]
-                and grant.project_id == key
-                and (not api.boundary.private or not grant.trial)
-                and grant.revision_id == body.revision_id,
-                "codex_not_allowed",
-                403,
-            )
-            status = grant.status(db)
-            trial_action(grant.key, a)
-            require(min(status["remaining"], status["requests_left"]) > 0, "codex_limit", 409)
-            account = grant.key
-        else:
-            require(body.permit is None and p["spec"]["simulation"], "simulation_disabled", 403)
-        require(p["scope_hash"] == body.scope_hash, "scope_changed", 409)
-        one(
-            db,
-            "SELECT 1 FROM revisions WHERE project_id=? AND revision_id=?",
-            key,
-            body.revision_id,
-        )
-        require(
-            not db.execute("SELECT 1 FROM conversations WHERE state!='closed'").fetchone(),
-            "active_work",
-            409,
-        )
-        cid = uid()
-        cwd = "/work" + ("/" + p["spec"]["cwd"] if p["spec"]["cwd"] != "." else "")
-        c = one(
-            db,
-            "INSERT INTO conversations(conversation_id,project_id,revision_id,title,state,account,"
-            "cwd,scope_hash,created_at) VALUES(?,?,?,?,'opening',?,?,?,?) RETURNING *",
-            cid,
-            key,
-            body.revision_id,
-            body.title,
-            account,
-            cwd,
-            body.scope_hash,
-            now(),
-        )
-        intent(db, c, "open", a)
-        db.execute("UPDATE projects SET version=version+1 WHERE project_id=?", (key,))
-        event(db, "project", key, body.version + 1, key)
-        event(db, "conversation", cid, 1, key)
-        return receipt("conversation", c)
+        return open_conversation(key, body, api, db, a)
 
     return api.write(body, commit, status=202)
 
 
+def open_conversation(key: str, body: Open, api: SharedApi, db: DB, a: Record) -> Record:
+    p = project(db, key)
+    expect(p, body.version)
+    account = "simulation"
+    if body.mode == "codex":
+        from .worker import worker_status
+
+        grant = load_permit(api.store)
+        grant.check(db)
+        require(
+            grant.key == body.permit == worker_status(api.store)[1]
+            and grant.project_id == key
+            and (not api.boundary.mobile or not grant.trial)
+            and grant.revision_id == body.revision_id,
+            "codex_not_allowed",
+            403,
+        )
+        status = grant.status(db)
+        trial_action(grant.key, a)
+        require(min(status["remaining"], status["requests_left"]) > 0, "codex_limit", 409)
+        account = grant.key
+    else:
+        require(body.permit is None and p["spec"]["simulation"], "simulation_disabled", 403)
+    require(p["scope_hash"] == body.scope_hash, "scope_changed", 409)
+    one(
+        db,
+        "SELECT 1 FROM revisions WHERE project_id=? AND revision_id=?",
+        key,
+        body.revision_id,
+    )
+    require(
+        not db.execute("SELECT 1 FROM conversations WHERE state!='closed'").fetchone(),
+        "active_work",
+        409,
+    )
+    cid = uid()
+    cwd = "/work" + ("/" + p["spec"]["cwd"] if p["spec"]["cwd"] != "." else "")
+    c = one(
+        db,
+        "INSERT INTO conversations(conversation_id,project_id,revision_id,title,state,account,"
+        "cwd,scope_hash,created_at) VALUES(?,?,?,?,'opening',?,?,?,?) RETURNING *",
+        cid,
+        key,
+        body.revision_id,
+        body.title,
+        account,
+        cwd,
+        body.scope_hash,
+        now(),
+    )
+    intent(db, c, "open", a)
+    db.execute("UPDATE projects SET version=version+1 WHERE project_id=?", (key,))
+    event(db, "project", key, body.version + 1, key)
+    event(db, "conversation", cid, 1, key)
+    return receipt("conversation", c)
+
+
 @router.post("/conversations/{key}/close")
-def close_conversation(key: str, body: End, api: Api):
+def close_conversation(key: str, body: End, api: SharedApi):
     def commit(db: DB, a: Record):
         c = conversation(db, key)
         require(body.project_id == c["project_id"], "not_found", 404)
@@ -409,7 +426,7 @@ def close_conversation(key: str, body: End, api: Api):
         expect(c, body.version)
         require(c["state"] in ("idle", "blocked"), "active_work", 409)
         if c["state"] == "blocked":
-            require(a["role"] == "admin" and not api.boundary.private, "admin_only", 403)
+            require(a["role"] == "admin" and api.boundary.mode == "loopback", "admin_only", 403)
         c = change(db, "conversation", c, state="closing")
         intent(db, c, "close", a)
         return receipt("conversation", c)
@@ -420,55 +437,59 @@ def close_conversation(key: str, body: End, api: Api):
 @router.post("/conversations/{key}/tasks")
 def create_task(key: str, body: Begin, api: Api):
     def commit(db: DB, a: Record):
-        c = conversation(db, key)
-        require(c["project_id"] == body.project_id, "not_found", 404)
-        p = project(db, body.project_id)
-        expect(c, body.version)
-        require(c["state"] == "idle" and c["thread_id"] and c["epoch"], "not_idle", 409)
-        require(not body.source_files or c["account"].startswith("codex-"), "source_scope", 403)
-        if c["account"] != "simulation":
-            if trial_action(c["account"], a):
-                require(body.text == TRIAL_REQUEST, "trial_instruction", 403)
-            grant = load_permit(api.store)
-            grant.check(db)
-            state = grant.status(db)
-            require(
-                grant.key == c["account"] and not (api.boundary.private and grant.trial),
-                "codex_not_allowed",
-                403,
-            )
-            require(min(state["remaining"], state["requests_left"]) > 0, "codex_limit", 409)
-            require(
-                not grant.trial
-                or not db.execute("SELECT 1 FROM tasks WHERE conversation_id=?", (key,)).fetchone(),
-                "new_trial_required",
-                409,
-            )
-        outgoing = source_message(
-            api.store.root / "work" / key,
-            c["thread_id"],
-            body.text,
-            p["spec"]["files"],
-            c["last_files"],
-            body.source_files,
-        )
-        tid = uid()
-        t = one(
-            db,
-            "INSERT INTO tasks(task_id,project_id,conversation_id,state,instruction,created_at) "
-            "VALUES(?,?,?,'queued',?,?) RETURNING *",
-            tid,
-            c["project_id"],
-            key,
-            body.text,
-            now(),
-        )
-        change(db, "conversation", c, state="active")
-        intent(db, c, "begin", a, t, outgoing)
-        event(db, "task", tid, 1, c["project_id"])
-        return receipt("task", t)
+        return begin_task(key, body, api, db, a)
 
     return api.write(body, commit, status=202)
+
+
+def begin_task(key: str, body: Begin, api: SharedApi, db: DB, a: Record) -> Record:
+    c = conversation(db, key)
+    require(c["project_id"] == body.project_id, "not_found", 404)
+    p = project(db, body.project_id)
+    expect(c, body.version)
+    require(c["state"] == "idle" and c["thread_id"] and c["epoch"], "not_idle", 409)
+    require(not body.source_files or c["account"].startswith("codex-"), "source_scope", 403)
+    if c["account"] != "simulation":
+        if trial_action(c["account"], a):
+            require(body.text == TRIAL_REQUEST, "trial_instruction", 403)
+        grant = load_permit(api.store)
+        grant.check(db)
+        state = grant.status(db)
+        require(
+            grant.key == c["account"] and not (api.boundary.mobile and grant.trial),
+            "codex_not_allowed",
+            403,
+        )
+        require(min(state["remaining"], state["requests_left"]) > 0, "codex_limit", 409)
+        require(
+            not grant.trial
+            or not db.execute("SELECT 1 FROM tasks WHERE conversation_id=?", (key,)).fetchone(),
+            "new_trial_required",
+            409,
+        )
+    outgoing = source_message(
+        api.store.root / "work" / key,
+        c["thread_id"],
+        body.text,
+        p["spec"]["files"],
+        c["last_files"],
+        body.source_files,
+    )
+    tid = uid()
+    t = one(
+        db,
+        "INSERT INTO tasks(task_id,project_id,conversation_id,state,instruction,created_at) "
+        "VALUES(?,?,?,'queued',?,?) RETURNING *",
+        tid,
+        c["project_id"],
+        key,
+        body.text,
+        now(),
+    )
+    change(db, "conversation", c, state="active")
+    intent(db, c, "begin", a, t, outgoing)
+    event(db, "task", tid, 1, c["project_id"])
+    return receipt("task", t)
 
 
 def control_task(db: DB, key: str, body: Scoped | End) -> Record:
@@ -484,7 +505,7 @@ def control_task(db: DB, key: str, body: Scoped | End) -> Record:
 
 
 @router.post("/tasks/{key}/steer")
-def steer(key: str, body: Instruction, api: Api):
+def steer(key: str, body: Instruction, api: SharedApi):
     def commit(db: DB, a: Record):
         t = control_task(db, key, body)
         c = conversation(db, t["conversation_id"])
@@ -513,7 +534,7 @@ def steer(key: str, body: Instruction, api: Api):
 
 
 @router.post("/tasks/{key}/interrupt")
-def stop(key: str, body: End, api: Api):
+def stop(key: str, body: End, api: SharedApi):
     def commit(db: DB, a: Record):
         t = control_task(db, key, body)
         trial_action(conversation(db, t["conversation_id"])["account"], a)
@@ -529,7 +550,9 @@ def expired(row: Record) -> bool:
     )
 
 
-def decide(db: DB, actor: Record, key: str, body: Decision | Answer) -> Record:
+def check_decision(
+    db: DB, actor: Record, key: str, body: Decision | Answer
+) -> tuple[Record, Record, str, bool]:
     r = latest_request(db, key)
     require(r["project_id"] == body.project_id and r["task_id"] == body.task_id, "not_found", 404)
     require(not expired(r), "expired", 410)
@@ -555,6 +578,11 @@ def decide(db: DB, actor: Record, key: str, body: Decision | Answer) -> Record:
     else:
         reply = response(r, "answer", body.answers)
         state = "answered"
+    return r, reply, state, cut
+
+
+def decide(db: DB, actor: Record, key: str, body: Decision | Answer) -> Record:
+    r, reply, state, cut = check_decision(db, actor, key, body)
     updated = change(
         db,
         "request",
@@ -570,7 +598,7 @@ def decide(db: DB, actor: Record, key: str, body: Decision | Answer) -> Record:
 
 
 @router.post("/requests/{key}/decisions")
-def decision(key: str, body: Decision, api: Api):
+def decision(key: str, body: Decision, api: SharedApi):
     def prepare(db: DB, a: Record):
         r = latest_request(db, key)
         require(
@@ -593,7 +621,7 @@ def decision(key: str, body: Decision, api: Api):
 
 
 @router.post("/questions/{key}/answer")
-def answer(key: str, body: Answer, api: Api):
+def answer(key: str, body: Answer, api: SharedApi):
     return api.write(body, lambda db, a: decide(db, a, key, body))
 
 

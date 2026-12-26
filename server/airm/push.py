@@ -1,4 +1,4 @@
-"""Apple Web Push transport. Requires explicit opt-in on the private socket.
+"""Apple Web Push transport. Requires the operator's explicit opt-in on a mobile boundary.
 
 The caller must provide its VAPID signer and separately enable delivery. Tests supply
 a local recipient and intercept the transport without contacting a DNS or push service.

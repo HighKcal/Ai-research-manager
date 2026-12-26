@@ -3,6 +3,8 @@
 import base64
 import hashlib
 import http.client
+import ipaddress
+import json
 import os
 import select
 import socket
@@ -28,7 +30,27 @@ from tests.private_service import ORIGIN
 HOST = urlsplit(ORIGIN).netloc
 
 
-def temporary_identity(root):
+def require_delivery_network():
+    """Only a new namespace, loopback and an unconnected dummy for navigator.onLine."""
+    if not __debug__ or not os.getuid() or socket.if_nameindex() != [(1, "lo"), (2, "airm-test")]:
+        raise RuntimeError("Use an isolated delivery test network")
+    info = json.loads(
+        subprocess.check_output(["/usr/sbin/ip", "-j", "-d", "link", "show", "airm-test"])
+    )
+    if info[0]["linkinfo"]["info_kind"] != "dummy":
+        raise RuntimeError("Only an unconnected dummy interface is allowed")
+
+
+def temporary_identity(root, *, loopback: bool = False, domains: tuple[str, ...] = ()):
+    names = (
+        [x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+        if loopback
+        else [x509.DNSName(HOST)]
+    )
+    if domains:
+        require_delivery_network()
+        assert loopback
+        names.extend(x509.DNSName(name) for name in domains)
     signer = ec.generate_private_key(ec.SECP256R1())
     now = datetime.now(UTC)
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, HOST)])
@@ -40,7 +62,7 @@ def temporary_identity(root):
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - timedelta(minutes=1))
         .not_valid_after(now + timedelta(hours=1))
-        .add_extension(x509.SubjectAlternativeName([x509.DNSName(HOST)]), critical=False)
+        .add_extension(x509.SubjectAlternativeName(names), critical=False)
         .sign(signer, hashes.SHA256())
     )
     atomic(root / "test.pem", cert.public_bytes(serialization.Encoding.PEM))

@@ -93,6 +93,47 @@ python3 -B tests/prepare_gpu_copy.py "$AIRM_GPU_EVIDENCE" "$CHECK_PARENT" --gpu-
 
 `unadjusted.sha256`은 옵션 없이 만든 사본의 `source.sha256`과 같다. 출력한 `gpu-test-streams.patch`는 모의 실행기 한 파일에 두 줄만 추가한다. 해시는 `637145e080f3b3eb5f045c89e7822233015814f8e3ef8075e7c6221bb9d18b0f`다. `patch --dry-run --fuzz=0 -p1`과 재적용 거부를 확인했다. 기존 기대값과 제품 코드는 양쪽이 같다. 조정 후 `server/`에서 `uv run --locked pytest tests/test_gpu_{queue,resume,online,consult,plans,planner}.py tests/test_archive.py -k 'archive or t21' -q` 82건 통과. 실제 통합 시 이 패치를 시험 코드에 반영해야 한다. GPU 원본이 변경되면 해당 모의 실행기의 파일 해시와 로그 생성을 다시 검토한다.
 
+## 원격 접속 2.0 · N0
+
+이 절은 [원격 접속 설계](REMOTE_ACCESS.md)의 로컬 검증 범위다. [재현 절차](REMOTE_BUILD.md)는 Ubuntu x86_64의 별도 홈, 합성 자료, 일회용 시험 인증서와 격리된 브라우저 프로필을 쓴다. 실제 기기·계정의 운영 이력은 포함하지 않는다.
+
+- **비용과 게시 경계** 정적 앱과 중계는 별도 출처다. 원격은 기본 꺼짐이며, 운영자가 [무료 조건](REMOTE_ACCESS.md#21-월-0원을-지키는-방법)과 배포 대상을 직접 확인한다. 모의 사업자 응답으로 요금제 불일치, 권한·한도 확인 실패와 일부 게시 뒤 중단을 검사한다. 실제 사용량이나 과금을 로컬 결과로 판단할 수 없다.
+- **N1 · 통신** [PC와 WASM](REMOTE_BUILD.md#pc와-브라우저의-noise-빌드)의 상호운용과 고정 출처, [루프백 중계](../web/relay/README.md)의 교체·단절·기한을 따로 검사한다. PC는 외향 연결만 연다. 중계의 전달 확인으로 업무 결과를 확정하지 않는다. 운영자가 배포하는 웹 코드와 단말 자체는 신뢰 경계에 포함된다.
+
+### N2 · 그린 QR에서 로그인까지
+
+[등록 검사](../tests/test_remote_pair.py)는 화면에 그린 QR과 Chrome의 가상 인증기를 사용한다. 설치 키·패스키 등록, PC의 기기 확인, 별도 패스키 로그인과 개별 동작 확인은 각각 독립된 단계다. 접속 전후의 권한은 [인증](../server/airm/remote/auth.py), [기기 등록과 철회](../server/airm/remote/registry.py)에서 대조한다. [016 이관](../server/tests/test_remote_migration.py)에서는 기존 기기를 보존하고 새 원격 자격을 만들지 않는다. 백업에서 로그인과 설치 자료를 제거한다.
+
+### N3 · 두 프로필의 연구 업무
+
+[PC와 모바일 업무 검사](../tests/test_remote_work.py)는 프로젝트별 읽기, 대화와 추가 지시, 실험 비교, 개인 메모와 논문 근거를 확인한다. [업무 입력](../server/airm/remote/actions.py)은 정해진 동작만 기존 트랜잭션으로 보낸다. [모바일 입력 검증](../server/tests/test_remote_plans.py)은 승인되지 않은 조건과 PC 전용 GPU 동작을 확인표 발급 전 및 실행 직전에 거부하는지 확인한다.
+
+### N4 · 확정 직전 경합과 철회
+
+[세션·정책 변경](../server/tests/test_remote_auth.py), [권한 대조](../server/tests/test_remote_actions.py), [목록과 개별 조회](../server/tests/test_remote_views.py)를 함께 검사한다. 세션이 끊기거나 범위가 축소되면 기존 확인표로 새 업무를 시작할 수 없어야 한다. 이미 실행한 작업은 같은 ID로 조회한다.
+
+### N4 · 두 브라우저에서 반대 결정
+
+[결정 경합 검사](../tests/test_remote_race.py)는 PC와 원격 화면의 도착 순서를 바꾼다. 원장의 유효 결정 한 건, 최대 한 번의 전달과 실제 사본의 효과를 따로 확인한다. 모의 Codex를 사용한다.
+
+### N4 · 응답 유실·오프라인·중계 중단
+
+[복귀 검사](../tests/test_remote_recovery.py)는 전송 도중 단절, 앱 교체, 숨김·복귀, 처리된 알림 다시 열기와 중계 중단을 다룬다. 입력과 확인표는 오프라인에서 보관하지 않는다. 미확정 쓰기는 식별자로 조회하고 자동으로 재제출하지 않는다. 기기 철회와 동작 종결이 겹쳐도 PC의 연구 실행 기록은 보존한다.
+
+### N5 · 좁은 홈 앱의 초대 인계와 취소
+
+[모바일 폭 검사](../tests/test_remote_entry.py)는 초대 힌트를 옮긴 경우와 옮기지 못한 경우, 재스캔·취소를 확인한다. Linux WebKit에서 가상으로 전달한 힌트와 실제 Safari의 홈 화면 추가 동작을 구분한다.
+
+### N5 · 오프라인 PC와 배포 절차
+
+- [PC 설치본 검사](REMOTE_BUILD.md#설치-파일-자체-검사)는 임시 홈에서 설치·기동·기존 로그인 재사용·업데이트·원복·중지와 자료 보존을 대조한다. [가상 네트워크와 Chrome 탭](../tests/manual_remote_lifecycle.py)은 호스트 설정을 건드리지 않고 검사한다.
+- [배포 모의 검사](../tests/manual_remote_delivery.py)는 외부 경로가 없는 네트워크 공간에서 서명된 정적 앱·로컬 중계와 모의 사업자 API를 조합한다. [허용과 철회](../server/tests/test_remote_push.py)에서 외부 발송은 모의한다. 배포, 알림, 실제 작업과 전송 동의는 각각 별도다.
+- 이전 로컬 부하 검사 중 비정상 종료 한 건의 직접 원인은 확정하지 못했다. [PC 연결](../server/airm/remote/service.py)에서 연결마다 TLS 입출력을 같은 이벤트 루프가 담당하도록 정리한 뒤 [반복 연결 검사](../tests/test_remote_link.py)를 회귀 목록에 포함했다.
+
+### N6 · 시험 회수 뒤 같은 주소에서 새로 등록
+
+[Chrome 시험](../tests/test_remote_install.py)은 이전 시험을 종료하고 같은 출처에 새 등록을 시작해 철회한 기기 권한이 복구되지 않는지 확인한다. [실기기 인수 절차](REMOTE_BUILD.md#iphone-실기기-인수)는 별도다. 가상 인증기·브라우저의 결과를 실제 iPhone이나 Apple 푸시 통과로 집계하지 않는다.
+
 ## S7 최종 회귀와 재현
 
 2026-12-25 KST, `develop`의 구현 기준 `74e066a`. Ubuntu 26.04.1 LTS x86_64, systemd 259, Bubblewrap 0.11.1, Python 3.14.4·SQLite 3.46.1, uv 0.14.0, FastAPI 0.168.4, Node 26.15.1·npm 11.21.3, React 19.3.1·Vite 8.4.6, Chrome 159.0.8154.112와 Playwright 1.66.1에서 확인했다. [요구별 대조](#요구별-대조)는 현재 판정이며 아래 과거 재현 사례의 수치와 합산하지 않는다.

@@ -10,11 +10,12 @@ from py_vapid import VapidException
 from pydantic import Field
 from pywebpush import WebPushException
 
-from .access import Api, Boundary, Write
+from .access import Api, Boundary, Business, Write
 from .catalog import Input, project
 from .common import Problem, Record, decode, digest, encode, now, require, uid
 from .db import DB, Store, all_rows, event, expect, one
 from .push import Prepare, validate
+from .remote.scope import recipient
 from .secrets import local_file
 
 router = APIRouter()
@@ -92,16 +93,17 @@ def disable(db: DB, device: str, reason: str, key: str | None = None):
 
 
 @router.post("/subscriptions")
-def subscribe(body: Subscribe, api: Api):
+def subscribe(body: Subscribe, api: Business):
     def commit(db: DB, a: Record):
         policy = api.boundary
         require(
-            policy.private
+            policy.mobile
+            and (policy.mode == "vpn" or recipient(db, a["device_id"], policy.origin))
             and policy.push_key
             and policy.push_key == body.application_key
             and a["role"] == "mobile"
             and a["standalone"]
-            and api.request.headers.getlist("x-airm-display") == ["standalone"]
+            and api.standalone
             and policy.enabled()
             and body.consent,
             "push_disabled",
@@ -144,13 +146,16 @@ def subscribe(body: Subscribe, api: Api):
 
 
 @router.post("/subscriptions/{key}/revoke")
-def revoke(key: str, body: Write, api: Api):
+def revoke(key: str, body: Write, api: Business):
     def commit(db: DB, a: Record):
         row = one(
             db,
             "SELECT * FROM subscriptions WHERE device_id=? AND subscription_id=?",
             a["device_id"],
             key,
+        )
+        require(
+            api.boundary.mode != "relay" or api.boundary.origin == row["origin"], "not_found", 404
         )
         expect(row, body.version)
         require(row["state"] == "active", "revoked", 410)
@@ -168,8 +173,12 @@ def revoke(key: str, body: Write, api: Api):
 def reserve(db: DB, request_id: str):
     for sub in all_rows(
         db,
-        "SELECT s.subscription_id,s.device_id FROM subscriptions s JOIN devices d USING(device_id) WHERE s.state='active' AND d.revoked_at IS NULL",
+        "SELECT s.subscription_id,s.device_id,s.origin,i.device_id AS remote FROM subscriptions s "
+        "JOIN devices d USING(device_id) LEFT JOIN remote_installations i USING(device_id) "
+        "WHERE s.state='active' AND d.revoked_at IS NULL",
     ):
+        if sub["remote"] and not recipient(db, sub["device_id"], sub["origin"], request_id):
+            continue
         db.execute(
             "INSERT INTO notices(notice_id,request_id,device_id,subscription_id,created_at) VALUES(?,?,?,?,?)",
             (uid(), request_id, sub["device_id"], sub["subscription_id"], now()),
@@ -199,15 +208,18 @@ def notice(key: str, api: Api):
     return api.read(read_only)
 
 
-def candidate(db: DB, key: str | None = None) -> Record | None:
+def candidate(db: DB, key: str | None = None, *, relay: bool = False) -> Record | None:
     return db.execute(
-        "SELECT n.notice_id,n.device_id,n.subscription_id,s.secret,s.key_hash,s.origin,"
+        "SELECT n.notice_id,n.request_id,n.device_id,n.subscription_id,s.secret,s.key_hash,s.origin,"
+        "EXISTS(SELECT 1 FROM remote_installations i WHERE i.device_id=n.device_id) AS remote,"
         "s.state AS subscription,d.revoked_at,r.project_id,r.state,r.expires_at,r.created_at,r.deadline_ns,"
         "r.closed_at,c.state AS conversation,t.state AS task,c.child_boot "
         "FROM notices n JOIN subscriptions s USING(device_id,subscription_id) JOIN devices d USING(device_id) "
         "JOIN requests r USING(request_id) JOIN tasks t USING(task_id,project_id) JOIN conversations c USING(conversation_id,project_id) "
-        "WHERE n.state='reserved' AND (? IS NULL OR n.notice_id=?) ORDER BY n.rowid LIMIT 1",
-        (key, key),
+        "WHERE n.state='reserved' AND (? IS NULL OR n.notice_id=?) "
+        "AND EXISTS(SELECT 1 FROM remote_installations m WHERE m.device_id=n.device_id)=? "
+        "ORDER BY n.rowid LIMIT 1",
+        (key, key, relay),
     ).fetchone()
 
 
@@ -216,7 +228,9 @@ def lifetime(db: DB, b: Boundary, row: Record) -> int:
 
     stamp = now()
     if (
-        not b.private
+        not b.mobile
+        or (b.mode == "relay") != bool(row["remote"])
+        or (b.mode == "relay" and not recipient(db, row["device_id"], b.origin, row["request_id"]))
         or not b.push_key
         or not b.enabled()
         or b.origin != row["origin"]
@@ -248,7 +262,7 @@ def dispatch(boundary: Boundary, prepare: Prepare) -> bool:
     """Prepare first, then make an irrevocable single claim. Crashed claims are never replayed."""
     store = boundary.store
     with store.tx() as db:
-        row = candidate(db)
+        row = candidate(db, relay=boundary.mode == "relay")
         if row is None:
             return False
         key = row["notice_id"]
@@ -272,7 +286,7 @@ def dispatch(boundary: Boundary, prepare: Prepare) -> bool:
             # Transport exceptions can contain endpoints and keys. Do not serialize them.
             send = None
     with store.tx(True) as db:
-        current = candidate(db, key)
+        current = candidate(db, key, relay=boundary.mode == "relay")
         if not current:
             return True
         ttl = lifetime(db, boundary, current)

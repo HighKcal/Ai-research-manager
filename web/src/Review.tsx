@@ -28,7 +28,7 @@ import {
   time,
 } from "./ui";
 
-function Diff({
+export function Diff({
   file,
   paths,
   wrap,

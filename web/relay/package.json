@@ -1,0 +1,19 @@
+{
+  "name": "airm-personal-room",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/room.ts --bundle --format=esm --target=es2023 --external:cloudflare:workers --outfile=dist/room.js",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test tests/*.node.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261223.1",
+    "esbuild": "0.28.2",
+    "miniflare": "5.20261217.1",
+    "typescript": "7.1.2",
+    "wrangler": "4.177.0",
+    "ws": "8.23.4"
+  }
+}
