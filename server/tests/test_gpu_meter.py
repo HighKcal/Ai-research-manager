@@ -30,10 +30,8 @@ def frames():
     return result
 
 
-def evidence(items):
-    from airm.gpu_meter import Trace
-
-    row = {
+def trial_row() -> Record:
+    return {
         "run_id": KEY,
         "plan_hash": "a" * 64,
         "started_ns": 1,
@@ -45,11 +43,20 @@ def evidence(items):
         "invocation": "call",
         "cgroup": "/test",
         "plan": {
+            "device": "gpu",
+            "min_vram_mib": 5120,
+            "research": {"sharing": "available", "vram_limit_mib": 3072, "memory_limit_mib": 6144},
             "gpu_uuid": UUID,
             "gpu": {"purpose": "probe", "level": "L2", "cuda_trial": "bounded-v1"},
         },
         "actual": {"device": {"driver": "pinned"}},
     }
+
+
+def evidence(items, row=None):
+    from airm.gpu_meter import Trace
+
+    row = row or trial_row()
     data = io.BytesIO(b"".join((encode(it) + "\n").encode() for it in items))
     result = gpu_profile.summarize(
         data,
@@ -69,6 +76,243 @@ def evidence(items):
     }
     gpu_reports.attach(row, result, report)
     return result
+
+
+def crossing(pending=None):
+    items = frames()
+    for item in items:
+        item["gpu"].update(
+            admission="available", nvml_ns=item["mono_ns"] + 1, scope_ns=item["mono_ns"] + 2
+        )
+    last = items[12]
+    last["errors"] = ["pid_scope"]
+    last["meter"]["ended_ns"] = 13 * TICK + 60
+    last["gpu"].update(
+        nvml_ns=13 * TICK + 51,
+        scope_ns=13 * TICK + 55,
+        lost_payload={"pid": "101", "bytes": pending},
+    )
+    return items
+
+
+@pytest.mark.parametrize("pending", [None, 0])
+def test_t03_t11_only_a_proven_post_exit_read_is_outside_cuda(tmp_path, pending):
+    from airm import gpu_meter, occupancy
+    from airm.common import digest
+
+    items = crossing(pending)
+    row = trial_row()
+    items[11]["gpu"].update(
+        run_vram_bytes={"101": 427 * MIB}, nvml_ns=12 * TICK + 1, scope_ns=12 * TICK + 2
+    )
+    items[11]["meter"]["member"] = True
+    last = items[12]
+    assert occupancy.guard(row["plan"], last) == "monitor_lost" and not gpu_meter.safe(last)
+    path = tmp_path / "resources.jsonl"
+    path.write_bytes(b"".join((encode(it) + "\n").encode() for it in items))
+    trace_hash = digest(path.read_bytes())
+    assert occupancy.evidence(row, tmp_path) == gpu_profile.trace_id(path.stat())
+    result = evidence(items)
+    scope = result["details"]["cuda_window"]
+    assert result["trace_hash"] == trace_hash == digest(path.read_bytes())
+    assert result["quality"] == "partial" and result["missing_count"] == 5
+    assert result["details"]["errors"] == {"pid_scope": 1}
+    assert result["run_peak_b"] == 427 * MIB
+    assert scope["quality"] == "complete" and scope["samples"] == 7
+    assert scope["peak_b"] == 350 * MIB and scope["post_exit_ns"] == last["gpu"]["nvml_ns"]
+    assert result["details"]["probe_status"] == "passed"
+    row["plan"]["gpu"].pop("cuda_trial")
+    with pytest.raises(Problem, match="cuda_evidence"):
+        occupancy.evidence(row, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "legacy",
+        "early",
+        "equal",
+        "scope",
+        "finish",
+        "pid",
+        "positive",
+        "boolean",
+        "malformed",
+        "counter",
+        "other",
+        "usage",
+        "edge",
+        "no_save",
+        "member",
+        "pending",
+        "temperature",
+        "free",
+        "stalled",
+        "following",
+        "exit",
+        "memory",
+        "device",
+        "missing_time",
+        "wrong_source",
+    ],
+)
+def test_t03_t11_ambiguous_exit_never_authorizes_cuda(tmp_path, case):
+    from airm import occupancy
+
+    items = crossing()
+    row = trial_row()
+    last = items[12]
+    g, m = last["gpu"], last["meter"]
+    match case:
+        case "legacy":
+            for k in ("nvml_ns", "scope_ns", "lost_payload"):
+                del g[k]
+        case "early":
+            g["nvml_ns"] = row["ended_ns"] - 1
+        case "equal":
+            g["nvml_ns"] = row["ended_ns"]
+        case "scope":
+            g["scope_ns"] = g["nvml_ns"] - 1
+        case "finish":
+            g["scope_ns"] = m["ended_ns"] + 1
+        case "pid":
+            g["lost_payload"]["pid"] = "102"
+        case "positive":
+            g["lost_payload"]["bytes"] = 1
+        case "boolean":
+            g["lost_payload"]["bytes"] = False
+        case "malformed":
+            del g["lost_payload"]["bytes"]
+        case "counter":
+            last["memory_events"]["oom"] = items[13]["memory_events"]["oom"] = 1
+        case "other":
+            last["errors"].append("external_compute")
+        case "usage":
+            g["run_vram_bytes"]["102"] = 7
+        case "edge":
+            m["edge"] = items[10]["meter"]["edge"]
+        case "no_save":
+            del items[10]["meter"]["edge"]
+        case "member":
+            m["member"] = True
+        case "pending":
+            m["unresolved_b"] = 7
+        case "temperature":
+            g["temperature_c"] = 80
+        case "free":
+            g["free_bytes"] = 999 * MIB
+        case "stalled":
+            m["ended_ns"] += gpu_profile.MAX_GAP_NS
+        case "following":
+            after = decode(encode(items[11]))
+            after["mono_ns"] = row["ended_ns"]
+            after["meter"]["ended_ns"] = after["mono_ns"] + 10
+            items.insert(13, after)
+        case "exit":
+            row["exit_code"] = 3
+        case "memory":
+            last["memory_bytes"] = 6145 * MIB
+        case "device":
+            g["driver"] = "other"
+        case "missing_time":
+            del g["nvml_ns"]
+        case "wrong_source":
+            g["source"] = "simulated"
+        case _:
+            raise AssertionError(case)
+    (tmp_path / "resources.jsonl").write_text("".join(encode(it) + "\n" for it in items))
+    with pytest.raises(Problem, match="cuda_evidence"):
+        occupancy.evidence(row, tmp_path)
+    details = evidence(items, row)["details"]
+    assert details["report"]["status"] == "unverified"
+    assert details["probe_status"] == ("failed" if case == "exit" else "unverified")
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["late", "straddle", "reversed", "start", "missing", "bool", "finish", "mixed", "older_first"],
+)
+def test_t03_t11_mistimed_pid_cannot_inflate_the_peak(tmp_path, case):
+    from airm import occupancy
+
+    items = crossing()
+    row = trial_row()
+    last = items[12]
+    last["errors"] = []
+    last["meter"]["member"] = True
+    g = last["gpu"]
+    del g["lost_payload"]
+    g["run_vram_bytes"] = {"101": 512 * MIB}
+    # A valid reading immediately before exit is still part of the service peak.
+    items[11]["meter"]["member"] = True
+    items[11]["gpu"]["run_vram_bytes"] = {"101": 427 * MIB}
+    if case not in ("late", "mixed"):
+        g.update(nvml_ns=13 * TICK + 10, scope_ns=13 * TICK + 20)
+        last["meter"]["ended_ns"] = 13 * TICK + 30
+    match case:
+        case "straddle":
+            last["meter"]["ended_ns"] = row["ended_ns"] + 1
+        case "reversed":
+            g["nvml_ns"] = g["scope_ns"] + 1
+        case "start":
+            g["nvml_ns"] = last["mono_ns"] - 1
+        case "missing":
+            del g["scope_ns"]
+        case "bool":
+            g["scope_ns"] = True
+        case "finish":
+            g["scope_ns"] = last["meter"]["ended_ns"] + 1
+        case "mixed" | "older_first":
+            target = g if case == "mixed" else items[0]["gpu"]
+            del target["nvml_ns"], target["scope_ns"]
+    (tmp_path / "resources.jsonl").write_text("".join(encode(it) + "\n" for it in items))
+    with pytest.raises(Problem, match="cuda_evidence"):
+        occupancy.evidence(row, tmp_path)
+    result = evidence(items)
+    assert result["quality"] == "invalid" and result["run_peak_b"] is None
+    assert result["details"]["report"]["status"] == "unverified"
+
+
+@pytest.mark.parametrize("pending", [None, 0, 8 * MIB, -1, "unreadable"])
+def test_t03_t11_measure_pid_query_separately_from_cgroup_lookup(monkeypatch, pending):
+    from pathlib import Path
+
+    from airm import devices, occupancy
+
+    row = trial_row()
+    clock = iter([10, 30])
+
+    def read(path):
+        if path.name == "cgroup.procs" and pending == "unreadable":
+            raise FileNotFoundError()
+        return {
+            "cpu.stat": "usage_usec 1",
+            "memory.current": "20",
+            "memory.peak": "30",
+            "memory.events": "oom 0\noom_kill 0",
+            "cgroup.procs": "333\n",
+        }[path.name]
+
+    gpu = frames()[0]["gpu"] | {"nvml_ns": 20, "graphics": [], "compute": {"101": pending}}
+
+    def read_gpu(plan, *, graphics, metered):
+        assert graphics and metered and plan == row["plan"]
+        return gpu
+
+    monkeypatch.setattr(devices, "probe", read_gpu)
+    monkeypatch.setattr(devices.time, "monotonic_ns", lambda: next(clock))
+    monkeypatch.setattr(Path, "read_text", read)
+    plan = row["plan"]
+    item = devices.sample(KEY, row["cgroup"], plan, occupancy.Admission(plan), payload="101")
+    assert item["mono_ns"] == 10 and gpu["nvml_ns"] == 20 and gpu["scope_ns"] == 30
+    if pending == 8 * MIB:
+        assert not item["errors"] and gpu["unresolved_b"] == pending
+    else:
+        assert item["errors"] == ["pid_scope"]
+    if pending in (None, 0):
+        assert gpu["lost_payload"] == {"pid": "101", "bytes": pending}
+    else:
+        assert "lost_payload" not in gpu
 
 
 def test_t02_t11_physical_scope_keeps_the_original_missing_samples():

@@ -103,7 +103,7 @@ def origin(row: Record) -> str:
     return source if source in ("measured", "simulated") else "unknown"
 
 
-def _amount(item: Record) -> int | None:
+def _amount(item: Record, end: int | None = None) -> int | None:
     """Validity shared by recent, whole-file and positive CUDA evidence paths."""
     number(item["at"], 2**53 - 1)
     for k in ("cpu_usec", "memory_bytes"):
@@ -133,13 +133,27 @@ def _amount(item: Record) -> int | None:
     require(size > 0, "invalid_device")
     if "used_bytes" in gpu:
         require(number(gpu["used_bytes"], size) + free <= size, "invalid_device")
-    return allocation(values, size)
+    amount = allocation(values, size)
+    if "nvml_ns" in gpu or "scope_ns" in gpu:
+        # An attributed reading needs both the NVML query and the final
+        # membership check inside the process lifetime. Old traces have neither clock.
+        nvml, scope = gpu.get("nvml_ns"), gpu.get("scope_ns")
+        finish = item["meter"]["ended_ns"]
+        require(
+            type(nvml) is int
+            and type(scope) is int
+            and type(finish) is int
+            and item["mono_ns"] <= nvml <= scope <= finish
+            and (amount is None or end is None or finish <= end),
+            "invalid_device",
+        )
+    return amount
 
 
 def check_sample(item: Record, row: Record, previous: int) -> int:
     """Missing legacy tags are distinct from an explicit ownership conflict."""
     try:
-        _amount(item)
+        _amount(item, row.get("ended_ns"))
     except Problem, KeyError, TypeError, ValueError, OverflowError:
         raise Problem(409, "cuda_evidence") from None
     gpu = item["gpu"]
@@ -239,7 +253,7 @@ def summarize(
                 require(gpu.get("source", source) == source, "mixed_source")
             absent = gpu["state"] in ("absent", "probe_error")
             require(gpu.get("uuid", uuid if absent else None) == uuid, "wrong_device")
-            amount = _amount(item)
+            amount = _amount(item, end)
             size = 0
             free = None
             if not absent:

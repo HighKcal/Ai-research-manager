@@ -19,7 +19,9 @@ def admission_state(has_compute: bool, free_bytes: int, minimum_mib: int) -> str
     return "idle" if free_bytes >= minimum_mib * 1024**2 else "insufficient_memory"
 
 
-def nvml_snapshot(target: str, minimum: int, *, graphics: bool = False) -> Record:
+def nvml_snapshot(
+    target: str, minimum: int, *, graphics: bool = False, metered: bool = False
+) -> Record:
     import pynvml as nv
 
     nv.nvmlInit()
@@ -36,6 +38,8 @@ def nvml_snapshot(target: str, minimum: int, *, graphics: bool = False) -> Recor
             return {"state": "absent", "uuid": target}
         require(len(found) == 1, "probe_error")
         h = found[0]
+        # This runs inside the probe subprocess, after startup and device discovery.
+        nvml_ns = time.monotonic_ns()
         memory: Any = nv.nvmlDeviceGetMemoryInfo(h)
         procs = nv.nvmlDeviceGetComputeRunningProcesses(h)
         require(
@@ -58,6 +62,8 @@ def nvml_snapshot(target: str, minimum: int, *, graphics: bool = False) -> Recor
             "compute": {str(p.pid): p.usedGpuMemory for p in procs},
         }
         require(len(result["compute"]) == len(procs), "probe_error")
+        if metered:
+            result["nvml_ns"] = nvml_ns
         if graphics:
             result["device_count"] = count
             result["graphics"] = [str(p.pid) for p in nv.nvmlDeviceGetGraphicsRunningProcesses(h)]
@@ -100,7 +106,7 @@ def validate_snapshot(result: Record, plan: Record):
     require(result["state"] == expected, "probe_error")
 
 
-def probe(plan: Record, *, graphics: bool = False) -> Record:
+def probe(plan: Record, *, graphics: bool = False, metered: bool = False) -> Record:
     if plan["device"] == "cpu":
         return {"state": "idle", "gpu": None}
     try:
@@ -113,6 +119,7 @@ def probe(plan: Record, *, graphics: bool = False) -> Record:
                 plan["gpu_uuid"],
                 str(plan["min_vram_mib"]),
                 *(["graphics"] if graphics else []),
+                *(["meter"] if metered else []),
             ],
             cwd=Path(__file__).resolve().parents[1],
             capture_output=True,
@@ -230,17 +237,16 @@ def sample(
                 result["memory_peak_bytes"] = int((top / "memory.peak").read_text())
             except OSError, ValueError, KeyError:
                 pass
-        gpu = (
-            probe(plan, graphics=True)
-            if (
-                payload is not None
-                or isinstance(trial, desktop.Trial)
-                or isinstance(trial, occupancy.Admission)
-                and not trial.available
-                and plan["research"]["sharing"] == "exclusive"
-            )
-            else probe(plan)
-        )
+        if payload is not None:
+            gpu = probe(plan, graphics=True, metered=True)
+        elif isinstance(trial, desktop.Trial) or (
+            isinstance(trial, occupancy.Admission)
+            and not trial.available
+            and plan["research"]["sharing"] == "exclusive"
+        ):
+            gpu = probe(plan, graphics=True)
+        else:
+            gpu = probe(plan)
         gpu["scope"] = "whole_device"
         if gpu["state"] in ("probe_error", "absent"):
             result["errors"].append(gpu["state"])
@@ -252,6 +258,8 @@ def sample(
         if payload and gpu.get("driver"):
             gpu.setdefault("source", "measured")
         try:
+            if payload and gpu.get("driver"):
+                gpu["scope_ns"] = time.monotonic_ns()
             ids = set((top / "cgroup.procs").read_text().splitlines())
             gpu["run_vram_bytes"] = {k: v for k, v in processes.items() if k in ids}
             if trial:
@@ -260,6 +268,8 @@ def sample(
                     pending = external.pop(payload)
                     if type(pending) is not int or not 0 < pending <= gpu["total_bytes"]:
                         result["errors"].append("pid_scope")
+                        if pending is None or (type(pending) is int and pending == 0):
+                            gpu["lost_payload"] = {"pid": payload, "bytes": pending}
                     else:
                         gpu["unresolved_b"] = pending
                 if payload and external.keys() - set(gpu.get("graphics", [])):
@@ -336,5 +346,12 @@ def require_gpu_scope(store: Store, row: Record, manifest: Record):
 
 if __name__ == "__main__":
     print(
-        encode(nvml_snapshot(sys.argv[1], int(sys.argv[2]), graphics=sys.argv[3:] == ["graphics"]))
+        encode(
+            nvml_snapshot(
+                sys.argv[1],
+                int(sys.argv[2]),
+                graphics=sys.argv[3:4] == ["graphics"],
+                metered=sys.argv[3:] == ["graphics", "meter"],
+            )
+        )
     )

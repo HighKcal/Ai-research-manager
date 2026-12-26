@@ -177,10 +177,12 @@ def evidence(row: Record, folder) -> tuple[int, int, int, int]:
     """Stream even a multi-day trace. A machine-wide utilization number is not attribution."""
     import os
 
+    from . import gpu_meter
     from .common import decode
     from .files import beneath, root_handle
-    from .gpu_profile import MAX_LINE, check_sample, trace_id
+    from .gpu_profile import MAX_LINE, allocation, check_sample, trace_id
 
+    meter = gpu_meter.Trace(row) if gpu_meter.active(row["plan"]) else None
     seen = False
     previous = 0
     try:
@@ -196,8 +198,16 @@ def evidence(row: Record, folder) -> tuple[int, int, int, int]:
                 stamp = check_sample(item, row, previous)
                 previous = stamp
                 if row["started_ns"] <= stamp <= row["ended_ns"]:
-                    require(guard(row["plan"], item) is None, "cuda_evidence")
                     gpu = item["gpu"]
+                    reason = guard(row["plan"], item)
+                    if meter:
+                        require(meter.post_exit_ns is None, "cuda_evidence")
+                        meter.feed(
+                            item, allocation(gpu.get("run_vram_bytes"), gpu.get("total_bytes"))
+                        )
+                        if reason == "monitor_lost" and meter.ok and meter.post_exit_ns is not None:
+                            continue
+                    require(reason is None, "cuda_evidence")
                     if gpu.get("state") in ("absent", "probe_error"):
                         continue
                     require(gpu["uuid"] == row["plan"]["gpu_uuid"], "cuda_evidence")
