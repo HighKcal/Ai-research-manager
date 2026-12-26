@@ -40,6 +40,7 @@ def test_t09_t22_t23_fixed_or_automatic_then_stop(lab, services, browser, monkey
         expect(page.locator(".gpu-plan > summary").filter(has_text=case)).to_contain_text(
             "추가 실행 중지"
         )
+        assert len([path for path in calls if path.endswith("/accept")]) == 1
         with lab.store.tx() as db:
             stored = db.execute("select * from gpu_plans where gpu_plan_id=?", (key,)).fetchone()
             assert stored["state"] == "stopped"

@@ -739,6 +739,77 @@ def test_t17_t21_t22_skip_unconfirmed_combined_speed(lab, services, browser, mon
         within_viewport(page)
 
 
+@pytest.mark.parametrize(
+    "case,cap", [("fixed", 1), ("automatic", 3), ("checkpoint", 3), ("save", 3), ("shrink", 3)]
+)
+def test_t17_t18_t22_t23_pc_grant_and_stop_without_worker(
+    lab, services, browser, monkeypatch, case, cap
+):
+    """Exercise the manual PC flow with a device double. Never issue a CUDA job."""
+    import shutil
+
+    import manual_cuda_plan as pc
+
+    from airm import devices, gpu_plans, research, units
+    from airm.catalog import register_root
+    from tests.test_gpu_planner import register_profile
+    from tests.test_gpu_plans import enable
+    from tests.test_gpu_transformer import DEVICE, UUID
+
+    root = lab.path / "masked"
+    root.mkdir()
+    shutil.copyfile(pc.EXAMPLE / "adapter.py", root / "adapter.py")
+    config, profile = pc.recipe(root, lab.path / "unused", UUID)
+    assert config.research is not None
+    config.research.venv = None
+    if case in {"checkpoint", "save", "shrink"}:
+        profile.update(level="L3", restart="checkpoint")
+        if case != "shrink":
+            profile.update(pairs=[[1, 16]])
+
+    environment = research.environment
+    monkeypatch.setattr(
+        research,
+        "environment",
+        lambda spec: environment(spec) | {"versions": {"torch": "2.16.0+cu132", "numpy": "2.5.5"}},
+    )
+    monkeypatch.setattr(units, "units", set)
+    monkeypatch.setattr(units, "start", lambda *a: pytest.fail("no services"))
+    monkeypatch.setattr(devices, "probe", lambda *a, **kw: DEVICE.copy())
+    pid = lab.pc.register(register_root(lab.store, config))
+    rid = lab.pc.revision(pid)
+    project = lab.pc.view(pid)["project"]
+    profile_id = register_profile(lab, project, {"revision_id": rid}, profile)["profile_id"]
+    enable(lab)
+    with TestClient(build(Boundary(lab.store, services.origin)), base_url=services.origin) as api:
+        page = pc.pc_session(browser, lab, services)
+        posts = []
+        intercept_gpu(page, services.origin, api, pid, posts)
+        key, card = pc.proposal(page, lab, (pid, rid, profile_id), case, None, cap, UUID)
+        assert posts.count(pc.API + f"/gpu-plans/{key}/accept") == 1
+        page.reload()
+        page.get_by_label("프로젝트 선택").select_option(pid)
+        pc.button(page, "실험").click()
+        card.locator(":scope > summary").click()
+        expect(card).to_contain_text("배정 준비")
+        expect(pc.button(card, "GPU 계획 수락")).to_have_count(0)
+        for width in (1280, 390, 375, 320):
+            page.set_viewport_size({"width": width, "height": 840})
+            visible_center(pc.button(card, "추가 실행 중지"))
+            within_viewport(page)
+        pc.button(card, "추가 실행 중지").click()
+        expect(card.locator(":scope > summary")).to_contain_text("추가 실행 중지")
+        assert posts.count(pc.API + f"/gpu-plans/{key}/accept") == 1
+        plan = lab.pc.get(f"/gpu-plans/{key}")
+        assert plan["state"] == "stopped" and plan["reason"] == "gpu_user_stop"
+        assert plan["issued"] == 0 and not plan["attempts"]
+        with lab.store.tx() as db:
+            assert not db.execute("select 1 from runs").fetchone()
+            assert not db.execute("select 1 from gpu_attempts").fetchone()
+            gpu_plans.check_records(db)
+        page.close()
+
+
 def test_t18_t22_separate_simulated_consent(lab, services, browser, monkeypatch):
     from tests.test_gpu_plans import enable
     from tests.test_gpu_resume import L3
