@@ -1,5 +1,6 @@
 """Real loopback HTTP, CLI, separate worker and copies. The stdio peer is offline."""
 
+import signal
 import socket
 import subprocess
 import sys
@@ -77,6 +78,43 @@ def decide_together(pc, phone, url, item, first=None):
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(submit, ("accept", "decline")))
     return results
+
+
+def test_late_ctrl_c_after_worker_shutdown(lab, services, monkeypatch):
+    from airm.worker import worker_status
+
+    # uv can forward the terminal's SIGINT after Python resets callable signal
+    # handlers. Deliver that second signal during teardown without a timing race.
+    program = """
+import os, signal
+from airm.__main__ import main
+
+class ForwardedInterrupt:
+    def __del__(self, kill=os.kill, pid=os.getpid(), sig=signal.SIGINT, write=os.write):
+        kill(pid, sig)
+        write(1, b'forwarded')
+
+main()
+at_shutdown = ForwardedInterrupt()
+"""
+
+    def spawn(*argv):
+        return subprocess.Popen(
+            [sys.executable, "-c", program, *argv],
+            cwd=SERVER,
+            env=services.env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+    monkeypatch.setattr(services, "spawn", spawn)
+    proc = services.start("worker")
+    proc.send_signal(signal.SIGINT)
+    stdout, stderr = proc.communicate(timeout=10)
+    assert worker_status(lab.store) == ("stopped", None)
+    assert proc.returncode == 0
+    assert (stdout, stderr) == (b"forwarded", b"")
 
 
 def test_cli_restart_and_opposite_replies(tmp_path):

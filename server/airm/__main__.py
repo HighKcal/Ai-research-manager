@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import signal
 import sqlite3
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -104,6 +105,9 @@ def main():
                 cuda_batch=options.cuda_batch,
                 user_service=options.user_service,
             )
+            # uv can forward Ctrl+C again after the whole group handled it.
+            # Keep that late signal from interrupting interpreter teardown.
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
         elif options.command.startswith("codex-") and options.command != "codex-check":
             from . import codex_account
 
