@@ -233,14 +233,14 @@ def test_t11_t23_inconsistent_transformer_observation_fails_closed(tmp_path, cpu
 class TransformerRig(Synthetic):
     """Mock the driver and worker around known CPU test vectors, never rewrite those runs."""
 
-    def __init__(self, lab, patch, examples, damage):
+    def __init__(self, lab, patch, examples, damage, policy=POLICY):
         self.patch = patch
         self.action = "transformer"
         self.clock = time.monotonic_ns()
         self.examples = examples
         self.corrupt = damage
         patch.setattr(queue, "example", example)
-        queue.Rig.__init__(self, lab, patch, policy=POLICY)
+        queue.Rig.__init__(self, lab, patch, policy=policy)
         self.device = DEVICE.copy()
         patch.setattr(
             gpu_meter, "preflight", lambda path, p: {"readings": [DEVICE.copy() for _ in range(5)]}
@@ -378,13 +378,20 @@ def test_t23_final_pc_readback_checks_every_export_and_the_sign_of_small_deltas(
         if key == "chosen" and error == "order":
             checked["input_hashes"].reverse()
         responses["/runs/" + key] = {
-            "gpu_summary": {"details": {"report": checked}},
+            "started_ns": 1,
+            "ended_ns": 1 + 10_000 * 10**6,
+            "gpu_summary": {
+                "quality": "complete",
+                "run_peak_b": micro * 1024,
+                "details": {"duration_ms": 10000, "report": checked},
+            },
             "metrics": row["plan"]["evaluation"] | {"value": model["loss"]},
         }
 
     a, b = [responses["/runs/" + k]["metrics"] for k in ("base", "chosen")]
     change = float(Decimal(str(b["value"])) - Decimal(str(a["value"])))
-    assert change < 0
+    if error == "sign":
+        change = -change if change else 1e-7
     responses["/compare?baseline_id=base&target_id=chosen&metric=cross_entropy"] = {
         "base": {"run_id": "base", "metrics": a},
         "target": {"run_id": "chosen", "baseline_id": "base", "metrics": b},
@@ -392,8 +399,17 @@ def test_t23_final_pc_readback_checks_every_export_and_the_sign_of_small_deltas(
         "comparability": "qualified",
         "reason": None,
         "unit": "nats",
-        "delta": -change if error == "sign" else change,
-        "direction": "worse" if error == "sign" else "improved",
+        "delta": change,
+        "direction": "worse" if change > 0 else "improved" if change < 0 else "equal",
+        "resource_delta": {
+            "unit": "tokens",
+            "run_peak_b": -24 * 1024,
+            "duration_ms": 0,
+            "throughput": responses["/runs/chosen"]["gpu_summary"]["details"]["report"][
+                "throughput"
+            ]
+            - responses["/runs/base"]["gpu_summary"]["details"]["report"]["throughput"],
+        },
     }
     monkeypatch.setattr(lab.pc, "get", responses.__getitem__)
     if error == "none":
@@ -404,3 +420,58 @@ def test_t23_final_pc_readback_checks_every_export_and_the_sign_of_small_deltas(
         assert error in ("sign", "weights", "order")
         with pytest.raises(Problem):
             quality(lab, "base", "chosen", transformer=True)
+
+
+def test_t08_t13_t23_fixed_and_selected_transformer_use_the_real_comparison_api(
+    lab, monkeypatch, cpu_runs
+):
+    from cuda_evidence import quality
+
+    policy = {"mode": "reproduce", "headroom_mib": 1536, "valid_for_s": 300}
+    rig = TransformerRig(lab, monkeypatch, cpu_runs, False, policy)
+    fixed = rig.run()
+    assert fixed["state"] == "completed" and fixed["issued"] == 1
+    baseline = fixed["attempts"][0]["run_id"]
+    p = lab.pc.view(rig.p["project_id"])["project"]
+    rig.d = queue.draft(
+        lab, p, rig.row | {"baseline": baseline, "name": "chosen"}, rig.profile, POLICY
+    )
+    rig.key = rig.d["gpu_plan_id"]
+    queue.decision(lab.pc, rig.d, code=202)
+    selected = rig.run()
+    assert selected["state"] == "completed" and selected["issued"] == 3
+    assert len(set(rig.starts)) == len(rig.starts) == 4 and not rig.services
+    target = selected["attempts"][-1]["run_id"]
+    for trial in selected["attempts"][:2]:
+        evidence = lab.pc.get(
+            f"/compare?baseline_id={baseline}&target_id={trial['run_id']}&metric=cross_entropy"
+        )
+        assert evidence["reason"] == "probe" and evidence["delta"] is None
+    quality(lab, baseline, target, transformer=True)
+    result = decode((lab.path / "comparison.json").read_bytes())
+    assert result["comparability"] == "qualified" and result["hypothesis"] == "unjudged"
+    left, right = [
+        decode((cpu_runs[m, "train"][0] / "model.json").read_bytes())["loss"] for m in (32, 8)
+    ]
+    assert abs(result["delta"]) < 1e-5
+    assert result["direction"] == (
+        "improved" if left > right else "worse" if left < right else "equal"
+    )
+    before, after = result["requested_vs_applied"]
+    assert (
+        before["applied"]
+        == before["requested"]
+        == after["requested"]
+        == {"mb": 32, "ga": 1, "phase": "train"}
+    )
+    assert after["applied"] == {"mb": 8, "ga": 4, "phase": "train"}
+    source = decode((cpu_runs[32, "train"][0] / "airm-report.json").read_bytes())
+    for side in (before, after):
+        c = side["controls"]
+        assert side["verified"] and c["successful_updates"] == 8
+        assert c["scheduler_steps"] == 0 and c["clip"] == "none" and c["token_count"] == 64512
+        assert c["order_hash"] == fingerprint(source["input_hashes"])
+        assert c["sample_hash"] == fingerprint([source["actual_config"]["training_hash"], 256])
+    with lab.store.tx() as db:
+        gpu_plans.check_records(db)
+        assert not jobs.slot(db)["run_id"]

@@ -53,6 +53,11 @@ def test_t23_stop_only_the_attached_disposable_process(lab, monkeypatch, status)
         "wrong_unit",
         "bool_delta",
         "stale_value",
+        "body",
+        "rate",
+        "peak",
+        "basis",
+        "shared_clock",
     ],
 )
 def test_t23_both_full_runs_need_independent_agreement(lab, monkeypatch, error):
@@ -70,6 +75,8 @@ def test_t23_both_full_runs_need_independent_agreement(lab, monkeypatch, error):
                 "shape_bucket": 16,
                 "sample_hash": str(i),
                 "update": i,
+                "phase": "update" if i or (key == "b" and error == "basis") else "warmup",
+                "elapsed_ms": 10 if key == "a" else 5,
                 "loss": 0,
             }
             for i in range(10)
@@ -89,7 +96,12 @@ def test_t23_both_full_runs_need_independent_agreement(lab, monkeypatch, error):
             "actual_config": {"effective_batch": 16},
         }
         records["/runs/" + key] = {
-            "gpu_summary": {"details": {"report": report}},
+            "started_ns": 1,
+            "ended_ns": 1 + (140 if key == "a" else 100) * 10**6,
+            "gpu_summary": {
+                "quality": "partial",
+                "details": {"duration_ms": 140 if key == "a" else 100, "report": report},
+            },
             "metrics": {
                 "value": 0,
                 "denominator": 256,
@@ -100,6 +112,8 @@ def test_t23_both_full_runs_need_independent_agreement(lab, monkeypatch, error):
         }
     target = records["/runs/b"]
     last = target["gpu_summary"]["details"]["report"]
+    if error == "shared_clock":
+        target["gpu_summary"]["details"]["duration_ms"] = 110
     if error == "last_input":
         last["input_hashes"][-1] = "other"
     if error == "initial":
@@ -120,6 +134,12 @@ def test_t23_both_full_runs_need_independent_agreement(lab, monkeypatch, error):
         "delta": 1 if error == "wrong_delta" else False if error == "bool_delta" else 0,
         "direction": "worse" if error == "wrong_direction" else "equal",
         "unit": "nats" if error == "wrong_unit" else "MSE",
+        "resource_delta": {
+            "unit": "tokens",
+            "run_peak_b": 0 if error == "peak" else None,
+            "duration_ms": 40 if error == "body" else -30 if error == "shared_clock" else -40,
+            "throughput": -1600 if error == "rate" else 1600,
+        },
         "reason": None,
     }
     monkeypatch.setattr(lab.pc, "get", records.__getitem__)
@@ -500,3 +520,23 @@ def test_t23_window_closed_within_this_plan_main_training_only(case):
     else:
         with pytest.raises(Problem, match="trial_page"):
             check_close(timing, "this", runs, case != "open")
+
+
+@pytest.mark.parametrize(
+    ("delta", "direction"), [(-1e-7, "improved"), (1e-7, "worse"), (0, "equal")]
+)
+def test_t13_t23_direction_of_a_small_measured_difference(delta, direction):
+    from cuda_evidence import check_delta
+
+    metric = {"metric": "cross_entropy", "unit": "nats", "direction": "lower", "denominator": 7680}
+    rows = [{"metrics": metric | {"value": value}} for value in (2.0, 2.0 + delta)]
+    result = {
+        "base": rows[0],
+        "target": rows[1],
+        "unit": "nats",
+        "delta": delta,
+        "direction": direction,
+    }
+    check_delta(result, rows, "cross_entropy")
+    with pytest.raises(Problem, match="trial_comparison"):
+        check_delta(result | {"delta": -delta if delta else 1e-7}, rows, "cross_entropy")

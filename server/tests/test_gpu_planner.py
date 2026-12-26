@@ -459,6 +459,11 @@ def test_t08_controls_and_masked_loss():
         and result["delta"] == -1
     )
     assert result["resource_delta"]["throughput"] == 0
+    observed = meta["resources"] | {"source": "measured", "timed_units": 360}
+    source = a | {"gpu_comparison": meta | {"resources": observed}}
+    for mismatch in ({"source": "simulated"}, {"timed_units": 400}):
+        target = b | {"gpu_comparison": meta | {"resources": observed | mismatch}}
+        assert all(value is None for value in compare(source, target)["resource_delta"].values())
     for change in [
         {"batch_norm": True},
         {"partial_batch": "keep"},

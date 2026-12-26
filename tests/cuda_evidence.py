@@ -410,6 +410,51 @@ def check_delta(comparison: Record, rows: list[Record], metric: str):
     )
 
 
+def check_cost(lab: Lab, comparison: Record, rows: list[Record], programs: list[list[Record]]):
+    """Recompute whole-program deltas from the body clocks and actual update records."""
+    rates, durations, peaks = [], [], []
+    for row, work in zip(rows, programs, strict=True):
+        attempts = [row]
+        if row["gpu_summary"]["details"]["report"].get("purpose") == "resume":
+            require(row["retry_of"] in comparison["evidence_ids"], "trial_cost")
+            attempts.insert(0, lab.pc.get("/runs/" + row["retry_of"]))
+        sections = [item["gpu_summary"] for item in attempts]
+        clocks = [(item["ended_ns"] - item["started_ns"]) / 1e6 for item in attempts]
+        require(
+            [s["phase"] for s in work] == ["warmup"] + ["update"] * (len(work) - 1)
+            and all(s["elapsed_ms"] > 0 for s in work)
+            and all(
+                value > 0 and value == s["details"]["duration_ms"]
+                for value, s in zip(clocks, sections, strict=True)
+            ),
+            "trial_cost",
+        )
+        rates.append(
+            sum(s["valid_units"] for s in work[1:])
+            * 1000
+            / math.fsum(s["elapsed_ms"] for s in work[1:])
+        )
+        durations.append(sum(clocks))
+        peaks.append(
+            max(s["run_peak_b"] for s in sections)
+            if all(s["quality"] == "complete" and s["run_peak_b"] is not None for s in sections)
+            else None
+        )
+    values = comparison.get("resource_delta") or {}
+    peak = None if None in peaks else peaks[1] - peaks[0]
+    require(
+        values.get("unit") == "tokens"
+        and "run_peak_b" in values
+        and values["run_peak_b"] == peak
+        and all(
+            type(values.get(k)) in (int, float)
+            and math.isclose(values[k], v[1] - v[0], abs_tol=1e-7, rel_tol=1e-10)
+            for k, v in (("throughput", rates), ("duration_ms", durations))
+        ),
+        "trial_cost",
+    )
+
+
 def quality(lab: Lab, baseline: str, selected: str, *, transformer: bool = False):
     """Check both full programs independently of eligibility and product grading."""
     metric = "cross_entropy" if transformer else "mse"
@@ -429,8 +474,9 @@ def quality(lab: Lab, baseline: str, selected: str, *, transformer: bool = False
     rows = [lab.pc.get("/runs/" + key) for key in keys]
     check_delta(comparison, rows, metric)
     if transformer:
-        transformer_quality(lab, keys, rows)
+        check_cost(lab, comparison, rows, transformer_quality(lab, keys, rows))
         return
+    programs = []
     values = []
     for key, row in zip(keys, rows, strict=True):
         report = row["gpu_summary"]["details"]["report"]
@@ -441,6 +487,7 @@ def quality(lab: Lab, baseline: str, selected: str, *, transformer: bool = False
         inputs, initial = report["input_hashes"], report["initial_hash"]
         if report.get("purpose") == "resume":
             steps, inputs, initial = prefix(lab, row, baseline, steps)
+        programs.append(steps)
         # A separate implementation of the fixed validation set in double precision.
         error = [v - t for v, t in zip(model["weights"], [0.5, -0.2, 0.7, 1.2], strict=True)]
         score = (
@@ -478,6 +525,7 @@ def quality(lab: Lab, baseline: str, selected: str, *, transformer: bool = False
                 "loss": [s["loss"] for s in steps],
             }
         )
+    check_cost(lab, comparison, rows, programs)
     save(lab.path / "quality.json", {"values": values, "abs": 1e-5, "rel": 1e-5})
     left, right = values
     require(
@@ -493,6 +541,7 @@ def quality(lab: Lab, baseline: str, selected: str, *, transformer: bool = False
 
 def transformer_quality(lab: Lab, keys: tuple[str, str], rows: list[Record]):
     """Read bounded raw FP32 vectors; do not load training code or Python objects."""
+    programs = []
     vectors = []
     values = []
     for key, row in zip(keys, rows, strict=True):
@@ -515,6 +564,7 @@ def transformer_quality(lab: Lab, keys: tuple[str, str], rows: list[Record]):
             and row["metrics"]["value"] == model["loss"],
             "trial_measure",
         )
+        programs.append(steps)
         vectors.append(raw)
         values.append(
             {
@@ -550,6 +600,7 @@ def transformer_quality(lab: Lab, keys: tuple[str, str], rows: list[Record]):
         and all(close(a, b) for a, b in zip(left["loss"], right["loss"], strict=True)),
         "trial_quality",
     )
+    return programs
 
 
 def close(a: float, b: float):

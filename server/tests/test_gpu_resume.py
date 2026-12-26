@@ -2,7 +2,7 @@
 
 import pytest
 
-from airm import archive, gpu_plans, gpu_profiles, gpu_resume, jobs, scheduler
+from airm import archive, gpu_comparison, gpu_plans, gpu_profiles, gpu_resume, jobs, scheduler
 from airm.common import Problem, Record, uid
 from tests.test_gpu_plans import AUTO, draft, enable, example
 from tests.test_gpu_queue import Rig
@@ -341,6 +341,14 @@ def test_t17_only_combines_proven_contiguous_updates(lab, monkeypatch):
     assert p["cost"]["observed_ms"]["checkpoint"] == 1600
     assert p["cost"]["observed_ms"]["failed_main"] == 0
     assert p["cost"]["observed_ms"]["successful_main"] == 1600
+    with lab.store.tx() as db:
+        meta = gpu_comparison.context(db, jobs.run_row(db, new["run_id"]))
+        assert meta is not None and meta["verified"]
+        resources = meta["resources"]
+        assert resources["duration_ms"] == 3200
+        assert resources["throughput"] == joined["throughput"]
+        assert resources["timed_units"] == joined["timed_units"]
+        assert old["run_id"] in meta["evidence_ids"]
     with lab.store.tx(True) as db:
         db.execute(
             "UPDATE gpu_observations SET details_json=json_set(details_json,'$.report.updates',3) WHERE run_id=?",
@@ -488,6 +496,11 @@ def test_t17_t21_never_publish_combined_speed_without_continuity(lab, monkeypatc
     refreshed = rig.view()
     assert refreshed["attempts"][-1]["measurement"]["combined"] is None
     assert refreshed["attempts"][0]["measurement"]["throughput"] > 0
+    with lab.store.tx() as db:
+        meta = gpu_comparison.context(db, jobs.run_row(db, new["run_id"]))
+        assert meta is not None and not meta["verified"] and not meta["controls"]
+        for name in ("duration_ms", "throughput", "interval", "run_peak_b"):
+            assert meta["resources"][name] is None
 
 
 @pytest.mark.parametrize("damage", ["future", "revision", "revoked_actual", "wrong_env"])
@@ -591,3 +604,47 @@ def test_t17_lost_resume_response_does_not_restart_or_duplicate(lab, monkeypatch
         assert last["measurement"].get("combined") is None
     else:
         assert result["state"] == "completed" and last["measurement"]["combined"]["updates"] == 10
+
+
+def comparison_pair(lab, monkeypatch):
+    from tests.test_gpu_plans import decision
+
+    rig = Rig(lab, monkeypatch, policy={"mode": "reproduce"}, profile=L3)
+    fixed = rig.run()
+    assert fixed["state"] == "completed" and fixed["issued"] == 1
+    baseline = fixed["attempts"][0]["run_id"]
+    project = lab.pc.view(rig.p["project_id"])["project"]
+    rig.d = draft(
+        lab, project, rig.row | {"name": "split", "baseline": baseline}, rig.profile, RESUME
+    )
+    rig.key = rig.d["gpu_plan_id"]
+    decision(lab.pc, rig.d, code=202)
+    split = rig.run()
+    assert split["state"] == "completed" and split["issued"] == 4 and not rig.services
+    return fixed, split
+
+
+def test_t13_t17_actual_comparison_includes_both_segments_and_excludes_probes(lab, monkeypatch):
+    fixed, split = comparison_pair(lab, monkeypatch)
+    baseline = fixed["attempts"][0]["run_id"]
+    old, new = split["attempts"][-2:]
+    path = f"/compare?baseline_id={baseline}&target_id={new['run_id']}&metric=mse"
+    result = lab.pc.get(path)
+    assert result["resource_delta"] == {
+        "unit": "tokens",
+        "duration_ms": 1600,
+        "throughput": 0,
+        "run_peak_b": 0,
+    }
+    assert result["delta"] == 0 and result["hypothesis"] == "unjudged"
+    assert result["excluded_cost"][1]["observed_ms"]["probe"] == 3200
+    assert old["run_id"] in result["evidence_ids"]
+    with lab.store.tx(True) as db:
+        db.execute(
+            "UPDATE gpu_observations SET details_json=json_set(details_json,'$.report.updates',3) WHERE run_id=?",
+            (old["run_id"],),
+        )
+    held = lab.pc.get(path)
+    assert all(v is None for v in held["resource_delta"].values())
+    assert held["delta"] == 0 and held["hypothesis"] == "unjudged"
+    assert not held["requested_vs_applied"][1]["verified"]

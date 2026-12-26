@@ -106,7 +106,9 @@ def _pair(r: Record, meta: Record) -> Record:
 
 def _resources(a: Record, b: Record) -> Record:
     keys = ("unit", "shape_bucket", "interval")
-    matched = all(a.get(k) and a[k] == b.get(k) for k in keys)
+    matched = all(a.get(k) and a[k] == b.get(k) for k in keys) and all(
+        a.get(k) == b.get(k) for k in ("source", "timed_units")
+    )
     return {
         k: b[k] - a[k] if matched and a.get(k) is not None and b.get(k) is not None else None
         for k in ("throughput", "run_peak_b", "duration_ms")
@@ -198,7 +200,7 @@ def evaluate(result: Record, base: Record, run: Record) -> Record:
 
 
 def delegated(db: DB, r: Record) -> Record | None:
-    from . import gpu_plans, gpu_reports
+    from . import gpu_meter, gpu_plans, gpu_reports, gpu_transformer
 
     a = db.execute(
         "SELECT * FROM gpu_attempts WHERE project_id=? AND run_id=?", (r["project_id"], r["run_id"])
@@ -209,7 +211,17 @@ def delegated(db: DB, r: Record) -> Record | None:
     obs = gpu_profile.stored(db, r["run_id"])
     details = obs["details"] if obs else {}
     report = details.get("report") or {}
-    verified = report.get("status") == "verified"
+    rows = gpu_plans.attempts(db, a["gpu_plan_id"])
+    cost = gpu_plans.accounting(db, parent, rows)
+    verified = bool(
+        obs
+        and a["verdict"] in ("passed", "completed")
+        and report.get("status") == "verified"
+        and gpu_meter.qualified(obs, parent["grant"])
+    )
+    rate = report
+    duration = details.get("duration_ms")
+    peak = obs["run_peak_b"] if obs and obs["quality"] == "complete" else None
     picked = a["selection"]
     prediction = picked["prediction"]
     evidence = [
@@ -220,10 +232,50 @@ def delegated(db: DB, r: Record) -> Record | None:
     ]
     if prediction.get("probe_id"):
         evidence.append(prediction["probe_id"])
+    if a["purpose"] == "resume":
+        # The result describes the whole model. Never compare just the suffix
+        # against a continuous run, even if that suffix was valid in isolation.
+        joined = (
+            rows[-1]["measurement"]["combined"]
+            if len(rows) >= 2 and rows[-1]["run_id"] == r["run_id"]
+            else None
+        )
+        verified = verified and joined is not None
+        if verified and joined:
+            rate = joined
+            previous = rows[-2]
+            evidence.append(previous["run_id"])
+            before = previous["measurement"]["duration_ms"]
+            duration = before + duration if before is not None and duration is not None else None
+            prior = gpu_profile.stored(db, previous["run_id"])
+            peak = (
+                max(prior["run_peak_b"], peak)
+                if prior
+                and prior["quality"] == "complete"
+                and prior["run_peak_b"] is not None
+                and peak is not None
+                else None
+            )
     controls = {}
     if verified:
         config = report["actual_config"]
-        order = gpu_reports.groups(config["seed"])[: report["updates"]]
+        if config["model"] == gpu_transformer.NAME:
+            # Every four updates visit each of the 128 examples once. The
+            # verified digest for each group includes ordered IDs and masked input.
+            schedule = {
+                "clip": "none",
+                "scheduler_steps": 0,
+                "order_hash": fingerprint(report["input_hashes"]),
+                "sample_hash": fingerprint([config["training_hash"], report["samples"]]),
+            }
+        else:
+            order = gpu_reports.groups(config["seed"])[: report["updates"]]
+            schedule = {
+                "clip": config["clip"],
+                "scheduler_steps": report["updates"],
+                "order_hash": fingerprint(order),
+                "sample_hash": fingerprint(sorted(i for group in order for i in group)),
+            }
         controls = {
             "optimizer": config["optimizer"],
             "model": config["model"],
@@ -232,15 +284,12 @@ def delegated(db: DB, r: Record) -> Record | None:
             "accum": config["pair"][1],
             "effective_batch": config["effective_batch"],
             "denominator": config["reduction"],
-            "clip": config["clip"],
+            **schedule,
             "batch_norm": False,
             "successful_updates": report["updates"],
-            "scheduler_steps": report["updates"],
             "scaler_skipped": 0,
             "partial_batch": False,
             "shape_bucket": config["shape"],
-            "order_hash": fingerprint(order),
-            "sample_hash": fingerprint(sorted(i for group in order for i in group)),
             "unit": report["unit"],
             "token_count": report["tokens"],
             "resume": a["resume_from_run_id"],
@@ -263,10 +312,12 @@ def delegated(db: DB, r: Record) -> Record | None:
             "unit": report.get("unit"),
             "shape_bucket": controls.get("shape_bucket"),
             "interval": "post_warmup" if verified else None,
-            "throughput": report.get("throughput") if verified else None,
-            "run_peak_b": obs["run_peak_b"] if obs and obs["quality"] == "complete" else None,
-            "duration_ms": details.get("duration_ms"),
+            "source": obs["source"] if obs else None,
+            "timed_units": rate.get("timed_units") if verified else None,
+            "throughput": rate.get("throughput") if verified else None,
+            "run_peak_b": peak if verified else None,
+            "duration_ms": duration if verified else None,
         },
         "evidence_ids": evidence,
-        "cost": gpu_plans.accounting(db, parent, gpu_plans.attempts(db, a["gpu_plan_id"])),
+        "cost": cost,
     }
