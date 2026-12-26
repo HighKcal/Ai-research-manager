@@ -396,6 +396,63 @@ def trial_inputs(monkeypatch, tmp_path):
     return pc, env, target, runtime, calls
 
 
+@pytest.mark.parametrize("mode,starts", [("--check-in", 0), ("--run-in", 3)])
+def test_t23_comparison_only_has_one_automatic_plan(tmp_path, monkeypatch, mode, starts):
+    """Stop at the preflight record. Never open a browser, use CUDA or send a request."""
+    from airm.common import decode
+
+    pc, env, target, runtime, calls = trial_inputs(monkeypatch, tmp_path)
+    folder = tmp_path / "new"
+    device = tmp_path / "device.json"
+    installed = tmp_path / "runtime.json"
+    device.write_text(encode(target))
+    installed.write_text(encode(runtime))
+
+    def check_inputs(path, uuid):
+        assert path == folder and uuid == target["uuid"]
+        assert list(path.iterdir()) == [path / "project"]
+        assert list((path / "project").iterdir()) == [path / "project/adapter.py"]
+        calls.append("preflight")
+        return {"samples": [{"compute_only": 0}] * 5}
+
+    monkeypatch.setattr(pc, "preflight", check_inputs)
+
+    def preflight_only(path):
+        assert path == folder
+        raise StopIteration
+
+    monkeypatch.setattr(pc, "make_lab", preflight_only)
+    with pytest.raises(StopIteration):
+        pc.main(
+            [
+                mode,
+                str(folder),
+                "--scenario",
+                "comparison",
+                "--venv",
+                str(env),
+                "--device",
+                str(device),
+                "--runtime",
+                str(installed),
+            ]
+        )
+    start = decode((folder / "start.json").read_bytes())
+    assert start["max_attempts"] == starts and start["scenario"] == "comparison"
+    assert pc.SCENARIOS["comparison"] == (("automatic", 3),)
+    assert pc.SCENARIOS["selection"] == (("fixed", 1), ("automatic", 3))
+    assert calls == ["idle", "preflight"]
+    assert not (folder / "database").exists()
+
+
+def test_t23_reject_an_extra_baseline_before_any_device_access(tmp_path, monkeypatch):
+    pc, env, target, runtime, calls = trial_inputs(monkeypatch, tmp_path)
+    monkeypatch.setitem(pc.SCENARIOS, "comparison", pc.SCENARIOS["selection"])
+    with pytest.raises(Problem, match="trial_budget"):
+        pc.exercise(tmp_path / "new", True, env, target, runtime, "comparison")
+    assert not calls and not (tmp_path / "new").exists()
+
+
 def test_t23_first_use_captures_only_identity_and_runtime_without_grant(tmp_path, monkeypatch):
     from airm.common import decode
 
