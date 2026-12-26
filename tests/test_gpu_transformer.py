@@ -313,6 +313,8 @@ def test_t11_t12_t23_mock_selection_and_new_body(lab, monkeypatch, cpu_runs, dam
 def test_t11_t23_speed_ranks_only_probes_that_still_fit_on_an_8gib_device(
     lab, monkeypatch, cpu_runs, free_mib, winner
 ):
+    from cuda_evidence import verify_transformer_choice
+
     # Reserve extra headroom to model pressure without consuming physical memory.
     policy = POLICY | {"goal": "throughput", "headroom_mib": 5100}
     rig = TransformerRig(lab, monkeypatch, cpu_runs, False, policy)
@@ -342,8 +344,19 @@ def test_t11_t23_speed_ranks_only_probes_that_still_fit_on_an_8gib_device(
     assert run["selection"]["prediction"]["probe_id"] == probes[winner]["run_id"]
     cap = (free_mib - 5100) * MIB
     assert run["selection"]["required_b"] <= run["selection"]["budget"]["capacity_b"] == cap
+    verify_transformer_choice(plan["attempts"], speed=True)
     if winner == 0:
         assert b["peak_b"] + 256 * MIB > cap
+        # A larger budget would make the faster probe eligible again.
+        wrong = {"capacity_b": 1700 * MIB, "free_b": 6800 * MIB}
+    else:
+        wrong = {"capacity_b": 700 * MIB, "free_b": 5800 * MIB}
+        tied = probes[0] | {"measurement": a | {"throughput": b["throughput"] * 0.95}}
+        with pytest.raises(Problem, match="trial_transformer"):
+            verify_transformer_choice([tied, probes[1], run], speed=True)
+    altered = run | {"selection": run["selection"] | {"budget": run["selection"]["budget"] | wrong}}
+    with pytest.raises(Problem, match="trial_transformer"):
+        verify_transformer_choice([*probes, altered], speed=True)
     assert len(set(rig.starts)) == len(rig.starts) == 3 and not rig.services
     with lab.store.tx() as db:
         gpu_plans.check_records(db)
