@@ -280,6 +280,20 @@ def recovery(db: DB, blocked: Record) -> Record:
             "AND conversation_id=? AND ended_at IS NULL",
             (pid, c["conversation_id"]),
         ).fetchone()
+    # Only installations with the plan ledger can hold an open draft without
+    # a run. Expose just the fields needed by its existing stop action.
+    plans = []
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='gpu_plans'").fetchone():
+        plans = all_rows(
+            db,
+            "SELECT p.gpu_plan_id,p.version,p.state,p.consent_hash,"
+            "json_extract(p.requested_json,'$.name') AS name,a.run_id FROM gpu_plans p "
+            "LEFT JOIN gpu_attempts a ON a.project_id=p.project_id AND "
+            "a.gpu_plan_id=p.gpu_plan_id AND a.processed_at IS NULL "
+            "WHERE p.project_id=? AND p.state IN ('draft','pending','waiting','active') "
+            "ORDER BY p.created_at,p.gpu_plan_id",
+            pid,
+        )
     return {
         **blocked,
         "name": p["name"],
@@ -287,6 +301,7 @@ def recovery(db: DB, blocked: Record) -> Record:
         "registered_root": p["spec"]["root"],
         "conversation": c,
         "task": task,
+        "plans": plans,
     }
 
 

@@ -139,7 +139,7 @@ function ArchiveButton({
 
 function RecoverRegistration({ w, p }: { w: Workspace; p: Recovery }) {
   const runs = w.snap.queue?.filter((r) => r.project_id === p.project_id) ?? [];
-  const { conversation: c, task } = p;
+  const { conversation: c, task, plans = [] } = p;
   const stop = (path: string, version: number, question: string) => {
     if (confirm("‘" + p.name + "’ (" + short(p.project_id) + ") " + question))
       void w.write(path, version, {
@@ -199,12 +199,41 @@ function RecoverRegistration({ w, p }: { w: Workspace; p: Recovery }) {
           )}
         </div>
       )}
+      {plans.map((plan) => (
+        <div className="row" key={plan.gpu_plan_id}>
+          <b>{plan.name}</b>
+          <ID value={plan.gpu_plan_id} name="GPU 계획" />
+          <Badge state={plan.state} />
+          <button
+            onClick={() => {
+              if (
+                confirm(
+                  "GPU 계획 " +
+                    short(plan.gpu_plan_id) +
+                    "을 중지할까요? 이 계획의 남은 시험과 본 실행도 중지합니다. 이미 시작한 실행은 종료까지 추적합니다.",
+                )
+              )
+                void w.write(
+                  "/gpu-plans/" + plan.gpu_plan_id + "/stop",
+                  plan.version,
+                  {
+                    consent_hash: plan.consent_hash,
+                  },
+                );
+            }}
+          >
+            GPU 계획 중지
+          </button>
+        </div>
+      ))}
       {runs.map((r) => (
         <div className="row" key={r.run_id}>
           <b>{r.name}</b>
           <ID value={r.run_id} name="실행" />
           <Badge state={r.state} />
-          {["held", "queued"].includes(r.state) ? (
+          {plans.some((plan) => plan.run_id === r.run_id) ? (
+            <small>위 GPU 계획에서 추가 실행을 중지할 수 있습니다.</small>
+          ) : ["held", "queued"].includes(r.state) ? (
             <button
               onClick={() =>
                 stop(
@@ -233,7 +262,11 @@ function RecoverRegistration({ w, p }: { w: Workspace; p: Recovery }) {
       )}
       <div className="actions">
         <button onClick={w.refresh}>등록 상태 다시 확인</button>
-        <ArchiveButton w={w} p={p} disabled={!!c || runs.length > 0} />
+        <ArchiveButton
+          w={w}
+          p={p}
+          disabled={!!c || runs.length > 0 || plans.length > 0}
+        />
       </div>
     </section>
   );

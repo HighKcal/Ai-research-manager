@@ -57,6 +57,12 @@ python3 -B tests/prepare_gpu_copy.py "$AIRM_GPU_EVIDENCE" "$CHECK_PARENT" --deve
 
 `server/`에서 `uv run --locked pytest tests/test_experiments.py -q` 54건 통과. 크기를 확인한 뒤 늘어난 부분은 다음 조회에 남기며 축소는 409다. 별도 고정 난수 194로 8개 문자열을 12가지 상한에서 양방향으로 읽은 6,818구간이 원문과 일치했다. 처음 사용한 이름 없는 임시 파일은 링크 수 0으로 거부돼 실제 로그와 같은 단일 링크 파일로 확인했다.
 
+### GPU 계획이 남은 프로젝트 복구
+
+통합 사본의 등록 폴더를 옮겼다. 대기열이 비어 있어도 열린 계획 때문에 보관이 409로 막혔다. `0c2e6e7` + `d9a700e` 사본에서 초안·대기·실행 생성 후 세 경우 모두 복구 응답에 계획이 없었다. `server/airm/api.py`가 계획 원장이 있는 설치에서만 해당 프로젝트의 열린 계획과 중지에 필요한 값, 연결된 실행 ID를 PC 관리에 제공한다. `web/src/Management.tsx`는 명시적으로 확인한 계획만 기존 중지 API로 보낸다. 단독 V1에는 새 표나 GPU 실행 권한이 생기지 않는다.
+
+`ac0ad9b` + `5c2bdc7` 수정 사본에서 `server/`의 `uv run --locked pytest ../tests/manual_gpu_recovery.py ../tests/test_reconnect.py -k 'plan_stop_from_blocked_project or moved_registration or registration_recheck' -q` 5건 통과. 처음에는 다른 통합 검사와 겹쳐 600초 대기 만료 후 단독으로 재검사했다. Chrome에서 확인창 취소 시 쓰기 0건, 동의 시 중지 한 번과 별도 보관 한 번, 시작 토큰 0건, 원본 불변을 확인했다. 기기 역할 제한과 동의 해시 불일치도 확인했다. GPU 장치와 실행은 모의다. 통합 사본의 웹 40건, 빌드·정적 검사와 파일 목록 재대조도 통과했다.
+
 ## S7 최종 회귀와 재현
 
 2026-12-25 KST, `develop`의 구현 기준 `74e066a`. Ubuntu 26.04.1 LTS x86_64, systemd 259, Bubblewrap 0.11.1, Python 3.14.4·SQLite 3.46.1, uv 0.14.0, FastAPI 0.168.4, Node 26.15.1·npm 11.21.3, React 19.3.1·Vite 8.4.6, Chrome 159.0.8154.112와 Playwright 1.66.1에서 확인했다. [요구별 대조](#요구별-대조)는 현재 판정이며 아래 과거 재현 사례의 수치와 합산하지 않는다.

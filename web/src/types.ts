@@ -131,6 +131,12 @@ export type Recovery = Registration & {
     "conversation_id" | "state" | "version"
   > | null;
   task: Pick<Task, "task_id" | "state" | "control_version"> | null;
+  plans: (State & {
+    name: string;
+    gpu_plan_id: string;
+    consent_hash: string;
+    run_id: string | null;
+  })[];
 };
 export interface Snapshot extends Read {
   papers: Paper[];
