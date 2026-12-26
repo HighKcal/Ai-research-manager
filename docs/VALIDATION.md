@@ -63,6 +63,12 @@ python3 -B tests/prepare_gpu_copy.py "$AIRM_GPU_EVIDENCE" "$CHECK_PARENT" --deve
 
 `ac0ad9b` + `5c2bdc7` 수정 사본에서 `server/`의 `uv run --locked pytest ../tests/manual_gpu_recovery.py ../tests/test_reconnect.py -k 'plan_stop_from_blocked_project or moved_registration or registration_recheck' -q` 5건 통과. 처음에는 다른 통합 검사와 겹쳐 600초 대기 만료 후 단독으로 재검사했다. Chrome에서 확인창 취소 시 쓰기 0건, 동의 시 중지 한 번과 별도 보관 한 번, 시작 토큰 0건, 원본 불변을 확인했다. 기기 역할 제한과 동의 해시 불일치도 확인했다. GPU 장치와 실행은 모의다. 통합 사본의 웹 40건, 빌드·정적 검사와 파일 목록 재대조도 통과했다.
 
+### R1·R5 고정 사본 재확인
+
+`server/airm/catalog.py`의 기존 버전 조회는 현재 원본에서 계산한 해시만 사용했다. 사본 변조·여분 파일·링크·폴더 누락·원장 명세 변경·별도 데이터셋 사본 손상 6건 모두 새 등록 요청이 201로 끝났다. 새 확인은 저장된 명세와 실제 사본까지 대조한다. 오류 시 409 `snapshot_changed`, 새 접수·버전 변경·사본 덮어쓰기 0건을 확인했다. 이미 처리된 동일 조작의 영수증은 유지한다.
+
+`server/`에서 `uv run --locked pytest tests/test_core.py tests/test_research.py tests/test_experiments.py tests/test_archive.py tests/test_conversations.py -q` 186건과 `../tests/test_browser.py` 4건, 웹 29건과 빌드·정적 검사 통과. Chrome에서 분리해 둔 시험 사본이 없으면 PC에 안내가 나오고 같은 사본을 되돌려 다시 확인하면 원래 버전 ID가 반환됐다.
+
 ## S7 최종 회귀와 재현
 
 2026-12-25 KST, `develop`의 구현 기준 `74e066a`. Ubuntu 26.04.1 LTS x86_64, systemd 259, Bubblewrap 0.11.1, Python 3.14.4·SQLite 3.46.1, uv 0.14.0, FastAPI 0.168.4, Node 26.15.1·npm 11.21.3, React 19.3.1·Vite 8.4.6, Chrome 159.0.8154.112와 Playwright 1.66.1에서 확인했다. [요구별 대조](#요구별-대조)는 현재 판정이며 아래 과거 재현 사례의 수치와 합산하지 않는다.

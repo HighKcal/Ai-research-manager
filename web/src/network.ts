@@ -113,6 +113,8 @@ const labels: Record<string, string> = {
   origin: "등록된 주소에서 접속하세요.",
   registration_changed:
     "등록한 폴더 또는 지침이 바뀌었습니다. PC에서 확인하세요.",
+  snapshot_changed:
+    "저장된 코드나 데이터 사본을 확인할 수 없습니다. 기존 기록을 보존했습니다. PC에서 사본과 백업을 확인하세요.",
   operation_closed: "이 조작은 미접수로 종결되었습니다.",
   invalid_input: "입력 형식과 필수 항목을 확인하세요.",
   active_work: "열린 대화와 진행 중인 실행을 먼저 정리하세요.",

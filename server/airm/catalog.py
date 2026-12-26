@@ -17,6 +17,7 @@ from .files import (
     MAX_INPUT,
     beneath,
     copy_file,
+    hash_tree,
     identity,
     materialize,
     optional,
@@ -466,12 +467,21 @@ def prepare_revision(store: Store, row: Record) -> Record:
     content = fingerprint(manifest)
     with store.tx() as db:
         existing = db.execute(
-            "SELECT revision_id FROM revisions WHERE project_id=? AND content_hash=?",
+            "SELECT revision_id, manifest_json FROM revisions WHERE project_id=? AND content_hash=?",
             (row["project_id"], content),
         ).fetchone()
     key = existing["revision_id"] if existing else uid()
-    if not existing:
-        snapshot = store.root / "snapshots" / key
+    snapshot = store.root / "snapshots" / key
+    if existing:
+        # A matching source hash alone says nothing about the stored copy.
+        # Leave damaged evidence intact. Never reconstruct it as a side effect.
+        require(existing["manifest"] == manifest, "snapshot_changed", 409)
+        try:
+            stored = hash_tree(snapshot, large=bool(row["spec"].get("research")))
+        except (Problem, OSError) as exc:
+            raise Problem(409, "snapshot_changed") from exc
+        require(stored == manifest["files"], "snapshot_changed", 409)
+    else:
         materialize(snapshot, files)
         if row["spec"].get("research"):
             hashes = research_data(row["spec"], snapshot / "data")

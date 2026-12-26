@@ -269,3 +269,48 @@ def test_migration_rollback(tmp_path):
         assert one(db, "PRAGMA foreign_keys")["foreign_keys"] == 1
         assert one(db, "PRAGMA synchronous")["synchronous"] == 3
         assert one(db, "PRAGMA journal_mode")["journal_mode"] == "delete"
+
+
+@pytest.mark.parametrize("damage", ["changed", "extra", "link", "missing", "manifest"])
+def test_existing_revision_must_still_match_its_snapshot(lab, damage):
+    """A new check cannot claim a bad copy is ready. An old receipt is still historical."""
+    p = lab.project()
+    url = f"/projects/{p}/revisions"
+    op = uid()
+    rev = lab.pc.post(url, op_id=op, code=201)["revision_id"]
+    snapshot = lab.store.root / "snapshots" / rev
+    original = lab.path / "P/line.txt"
+    line = snapshot / "code/line.txt"
+    if damage == "changed":
+        line.write_text("different\n")
+    elif damage == "extra":
+        (snapshot / "code/extra.txt").write_text("keep evidence")
+    elif damage == "link":
+        line.rename(lab.path / "line-held")
+        line.symlink_to(original)
+    elif damage == "missing":
+        snapshot.rename(lab.path / "unavailable")
+    else:
+        with lab.store.tx(True) as db:
+            db.execute(
+                "UPDATE revisions SET manifest_json=json_set(manifest_json,'$.branch','other') WHERE revision_id=?",
+                (rev,),
+            )
+    assert lab.pc.post(url, op_id=op, code=200)["revision_id"] == rev
+    retry = uid()
+    assert lab.pc.post(url, 2, op_id=retry, code=409)["code"] == "snapshot_changed"
+    lab.pc.get("/operations/" + retry, 404)
+    assert original.read_bytes() == b"first\n"
+    if damage == "changed":
+        assert line.read_text() == "different\n"
+    elif damage == "extra":
+        assert (snapshot / "code/extra.txt").read_text() == "keep evidence"
+    elif damage == "link":
+        assert line.is_symlink()
+    elif damage == "missing":
+        assert not snapshot.exists()
+        (lab.path / "unavailable").rename(snapshot)
+        assert lab.pc.revision(p) == rev
+    with lab.store.tx() as db:
+        assert [r["revision_id"] for r in db.execute("SELECT revision_id FROM revisions")] == [rev]
+        assert one(db, "SELECT version FROM projects WHERE project_id=?", p)["version"] == 2

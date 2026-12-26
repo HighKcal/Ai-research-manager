@@ -22,6 +22,19 @@ def test_project_registration(lab, services, browser):
         expect(page.get_by_text("로컬 사본", exact=True)).to_be_visible()
         page.reload()
         expect(page.get_by_text("로컬 사본", exact=True)).to_be_visible()
+        (snapshot,) = (lab.store.root / "snapshots").iterdir()
+        held = snapshot.rename(lab.path / "held")
+        register = page.get_by_role("button", name="현재 코드 등록")
+        with page.expect_response(lambda r: r.url.endswith("/revisions")) as response:
+            register.click()
+        assert response.value.status == 409
+        expect(page.get_by_role("alert")).to_contain_text("사본과 백업을 확인하세요")
+        assert not snapshot.exists()
+        held.rename(snapshot)
+        with page.expect_response(lambda r: r.url.endswith("/revisions")) as retry:
+            register.click()
+        assert retry.value.status == 201 and retry.value.json()["revision_id"] == snapshot.name
+        expect(page.get_by_role("alert")).to_have_count(0)
         assert not errors
         assert not page.evaluate(
             "Object.keys(localStorage).length+Object.keys(sessionStorage).length"

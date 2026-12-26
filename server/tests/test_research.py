@@ -581,3 +581,14 @@ def test_backup_destination_must_not_touch_venv_or_external_input(lab):
         with pytest.raises(Problem, match="unsafe_archive"):
             archive.offline(lab.store, target)
         assert not target.exists()
+
+
+def test_existing_research_revision_checks_external_data_copy(lab):
+    p = register(lab)
+    rid = lab.pc.revision(p)
+    assert lab.pc.revision(p) == rid
+    placed = lab.store.root / "snapshots" / rid / "data/training/rows.bin"
+    placed.write_bytes(b"\x00\xff")
+    assert lab.pc.post(f"/projects/{p}/revisions", 2, code=409)["code"] == "snapshot_changed"
+    assert (lab.path / "my data/rows.bin").read_bytes() == b"\x01\xff"
+    assert placed.read_bytes() == b"\x00\xff"
