@@ -34,6 +34,16 @@ from tests.support import API, TEST_WAIT_SECONDS, Lab, integration_turn, make_la
 
 EXAMPLE = PLATFORM / "configs/gpu"
 WINDOW = 300
+SCENARIOS: dict[str, tuple[tuple[str, int], ...]] = {
+    "selection": (("fixed", 1), ("automatic", 3)),
+    "comparison": (("automatic", 3),),
+    "allocator": (("allocator", 4),),
+    "checkpoint": (("continuous", 1), ("checkpoint", 3)),
+    "save": (("continuous", 1), ("save", 3)),
+    "shrink": (("shrink", 3),),
+    "transformer": ((TRANSFORMER[0], 1), (TRANSFORMER[1], 3)),
+    "transformer-speed": ((TRANSFORMER[0], 1), (TRANSFORMER[2], 3)),
+}
 
 
 def recipe(
@@ -528,6 +538,9 @@ def freeze(folder: Path, venv: Path, uuid: str):
 
 
 def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Record, scenario: str):
+    cases = SCENARIOS[scenario]
+    expected = 3 if scenario in ("shrink", "comparison") else 4
+    require(sum(cap for _, cap in cases) == expected, "trial_budget")
     start = time.monotonic_ns()
     uuid = device["uuid"]
     config, profile, current, installed = prepare(folder, venv, uuid)
@@ -548,7 +561,6 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
     for filename, expected_hash in hashes.items():
         shutil.copyfile(EXAMPLE / filename, source / filename)
         require(digest((source / filename).read_bytes()) == expected_hash, "trial_inputs")
-    expected = 3 if scenario == "shrink" else 4
     if scenario in ("checkpoint", "save", "shrink"):
         profile.update(
             level="L3", restart="checkpoint", pairs=PAIRS if scenario == "shrink" else PAIRS[:1]
@@ -593,16 +605,7 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
             page = pc_session(browser, lab, services)
             try:
                 ids = register(page, profile)
-                cases = (("fixed", 1), ("automatic", 3))
-                if transformer:
-                    choice = TRANSFORMER[2] if scenario == "transformer-speed" else TRANSFORMER[1]
-                    cases = ((TRANSFORMER[0], 1), (choice, 3))
-                if scenario in ("checkpoint", "save"):
-                    cases = (("continuous", 1), (scenario, 3))
-                if scenario == "shrink":
-                    cases = (("shrink", 3),)
                 if scenario == "allocator":
-                    cases = (("allocator", 4),)
                     create_secret(
                         lab.store.root / "secrets" / "gpu-allocation-trial.json",
                         encode(
@@ -619,7 +622,6 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
                             }
                         ).encode(),
                     )
-                require(sum(cap for _, cap in cases) == expected, "trial_budget")
                 for name, cap in cases:
                     key, card = proposal(page, lab, ids, name, baseline, cap, uuid)
                     print(name, "accepted", key[:8], "limit", cap, flush=True)
@@ -687,16 +689,9 @@ def main(argv: list[str] | None = None):
     parser.add_argument("--runtime", type=Path, help="pinned runtime.json")
     parser.add_argument(
         "--scenario",
-        choices=[
-            "selection",
-            "allocator",
-            "checkpoint",
-            "save",
-            "shrink",
-            "transformer",
-            "transformer-speed",
-        ],
-        help="allocator requires specific permission for one deliberate per-process OOM",
+        choices=SCENARIOS,
+        help="comparison runs just the automatic plan with no external advice. "
+        "allocator requires specific permission for one deliberate per-process OOM",
     )
     args = parser.parse_args(argv)
     if args.freeze_in:
