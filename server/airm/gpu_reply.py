@@ -95,7 +95,10 @@ def stream(summary: Record, raw: bytes) -> Record:
                 and obj.get("model") in (None, summary["model"])
                 and isinstance(obj.get("id"), str)
                 and obj.get("id")
-                and obj.get("service_tier") in (None, "default")
+                # The installed client omits the default request tier. The
+                # response can report "auto". Never request it or accept an
+                # explicit upgrade, even in an intermediate event.
+                and obj.get("service_tier") in (None, "default", "auto")
                 and not obj.get("error"),
                 INVALID,
             )

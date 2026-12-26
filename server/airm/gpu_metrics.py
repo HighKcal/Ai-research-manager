@@ -125,7 +125,7 @@ def wire(summary: Record, *, archive: bool = False) -> bytes:
     )
     body = payload(data["candidates"], data["model"])
     if archive and fingerprint(body) != data["wire_hash"]:
-        # The first Lite projection dropped the required reasoning context.
+        # The first Lite projection used an empty reasoning object.
         # Preserve its exact receipt, including 400s, without enabling replay.
         body = body | {"reasoning": {}}
         if fingerprint(body) != data["wire_hash"]:
