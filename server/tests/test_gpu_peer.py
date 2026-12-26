@@ -136,11 +136,19 @@ class Fake:
 
 
 @pytest.mark.parametrize("before", ["ready", "requested", "verified", "model_refused"])
-def test_t19_pre_lite_consent_is_read_only_after_upgrade(lab, monkeypatch, before):
+@pytest.mark.parametrize("legacy", [True, False], ids=["pre-lite", "missing-context"])
+def test_t19_old_consent_is_read_only_after_upgrade(lab, monkeypatch, before, legacy):
     c = Comparison(lab, monkeypatch)
     fake = Fake(c, monkeypatch, "model_refused" if before == "model_refused" else "ok")
+    payload = gpu_metrics.payload
+
+    def missing_context(candidates, model):
+        return payload(candidates, model) | {"reasoning": {}}
+
     with monkeypatch.context() as old:
-        old.setattr(gpu_metrics, "payload", gpu_metrics._legacy_payload)
+        old.setattr(
+            gpu_metrics, "payload", gpu_metrics._legacy_payload if legacy else missing_context
+        )
         c.open()
         if before != "ready":
             c.submit()
@@ -148,7 +156,10 @@ def test_t19_pre_lite_consent_is_read_only_after_upgrade(lab, monkeypatch, befor
             last = fake.run(c)
             assert last["state"] == ("verified" if before == "verified" else "unknown")
     original = c.pre["wire"]
-    assert decode(original)["tools"] == []
+    if legacy:
+        assert decode(original)["tools"] == []
+    else:
+        assert decode(original)["reasoning"] == {}
     with pytest.raises(Problem):
         gpu_metrics.project_request(c.pre["summary"], original.encode())
     if before == "ready":
@@ -245,7 +256,7 @@ def test_t19_static_summary_over_real_local_relay(lab, monkeypatch, case, expect
         assert c.preview()["advice"]["result_hash"] == result["result_hash"]
         body = decode(fake.contacts[-1][1])
         assert "tools" not in body and "instructions" not in body
-        assert body["tool_choice"] == "none"
+        assert body["tool_choice"] == "none" and body["reasoning"] == {"context": "all_turns"}
         assert [item["role"] for item in body["input"]] == ["developer", "user"]
         assert all(item["type"] == "message" for item in body["input"])
         with c.store.tx(True) as db:

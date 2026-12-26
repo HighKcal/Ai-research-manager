@@ -78,7 +78,9 @@ def payload(candidates: list[Record], model: str) -> Record:
         "stream": True,
         "tool_choice": "none",
         "parallel_tool_calls": False,
-        "reasoning": {},
+        # Responses Lite requires this even for one turn. The relay creates a
+        # fresh peer with just the two fixed messages below and no history ID.
+        "reasoning": {"context": "all_turns"},
         "include": [],
         "input": [
             {
@@ -123,7 +125,11 @@ def wire(summary: Record, *, archive: bool = False) -> bytes:
     )
     body = payload(data["candidates"], data["model"])
     if archive and fingerprint(body) != data["wire_hash"]:
-        body = _legacy_payload(data["candidates"], data["model"])
+        # The first Lite projection dropped the required reasoning context.
+        # Preserve its exact receipt, including 400s, without enabling replay.
+        body = body | {"reasoning": {}}
+        if fingerprint(body) != data["wire_hash"]:
+            body = _legacy_payload(data["candidates"], data["model"])
     require(fingerprint(body) == data["wire_hash"], INVALID)
     return encode(body).encode()
 
