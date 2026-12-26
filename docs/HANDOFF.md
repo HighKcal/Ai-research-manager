@@ -10,7 +10,8 @@
 - **브라우저** Chrome과 Linux WebKit에서 GPU 화면 각 62건, WebKit 일반 36건이 통과했다. nginx HTTPS는 Chrome 19건, WebKit 9건이 통과했다. 장치와 모델 응답은 모의다.
 - **공개 대상과 남은 변경** 검증한 이력을 `develop`에 반영하고 `origin/develop`만 갱신한다. 공개본은 `git rev-parse develop origin/develop`의 두 값, `git ls-remote --heads origin refs/heads/develop`의 값과 `git merge-base --is-ancestor f651a3e develop`의 종료 코드 0으로 대조한다. 기존 `3322525`의 브리프는 그대로다. 다른 담당자의 미커밋 `.gitignore`, `AGENTS.md`, `.claude/`, `CLAUDE.md`, `docs/CODEX_AGENTS.md`와 `docs/design/` 작업은 제외했다.
 - **실측과 미검증** [GPU 전담자의 실제 7건](VALIDATION.md#t23-추가-cuda-7건과-갱신-경계)은 축소 3건·Transformer 4건이며 시작 중복·실행 중첩이 없었다. 이번 통합은 V1 담당자의 자기 점검으로, 실제 모델과 CUDA 작업을 중복 실행하지 않았다. [기존 iPhone 확인](VALIDATION.md#iphone-실기기-확인) 후 접속·알림 시험은 종료 상태다. 새 복귀 동작과 처리된 알림 재열기는 PC에서만 확인했다.
-- **다음 작업** [기존 전송 한도 소진](VALIDATION.md#g6-전용-계정-전송과-거절) 이후의 GPU 수정 `15e7f09`를 병합하고 검증한다. **완료 조건** 이전 805바이트 본문과 동의가 새 전송을 만들지 않고 PC에서 과거 결과를 그대로 확인할 수 있어야 한다.
+- **요청 이력** `237e808`에 GPU `15e7f09`를 병합했다. [기존 비교와 새 전송](VALIDATION.md#이전-gpu-비교-요청을-다시-열기)을 구분하도록 고쳤다. 기존 원장 28개와 두 브라우저의 12건씩을 대조했다. 이전 요청을 다시 열어도 새 전송은 없었다.
+- **다음 작업** Transformer의 처리량 선택과 GPU 전담자의 G6 후속 검증을 반영한다. **완료 조건** 기존 계획·이력을 보존하고 새 선택을 명시한 계획에서만 처리량을 우선해야 한다. 확인하지 못한 전송은 닫아 둔다.
 
 ## 병합 전 V1 기록
 

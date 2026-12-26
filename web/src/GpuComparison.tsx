@@ -67,6 +67,8 @@ function comparisonStatus(record: Consultation) {
     return "조언 확인 중 · 다시 보내지 않습니다";
   if (record.state === "verified" && record.result)
     return "수치 근거 검증 완료";
+  if (record.state === "stale")
+    return "요청 조건 변경으로 제외 · 다시 보내지 않습니다";
   const refusal = record.refusal;
   if (!refusal) return adviceStatus(record.state);
   const stage =
@@ -224,6 +226,7 @@ function Inspector({ w, plan, close }: Props & { close: () => void }) {
     });
   }
 
+  const recorded = value?.reason === "gpu_advice_spent";
   const ready = !value?.reason && !!target && !expired;
   const result = record?.state === "verified" ? record.result : undefined;
   return (
@@ -261,22 +264,35 @@ function Inspector({ w, plan, close }: Props & { close: () => void }) {
                 OpenAI · {target.model} · 전용 계정 및 워크스페이스{" "}
                 <code>{target.account_tag}</code> · {target.plan_type}
               </p>
-              <p>
-                수치와 익명 근거 A·B를 보냅니다. 로컬 ID, 코드, 파일, 경로는
-                제외합니다. 인증과 계정 확인에는 전용 계정 정보가 사용됩니다.
-              </p>
+              {recorded ? (
+                <p>
+                  접수한 요청의 기록입니다. 다시 조회해도 새 요청을 보내지
+                  않습니다.
+                </p>
+              ) : (
+                <p>
+                  수치와 익명 근거 A·B를 보냅니다. 로컬 ID, 코드, 파일, 경로는
+                  제외합니다. 인증과 계정 확인에는 전용 계정 정보가 사용됩니다.
+                </p>
+              )}
               <details>
-                <summary>모델에 보낼 본문과 전송 대상</summary>
+                <summary>
+                  {recorded
+                    ? "요청 당시 본문과 전송 대상"
+                    : "모델에 보낼 본문과 전송 대상"}
+                </summary>
                 <p>
                   chatgpt.com · GET /backend-api/wham/accounts/check · POST
                   /backend-api/codex/responses
                 </p>
                 <pre>{wire}</pre>
               </details>
-              <p>
-                분석 1건 · 계정 확인 1회 + 모델 요청 1회 · 확인 화면을 연 뒤
-                최대 5분 · 응답을 잃어도 재전송하지 않습니다.
-              </p>
+              {!recorded && (
+                <p>
+                  분석 1건 · 계정 확인 1회 + 모델 요청 1회 · 확인 화면을 연 뒤
+                  최대 5분 · 응답을 잃어도 재전송하지 않습니다.
+                </p>
+              )}
               {!record && ready && (
                 <button
                   type="button"
