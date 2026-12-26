@@ -16,6 +16,10 @@ V1 = "695935c5a27d6d544fe94b40d1dba3f2058934af"
 GPU = "d29fa07ea3e2fc8c9c092fcaf55389d98e77bc49"
 REVIEW = "67016566f8948b2940620cb70c940559fe2efc84"
 REVIEW_HASH = "35d4514d9ccb95840460af54edcc17565a25cd95bc7e172bafdcba7d96143781"
+EXCHANGE = "2b5ed6e56a8ce5361dbc49c762fee7b2a7692dda"
+EXCHANGE_START = "239eec7189915117e9dda0ff280b256845dab0e233753c16151553259e2b65c6"
+EXCHANGE_PATCH = "99e70a4b8b4fe586fba831e578c29099b6fa31c8d2656930a9908891b41c7fef"
+EXCHANGE_RESULT = "c4461da9b4388522595f498ec9c5113d13d846f0413a7e1ce87944af0341c0ee"
 PATCH = "fc6aa12d855a30d68da5941eb3a4f11e9dc35077a6ebc0bbfd2231351f310044"
 PATHS = "540a6d70bd7ba814e328feddee971a984a00e695639f27100698c6128bae4347"
 
@@ -66,17 +70,20 @@ def write_tree(root, files):
             stream.write(data)
 
 
+def patched_copy(root, base, patch):
+    write_tree(root, base)
+    command = ["patch", "-s", "-p1", "--batch", "--forward", "--fuzz=0", "--no-backup-if-mismatch"]
+    for options in (["--dry-run"], []):
+        subprocess.run([*command, *options], input=patch, cwd=root, check=True)
+    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
 def apply_verified(base, evidence, temp):
     patch = (evidence / "Final-gpu.patch").read_bytes()
     inventory = (evidence / "Final-paths.tsv").read_bytes()
     if (sha(patch), sha(inventory)) != (PATCH, PATHS):
         raise ValueError("unexpected handoff package")
-    root = temp / "verified"
-    write_tree(root, base)
-    command = ["patch", "-s", "-p1", "--batch", "--forward", "--fuzz=0", "--no-backup-if-mismatch"]
-    for options in (["--dry-run"], []):
-        subprocess.run([*command, *options], input=patch, cwd=root, check=True)
-    output = {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    output = patched_copy(temp / "verified", base, patch)
     changed = {
         name: (sha(base.get(name)), sha(blob))
         for name, blob in output.items()
@@ -158,6 +165,25 @@ def manifest(files):
     return "".join(f"{sha(files[name])}  {name}\n" for name in sorted(files)).encode()
 
 
+def reviewed_exchange(temp, combined, gpu_base):
+    """Resolve just the two overlapping files at EXCHANGE in the private copy.
+
+    V1 keeps attachment and withdrawal types, trial proposals and stream framing.
+    GPU-only advice validates its complete bounded reply before forwarding it.
+    Subsequent GPU edits still go through replay and can raise a new conflict.
+    """
+    paths = ("server/airm/conversations.py", "server/airm/model_relay.py")
+    pair = {p: combined[p] for p in paths}
+    patch = (SOURCE / "tests/fixtures/gpu-advice.patch").read_bytes()
+    if sha(manifest(pair)) != EXCHANGE_START or sha(patch) != EXCHANGE_PATCH:
+        raise ValueError("review required: GPU advice and V1 conversation inputs")
+    resolved = patched_copy(temp / "exchange", pair, patch)
+    if sha(manifest(resolved)) != EXCHANGE_RESULT:
+        raise ValueError("unexpected GPU advice and V1 conversation result")
+    combined.update(resolved)
+    gpu_base.update({p: git("show", f"{EXCHANGE}:{p}") for p in paths})
+
+
 def patch_file(name, original, updated):
     return "".join(
         difflib.unified_diff(
@@ -213,7 +239,12 @@ def prepare(evidence, parent, develop, gpu, *, gpu_test_streams=False):
         if fixed != REVIEW_HASH:
             raise ValueError("reconstructed tree does not match the reviewed files")
         replay(work, combined, reviewed, dev_tree)
-        replay(work, combined, tree(GPU), gpu_tree)
+        gpu_base = tree(GPU)
+        history = git("rev-list", "--ancestry-path", f"{GPU}..{gpu_head}").splitlines()
+        exchange = EXCHANGE.encode() in history
+        if exchange:
+            reviewed_exchange(work, combined, gpu_base)
+        replay(work, combined, gpu_base, gpu_tree)
     raw = manifest(combined)
     archive_patch = align_archive_fixture(combined)
     patch = complete_test_streams(combined) if gpu_test_streams else None
@@ -230,6 +261,9 @@ def prepare(evidence, parent, develop, gpu, *, gpu_test_streams=False):
     report = (
         f"develop {dev_head}\ngpu {gpu_head}\nreview {fixed}\nsource {sha(manifest(combined))}\n"
     )
+    if exchange:
+        report += f"exchange {EXCHANGE}\nexchange_patch {EXCHANGE_PATCH}\n"
+        report += f"exchange_before {EXCHANGE_START}\nexchange_after {EXCHANGE_RESULT}\n"
     if patch or archive_patch:
         report += f"unadjusted {sha(raw)}\n"
     if archive_patch:

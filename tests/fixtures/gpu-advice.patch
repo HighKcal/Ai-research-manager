@@ -1,0 +1,74 @@
+--- a/server/airm/conversations.py
++++ b/server/airm/conversations.py
+@@ -10 +10 @@
+-from . import gpu_consult
++from . import gpu_consult, gpu_metrics
+@@ -343 +343,3 @@
+-def create_conversation(key: str, body: Open | gpu_consult.Open, api: Api):
++def create_conversation(key: str, body: Open | gpu_consult.Open | gpu_metrics.Open, api: Api):
++    if isinstance(body, gpu_metrics.Open):
++        return gpu_consult.open_metrics(key, body, api)
+@@ -425,2 +427,2 @@
+-def create_task(key: str, body: Begin | gpu_consult.Task, api: Api):
+-    if isinstance(body, gpu_consult.Task):
++def create_task(key: str, body: Begin | gpu_consult.Task | gpu_consult.MetricsTask, api: Api):
++    if isinstance(body, (gpu_consult.Task, gpu_consult.MetricsTask)):
+@@ -618 +620 @@
+-    mode: Literal["gpu_simulation"] | None = None,
++    mode: Literal["gpu_simulation", "gpu_metrics"] | None = None,
+@@ -620,2 +622,2 @@
+-    if mode == "gpu_simulation":
+-        return gpu_consult.detail(api, key, project_id)
++    if mode:
++        return gpu_consult.detail(api, key, project_id, external=mode == gpu_metrics.MODE)
+--- a/server/airm/model_relay.py
++++ b/server/airm/model_relay.py
+@@ -318,0 +319,9 @@
++@dataclass(frozen=True)
++class Projection:
++    """A narrower request and bounded, verified event stream for an advice-only peer."""
++
++    request: Callable[[bytes], bytes]
++    check_stream: Callable[[bytes], None]
++    before_contact: Callable[[bool], None]
++
++
+@@ -324,0 +334 @@
++    projection: Projection | None = None
+@@ -389,0 +400,3 @@
++                        if routing.projection:
++                            routing.check(auth)
++                            routing.projection.before_contact(False)
+@@ -454 +467,2 @@
+-            relay.failure = None
++            if not routing or not routing.projection:
++                relay.failure = None
+@@ -468 +482,7 @@
+-                if grant["trial"]:
++                projection = routing.projection if routing else None
++                if projection:
++                    require(grant.get("trial") is False and not relay.failure, "model_scope", 403)
++                    data = projection.request(data)
++                    require(0 < len(data) <= 16384, "model_size")
++                    validate(data, grant["model"])
++                elif grant["trial"]:
+@@ -486,0 +507,3 @@
++                    if routing and projection:
++                        routing.check(auth)
++                        projection.before_contact(True)
+@@ -500 +523,11 @@
+-                    first = stream_start(reply, grant["model"])
++                    # A tool call must never reach the advice-only CLI, even as a delta.
++                    if projection:
++                        first = reply.read(256 * 1024 + 1)
++                        require(
++                            0 < len(first) <= 256 * 1024 and not relay.stopping.is_set(),
++                            "model_overflow",
++                            403,
++                        )
++                        projection.check_stream(first)
++                    else:
++                        first = stream_start(reply, grant["model"])
+@@ -506,0 +540,2 @@
++                    if projection:
++                        return
