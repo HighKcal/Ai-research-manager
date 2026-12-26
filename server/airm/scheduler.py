@@ -6,7 +6,20 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from . import desktop, devices, occupancy, training, units
+from . import (
+    desktop,
+    devices,
+    gpu_failures,
+    gpu_plans,
+    gpu_profile,
+    gpu_profiles,
+    gpu_queue,
+    gpu_reports,
+    gpu_resume,
+    occupancy,
+    training,
+    units,
+)
 from .actor import ticks
 from .common import Problem, Record, boot_id, decode, encode, now, require, uid
 from .db import DB, Store, all_rows, available, control, event, expect
@@ -39,7 +52,9 @@ GUARD_REASONS = {
 }
 
 
-def check_gpu(plan: Record, blocked: dict[str, str], trial: devices.Observer | None = None) -> None:
+def check_gpu(
+    plan: Record, blocked: dict[str, str], trial: devices.Observer | None = None
+) -> Record | None:
     """Share only device-wide negative readings during this tick. Never cache an idle grant."""
     uuid = plan["gpu_uuid"]
     if isinstance(trial, occupancy.Admission):
@@ -53,7 +68,7 @@ def check_gpu(plan: Record, blocked: dict[str, str], trial: devices.Observer | N
         if scope in blocked:
             raise Problem(409, blocked[scope])
         try:
-            devices.desktop_reading(plan, trial)
+            return devices.desktop_reading(plan, trial)
         except Problem as exc:
             if exc.code in ("busy", "gpu_load", "probe_error", "absent"):
                 blocked[scope] = exc.code
@@ -82,6 +97,9 @@ def boot_check(store: Store):
             return
     with store.tx(True) as db:
         if control(db)["boot"] != current:
+            from .gpu_plans import stop_all
+
+            stop_all(db, "boot_changed")
             db.execute(
                 "UPDATE control SET boot=?,paused=1,queue_version=queue_version+1,generation=?",
                 (current, uid()),
@@ -226,6 +244,10 @@ def read_evidence(root: Path, row: Record) -> Record:
 def finalize(store: Store, row: Record, evidence: Record):
     """One terminal order for normal operation, boot changes and prior-worker recovery."""
     key = row["run_id"]
+    # Discard stale callbacks before sealing files or rescanning a long trace.
+    with store.tx() as db:
+        expect(owned(db, key, row["token"]), row["version"])
+        headroom = gpu_profile.margin(db, row)
     folder = store.root / "runs" / key
     changes = read_evidence(folder, row)
     guard = changes.pop("reason", None)
@@ -267,14 +289,45 @@ def finalize(store: Store, row: Record, evidence: Record):
                 if facts["signal"]
                 else "exit_" + str(facts["exit_code"])
             )
+    observation = None
+    if gpu_profile.eligible(facts) and facts["started_at"] and facts["ended_at"]:
+        report = gpu_reports.collect(facts, folder, data) if facts["plan"].get("gpu") else None
+        observation = gpu_profile.observe(
+            folder, facts, data.get("cuda_trace_id"), headroom_mib=headroom
+        )
+        if report:
+            gpu_reports.attach(facts, observation, report)
+        if (
+            final == "failed" and (guard or not report or report["status"] != "checkpoint_exit")
+        ) or (report and report["status"] == "failed"):
+            observation["details"]["failure"] = gpu_failures.classify(
+                facts, evidence, observation, guard, folder, bool(data.get("cuda_trace_id"))
+            )
+        if data.get("cuda_trace_id") and observation["details"].get("reason") in (
+            "trace_changed",
+            "trace_missing",
+            "unsafe_file",
+            "unsafe_path",
+        ):
+            data.update(collection="invalid", collection_reason="cuda_evidence", metrics=None)
+    if facts["plan"].get("gpu", {}).get("purpose") == "probe":
+        data.update(collection=None, collection_reason=None, metrics=None)
     with store.tx(True) as db:
         current = owned(db, key, row["token"])
         expect(current, row["version"])
         require(current["state"] in OCCUPIED, "invalid_transition", 409)
+        artifact_ids: dict[str, str] = {}
+        if observation is not None:
+            summary = observation["details"].get("report") or {}
+            if summary.get("checkpoint"):
+                artifact_ids = {name[4:]: uid() for name in gpu_resume.hashes(summary)}
+                summary["checkpoint"]["artifact_ids"] = artifact_ids
+            gpu_queue.match_probes(db, facts, observation)
+            gpu_profile.save(db, facts, observation)
         for name, entry in data["files"].items():
             db.execute(
                 "INSERT INTO artifacts VALUES(?,?,?,?,?)",
-                (uid(), key, name, entry["size"], entry["sha256"]),
+                (artifact_ids.get(name) or uid(), key, name, entry["size"], entry["sha256"]),
             )
         update(
             db,
@@ -353,6 +406,8 @@ class Scheduler:
         self.cuda_batch = cuda_batch
         self.stopping = stopping
         self.next_device = 0.0
+        self.gpu = gpu_queue.Dispatch(store, stopping)
+        self.reading: Record | None = None
 
     def recover(self, row: Record):
         try:
@@ -366,8 +421,38 @@ class Scheduler:
     def clear_services(self) -> bool:
         # Unknown services prevent dispatch. They must not strand our own proven,
         # already released services based on enumeration order.
+        # A previous worker may have removed a unit immediately before dying.
+        # Only reconcile runs already released *before* this inventory, with
+        # their saved, independently validated terminal service evidence.
+        with self.store.tx() as db:
+            released = all_rows(
+                db,
+                "SELECT * FROM runs WHERE released_at IS NOT NULL AND cleaned_at IS NULL AND boot=?",
+                boot_id(),
+            )
+        present = units.units()
         clear = True
-        for unit in units.units():
+        for row in released:
+            if row["unit"] in present:
+                continue
+            proof = row["unit_result"] or {}
+            try:
+                known = (
+                    not row["invocation"]
+                    and not row["consumed_at"]
+                    and proof.get("confirmed") == "service_not_created"
+                ) or units.finished(row, proof)
+            except Problem, ValueError, TypeError, KeyError:
+                known = False
+            if not known:
+                clear = False
+                continue
+            with self.store.tx(True) as db:
+                db.execute(
+                    "UPDATE runs SET cleaned_at=? WHERE run_id=? AND token=? AND released_at=? AND cleaned_at IS NULL",
+                    (now(), row["run_id"], row["token"], row["released_at"]),
+                )
+        for unit in present:
             with self.store.tx() as db:
                 row = db.execute(
                     "SELECT * FROM runs WHERE unit=? AND released_at IS NOT NULL "
@@ -386,6 +471,7 @@ class Scheduler:
         return clear
 
     def readiness(self, row: Record, blocked: dict[str, str]) -> Problem | None:
+        self.reading = None
         try:
             available(self.store.root)
             plan = row["plan"]
@@ -407,7 +493,16 @@ class Scheduler:
                     check_gpu(plan, blocked, trial)
             verify_environment(plan)
             if row["device"] == "gpu":
-                check_gpu(plan, blocked, trial)
+                fresh = check_gpu(plan, blocked, trial)
+                if plan.get("gpu"):
+                    require(fresh, "gpu_unverified", 409)
+                    assert fresh
+                    self.reading = fresh | {
+                        "host": gpu_profiles.host_budget(self.store.root, plan),
+                        "observed_ns": fresh.get("observed_ns", time.monotonic_ns()),
+                    }
+                    with self.store.tx() as db:
+                        gpu_queue.check_start(db, row, self.reading)
         except Problem as exc:
             if failure_reason(exc) == "storage_busy":
                 # SQLite contention is retried by the worker, not recorded as GPU usage.
@@ -443,8 +538,10 @@ class Scheduler:
             else:
                 occupied = None
             state = control(db)
+            delegated = gpu_queue.active(db)
             if (
-                not occupied
+                not delegated
+                and not occupied
                 and not db.execute(
                     "SELECT 1 FROM runs WHERE state IN ('queued','held') OR "
                     "(released_at IS NOT NULL AND cleaned_at IS NULL AND boot=?) LIMIT 1",
@@ -452,6 +549,9 @@ class Scheduler:
                 ).fetchone()
             ):
                 return
+        if delegated:
+            with self.store.tx(True) as db:
+                gpu_plans.expire(db)
         if occupied:
             self.recover(occupied)
             self.next_device = 0
@@ -469,6 +569,9 @@ class Scheduler:
             }:
                 raise
             hold = "service_query"
+        if delegated and (state["paused"] or hold or state["boot"] != boot_id()):
+            with self.store.tx(True) as db:
+                gpu_queue.process(db, stopped_only=True)
         if state["paused"] or state["boot"] != boot_id():
             return
         if hold:
@@ -480,6 +583,8 @@ class Scheduler:
             for row in ready:
                 self.reevaluate(row, Problem(409, hold))
             return
+        if delegated:
+            self.gpu.advance()
         with self.store.tx() as db:
             rows = all_rows(
                 db, "SELECT * FROM runs WHERE state IN ('queued','held') ORDER BY rowid"
@@ -508,6 +613,22 @@ class Scheduler:
                 continue
             issue = self.readiness(r, gpu_blocked)
             if issue:
+                if r["plan"].get("gpu") and issue.code in (
+                    "gpu_probe_time",
+                    "gpu_meter",
+                    "gpu_expired",
+                    "profile_changed",
+                    "gpu_limit",
+                    "gpu_consent",
+                    "gpu_recovery_proof",
+                    "gpu_probe_changed",
+                    "gpu_checkpoint",
+                ):
+                    with self.store.tx(True) as db:
+                        current = run_row(db, r["run_id"])
+                        expect(current, r["version"])
+                        update(db, current, "cancelled", reason=issue.code)
+                    continue
                 if r["reason"] != issue.code or r["reconcile_at"]:
                     self.reevaluate(r, issue)
                 continue
@@ -518,7 +639,12 @@ class Scheduler:
                 # Once a reservation exists it must follow normal recovery, even on stop.
                 if self.stopping and self.stopping():
                     return
-                chosen = reserve(db, r, cuda_batch=self.cuda_batch)
+                chosen = reserve(db, r, cuda_batch=self.cuda_batch, gpu_reading=self.reading)
+            if self.stopping and self.stopping():
+                with self.store.tx(True) as db:
+                    chosen = block(db, chosen, "worker_stopped")
+                finalize(self.store, chosen, {"confirmed": "service_not_created"})
+                return
             try:
                 units.start(self.store, chosen)
             except Problem as exc:

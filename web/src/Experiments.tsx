@@ -10,6 +10,10 @@ import {
 } from "lucide-react";
 import { BatchEditor } from "./BatchEditor";
 import { Training } from "./Training";
+import { GpuObservation, PressureInfo } from "./GpuObservation";
+import { ProfileManager, ChoiceRecord, ControlDifferences } from "./GpuAdvisor";
+import { grade, isProbe, type GPUPlan } from "./gpu";
+import { GpuPlans, purposeName } from "./GpuPlans";
 import {
   gpuStart,
   gpuWarning,
@@ -116,6 +120,7 @@ function RowDelta({
       </b>
       <small className={c.direction ?? ""}>
         {c.direction && label(c.direction)}
+        {c.comparability && " · " + grade(c.comparability)}
       </small>
     </>
   );
@@ -184,7 +189,9 @@ function Results({
         </div>
         {!rows.length && <p>해당 상태의 실행이 없습니다.</p>}
         {rows.map((r) => {
-          const base = lookup.get(w.route.baseline || r.baseline_id || "");
+          const base = isProbe(r)
+            ? undefined
+            : lookup.get(w.route.baseline || r.baseline_id || "");
           const c = readings.get(r.run_id);
           return (
             <button
@@ -195,7 +202,10 @@ function Results({
             >
               <span className="condition">
                 <strong>
-                  {r.position}. {r.name}
+                  {r.gpu_attempt
+                    ? purposeName(r.gpu_attempt) + " · "
+                    : r.position + ". "}
+                  {r.name}
                 </strong>
                 <small className="mono">{short(r.run_id)}</small>
                 {c && Object.keys(c.changed).length > 0 && (
@@ -211,7 +221,9 @@ function Results({
                 {r.reason && <small>{reasonText(r.reason)}</small>}
               </span>
               <span className="collection">
-                {r.collection ? (
+                {isProbe(r) ? (
+                  <small>비교 제외</small>
+                ) : r.collection ? (
                   <Badge state={r.collection} />
                 ) : (
                   <small>수집 전</small>
@@ -242,7 +254,7 @@ function Results({
               </span>
               <span className="delta">
                 <small className="narrow">차이</small>
-                <RowDelta base={base} r={r} c={c} />
+                {isProbe(r) ? "—" : <RowDelta base={base} r={r} c={c} />}
               </span>
               <ChevronRight />
             </button>
@@ -260,10 +272,14 @@ function RunList({ w }: { w: Workspace }) {
     () => snap.batches.flatMap((b) => b.runs),
     [snap.batches],
   );
-  const lookup = useMemo(() => new Map(rows.map((r) => [r.run_id, r])), [rows]);
+  const comparable = useMemo(() => rows.filter((r) => !isProbe(r)), [rows]);
+  const lookup = useMemo(
+    () => new Map(comparable.map((r) => [r.run_id, r])),
+    [comparable],
+  );
   const allPairs = useMemo(
     () =>
-      rows.flatMap((target) => {
+      comparable.flatMap((target) => {
         const base = lookup.get(route.baseline || target.baseline_id || "");
         return base &&
           base !== target &&
@@ -273,7 +289,7 @@ function RunList({ w }: { w: Workspace }) {
           ? [{ base, target }]
           : [];
       }),
-    [rows, lookup, route.baseline],
+    [comparable, lookup, route.baseline],
   );
   const pairs = useMemo(() => allPairs.slice(0, limit), [allPairs, limit]);
   const values = useComparisons(w, pairs);
@@ -296,7 +312,7 @@ function RunList({ w }: { w: Workspace }) {
                 기준 실행을 찾을 수 없습니다
               </option>
             )}
-            {rows.map((r) => (
+            {comparable.map((r) => (
               <option key={r.run_id} value={r.run_id}>
                 {description(r)} · {label(r.state)}
               </option>
@@ -339,7 +355,7 @@ function RunList({ w }: { w: Workspace }) {
 function Pair({ w }: { w: Workspace }) {
   const comparison = w.snap.comparison!;
   const { base, target, delta } = comparison;
-  const runs = w.snap.batches.flatMap((b) => b.runs);
+  const runs = w.snap.batches.flatMap((b) => b.runs).filter((r) => !isProbe(r));
   const same = base.run_id === target.run_id;
   const rows: [string, (r: Run) => string][] = [
     ["실행 ID", (r) => r.run_id],
@@ -441,6 +457,7 @@ function Pair({ w }: { w: Workspace }) {
           {!Object.keys(comparison.changed).length && "기록된 차이 없음"}
         </div>
       )}
+      <ControlDifferences c={comparison} />
       <div className="hypothesis">
         <span>가설 · {target.hypothesis?.statement || "등록하지 않음"}</span>
         <Badge state={comparison.hypothesis} />
@@ -547,6 +564,16 @@ function Output({ log, w }: { log: Log; w: Workspace }) {
 
 function RunView({ w }: { w: Workspace }) {
   const r = w.snap.run!;
+  const tag = r.plan.gpu,
+    probe = tag?.purpose === "probe";
+  const verdict =
+    r.probe_status === "passed"
+      ? "시험 통과"
+      : r.probe_status === "failed"
+        ? "시험 실패"
+        : r.probe_status
+          ? "검증 미완료"
+          : "판정 없음";
   const vram = r.resources.map((s) => runVram(s.gpu));
   const samples = vram.filter((v) => v !== null);
   const p = w.snap.project!;
@@ -618,7 +645,11 @@ function RunView({ w }: { w: Workspace }) {
               " · " + reasonText(r.reason)}
           </span>
           {r.exit_code !== null && <span>종료 코드 {r.exit_code}</span>}
-          <span>지표 · {r.collection ? label(r.collection) : "수집 전"}</span>
+          <span>
+            {probe
+              ? verdict
+              : "지표 · " + (r.collection ? label(r.collection) : "수집 전")}
+          </span>
         </div>
         {r.plan.research && (
           <>
@@ -662,7 +693,32 @@ function RunView({ w }: { w: Workspace }) {
             </p>
           )}
       </section>
-      {w.snap.comparison ? (
+      {r.gpu_choice && <ChoiceRecord choice={r.gpu_choice} />}
+      {tag && (
+        <section className="panel gpu-panel">
+          <b>
+            {purposeName(tag)} · {tag.ordinal}번째 시도
+          </b>
+          <p>
+            GPU 계획 <code>{tag.gpu_plan_id}</code>
+          </p>
+          <p>
+            실행 조합 <code>{JSON.stringify(r.plan.parameters)}</code>
+          </p>
+          {probe && <p>사전 시험은 성능 비교와 가설 판정에서 제외됩니다.</p>}
+          <details>
+            <summary>적용 계획과 단계별 검증</summary>
+            <pre>
+              {JSON.stringify(
+                { tag, details: r.gpu_summary?.details },
+                null,
+                2,
+              )}
+            </pre>
+          </details>
+        </section>
+      )}
+      {probe ? null : w.snap.comparison ? (
         <Pair w={w} />
       ) : (
         <div className="spread alert" role="status">
@@ -689,7 +745,11 @@ function RunView({ w }: { w: Workspace }) {
           </dd>
           <dt>지표 수집</dt>
           <dd>
-            {r.collection ? label(r.collection) : "확정 전"}{" "}
+            {probe
+              ? "시험 · " + verdict
+              : r.collection
+                ? label(r.collection)
+                : "확정 전"}{" "}
             {r.collection_reason && (
               <Diagnostic
                 code={r.collection_reason}
@@ -786,13 +846,21 @@ function RunView({ w }: { w: Workspace }) {
                 onClick={() => {
                   if (
                     confirm(
-                      "아직 시작하지 않은 ‘" + r.name + "’ 실행을 취소할까요?",
+                      tag
+                        ? "‘" +
+                            r.name +
+                            "’ 실행을 취소하면 GPU 계획 " +
+                            short(tag.gpu_plan_id) +
+                            "의 남은 시험과 본 실행도 중지됩니다. 중지할까요?"
+                        : "아직 시작하지 않은 ‘" +
+                            r.name +
+                            "’ 실행을 취소할까요?",
                     )
                   )
                     void w.write("/runs/" + r.run_id + "/cancel", r.version);
                 }}
               >
-                실행 취소
+                {tag ? "실행 취소 및 GPU 계획 중지" : "실행 취소"}
               </button>
             )}
             {w.me.role === "admin" && ["held", "unknown"].includes(r.state) && (
@@ -805,6 +873,7 @@ function RunView({ w }: { w: Workspace }) {
               </button>
             )}
             {final &&
+              !tag &&
               r.plan.training !== "cuda" &&
               (r.state !== "cancelled" || w.me.role === "admin") && (
                 <button onClick={() => void retry()}>
@@ -834,6 +903,16 @@ function RunView({ w }: { w: Workspace }) {
           title="자원 사용량"
           detail={"실행 서비스 전체 · " + resourceSummary(r.resources)}
         />
+        {r.gpu_summary && <GpuObservation summary={r.gpu_summary} />}
+        <PressureInfo pressure={r.recent_pressure} live />
+        {r.resource_error && (
+          <p role="alert">
+            최근 자원 기록의 형식이나 실행 ID를 확인할 수 없습니다.
+          </p>
+        )}
+        {r.plan.research && r.device === "gpu" && (
+          <h3>최근 관측 · 최대 500행</h3>
+        )}
         {r.device === "gpu" && (
           <p>
             실행 VRAM ·{" "}
@@ -841,7 +920,8 @@ function RunView({ w }: { w: Workspace }) {
               ? "표본 최대 " + Math.max(...samples).toFixed(1) + " MiB"
               : "결측"}{" "}
             · {samples.length}/{vram.length}개 관측
-            {r.metrics?.source === "simulated" && " · 모의"}
+            {(r.resource_source ?? r.metrics?.source) === "simulated" &&
+              " · 모의"}
           </p>
         )}
         {r.resources.length < 3 && (
@@ -941,10 +1021,16 @@ function RunView({ w }: { w: Workspace }) {
 
 export function Experiments({ w }: { w: Workspace }) {
   const p = w.snap.project!;
-  const [creating, set] = useState(false);
+  const [creating, set] = useState<boolean | GPUPlan>(false);
   if (w.snap.run) return <RunView key={w.snap.run.run_id} w={w} />;
   if (creating && p.state === "active")
-    return <BatchEditor w={w} done={() => set(false)} />;
+    return (
+      <BatchEditor
+        w={w}
+        done={() => set(false)}
+        prior={creating === true ? undefined : creating}
+      />
+    );
   const runs = w.snap.batches.flatMap((b) => b.runs);
   return (
     <>
@@ -958,6 +1044,8 @@ export function Experiments({ w }: { w: Workspace }) {
           </button>
         )}
       </Title>
+      <ProfileManager w={w} />
+      <GpuPlans key={p.project_id} w={w} reopen={set} />
       {!w.snap.batches.length && (
         <Empty title="등록된 실험이 없습니다">
           {!p.spec.entry ? (

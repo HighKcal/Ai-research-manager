@@ -11,13 +11,25 @@ from fastapi.responses import StreamingResponse
 from pydantic import Field
 from starlette.background import BackgroundTask
 
+from . import gpu_comparison, gpu_profile, gpu_profiles
 from .access import Api, Id, Withdrawal, Write
 from .catalog import project
-from .common import Record, boot_id, decode, now, require, uid
+from .common import Problem, Record, boot_id, decode, now, require, uid
 from .db import DB, all_rows, available, control, event, expect, one
 from .evidence import for_run
 from .files import beneath, read_fd, root_handle, stream_hash
-from .jobs import TERMINAL, Batch, add_batch, batch_summary, run_row, runtime, slot, submit, update
+from .jobs import (
+    TERMINAL,
+    Batch,
+    add_batch,
+    batch_summary,
+    check_training_purpose,
+    run_row,
+    runtime,
+    slot,
+    submit,
+    update,
+)
 from .results import compare
 
 router = APIRouter()
@@ -67,10 +79,12 @@ def run_view(db: DB, key: str, history: bool = False, project_id: str | None = N
 @router.post("/projects/{key}/batches")
 def batch(key: str, body: Batch, api: Api):
     env: Record = {}
+    choices: dict[int, Record] = {}
 
     def prepare(db: DB, actor: Record):
         p = project(db, key)
         expect(p, body.version)
+        contexts = gpu_profiles.choices_for(db, p, body)
 
         def collect():
             available(api.store.root)
@@ -82,10 +96,15 @@ def batch(key: str, body: Batch, api: Api):
                 # the supervisor independently rehash it before the run can start.
                 host = selected_runtime(host, p["spec"]["research_environment"])
             env.update(host)
+            cache: dict[str, Record] = {}
+            for pos, ctx in contexts.items():
+                choices[pos] = gpu_profiles.inspect_context(api.store, ctx, env, cache=cache)
 
         return collect
 
-    return api.write(body, lambda db, a: submit(db, key, a, body, env), status=201, prepare=prepare)
+    return api.write(
+        body, lambda db, a: submit(db, key, a, body, env, choices), status=201, prepare=prepare
+    )
 
 
 @router.get("/batches/{key}")
@@ -118,6 +137,12 @@ def cancel(key: str, body: Cancel, api: Api):
         body.check_registration(db, row["project_id"])
         expect(row, body.version)
         require(row["state"] in ("held", "queued") and not row["token"], "already_reserved", 409)
+        from . import gpu_plans, gpu_queue
+
+        attempt = gpu_queue.attempt(db, row)
+        if attempt:
+            gpu_plans.stop(db, gpu_plans.get(db, attempt["gpu_plan_id"]), "user_cancelled")
+            return updated(run_row(db, key))
         return updated(update(db, row, "cancelled", reason="user_cancelled"))
 
     return api.write(body, commit)
@@ -132,8 +157,15 @@ def retry(key: str, body: Retry, api: Api):
         expect(p, body.project_version)
         require(r["state"] in TERMINAL and r["plan_hash"] == body.plan_hash, "not_final", 409)
         require(r["plan"].get("training") != "cuda", "new_pair_required", 409)
+        require(
+            "gpu" not in r["plan"]
+            and not db.execute("SELECT 1 FROM gpu_attempts WHERE run_id=?", (key,)).fetchone(),
+            "gpu_new_plan",
+            409,
+        )
         if r["state"] == "cancelled":
             require(a["role"] == "admin", "admin_only", 403)
+        check_training_purpose(db, p, gpu_profiles.revision(db, p, r["revision_id"]), r["plan"])
         return add_batch(
             db,
             p,
@@ -183,7 +215,7 @@ def resume(body: Resume, api: Api):
     return api.write(body, commit, admin=True)
 
 
-def recent_samples(folder: int, key: str) -> list[Record]:
+def recent_samples(folder: int, key: str, row: Record | None = None) -> list[Record]:
     # A long experiment may have millions of readings. Ignore only an incomplete
     # final line and never read the entire trace for a dashboard refresh.
     try:
@@ -195,13 +227,18 @@ def recent_samples(folder: int, key: str) -> list[Record]:
                 start = max(0, end - 65536)
                 block = os.pread(fd, end - start, start)
                 require(len(block) == end - start, "resource_mismatch", 409)
+                require(len(chunks) < 2 + lines, "resource_mismatch", 409)
                 lines += block.count(b"\n")
                 chunks.append(block)
                 end = start
             result = []
+            previous = 0
             for line in b"".join(reversed(chunks)).split(b"\n")[:-1][-500:]:
+                require(len(line) < gpu_profile.MAX_LINE, "resource_mismatch", 409)
                 value = decode(line)
                 require(value["run_id"] == key, "resource_mismatch", 409)
+                if row is not None:
+                    previous = gpu_profile.check_sample(value, row, previous)
                 result.append(value)
             return result
     except FileNotFoundError:
@@ -211,14 +248,27 @@ def recent_samples(folder: int, key: str) -> list[Record]:
 def detail_row(db: DB, root: Path, key: str, history: bool, project_id: str | None) -> Record:
     r = run_view(db, key, history, project_id)
     r.pop("token")
-    resources = []
-    folder = root / "runs" / key
-    if folder.exists():
-        with root_handle(folder) as fd:
-            resources = recent_samples(fd, key)
+    summary = None
+    if gpu_profile.eligible(r):
+        observation = gpu_profile.stored(db, key)
+        if observation is not None:
+            summary = gpu_profile.public(observation)
+        elif r["state"] in TERMINAL:
+            reason = (
+                "not_started"
+                if not r["started_at"]
+                else "interval_missing"
+                if not r["ended_at"]
+                else "legacy"
+            )
+            summary = gpu_profile.public(gpu_profile.empty(reason) | {"source": "unknown"})
     return {
         **r,
-        "resources": resources,
+        "gpu_summary": summary,
+        "gpu_headroom_mib": gpu_profile.margin(db, r) if gpu_profile.eligible(r) else None,
+        "gpu_choice": gpu_profiles.choice_for(db, key),
+        "probe_status": ((summary or {}).get("details") or {}).get("probe_status"),
+        "resource_source": gpu_profile.origin(r) if gpu_profile.eligible(r) else None,
         "citations": for_run(db, root, key),
         "resource_window": 500,
         "history": all_rows(db, "SELECT * FROM run_history WHERE run_id=? ORDER BY version", key),
@@ -228,7 +278,46 @@ def detail_row(db: DB, root: Path, key: str, history: bool, project_id: str | No
 
 @router.get("/runs/{key}")
 def detail(key: str, api: Api, history: bool = False, project_id: str | None = None):
-    return api.read(lambda db, a: detail_row(db, api.store.root, key, history, project_id))
+    def view(db: DB, actor: Record):
+        return detail_row(db, api.store.root, key, history, project_id)
+
+    result = api.read(view)
+    folder = api.store.root / "runs" / key
+    resources = []
+    issue = None
+    if folder.exists():
+        try:
+            with root_handle(folder) as fd:
+                resources = recent_samples(
+                    fd, key, result if gpu_profile.eligible(result) else None
+                )
+        except OSError as exc:
+            if not gpu_profile.eligible(result):
+                raise Problem(503, "storage_error") from exc
+            issue = "storage_error"
+        except Problem, ValueError, TypeError, KeyError, RecursionError:
+            if not gpu_profile.eligible(result):
+                raise
+            issue = "resource_mismatch"
+    if (result["gpu_summary"] or {}).get("details", {}).get("reason") == "legacy":
+        # Reconstruct only for an explicit detail request. Never persist as measured history.
+        reconstructed = gpu_profile.observe(api.store.root / "runs" / key, result)
+        result["gpu_summary"] = gpu_profile.public(reconstructed) | {"legacy": True}
+    # The trace may outlive the session or the current version. Recheck after slow I/O.
+    current = api.read(lambda db, a: run_view(db, key, history, project_id))
+    require(current["generation"] == result["generation"], "stale", 409)
+    if current["version"] != result["version"]:
+        # A normal transition during polling should not lock the UI.
+        result = api.read(view)
+        resources = []
+    pressure = None
+    headroom = result.pop("gpu_headroom_mib", None)
+    if headroom is not None and resources and result["state"] == "running":
+        try:
+            pressure = gpu_profile.recent_pressure(resources, headroom)
+        except Problem, KeyError, TypeError, ValueError:
+            issue = "resource_mismatch"
+    return result | {"resources": resources, "resource_error": issue, "recent_pressure": pressure}
 
 
 def utf8_edge(data: bytes, position: int, *, forward: bool) -> int:
@@ -368,6 +457,8 @@ def comparison(
         base = run_view(db, baseline_id, history, project_id)
         target = run_view(db, target_id, history, base["project_id"])
         require(metric == base["plan"]["evaluation"]["metric"], "wrong_metric")
+        for row in (base, target):
+            row["gpu_comparison"] = gpu_comparison.context(db, row)
         return compare(base, target)
 
     return api.read(view)

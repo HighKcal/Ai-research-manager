@@ -257,6 +257,26 @@ def operation(
         result.update(
             one(db, f"SELECT version,state FROM {table} WHERE {column}=?", result[column])
         )
+    if kind in ("gpu_plan", "gpu_control"):
+        from . import gpu_plans
+
+        result.update(
+            gpu_plans.setting(db)
+            if kind == "gpu_control"
+            else gpu_plans.receipt(db, gpu_plans.get(db, result["gpu_plan_id"]))
+        )
+    if kind == "gpu_advice":
+        from . import gpu_consult
+
+        result = gpu_consult.replay(db, result.get("conversation_id", ""), actor, key)
+    if kind == "gpu_profile":
+        result.update(
+            one(
+                db,
+                "SELECT version,CASE WHEN retired_at IS NULL THEN 'active' ELSE 'retired' END AS state FROM gpu_profiles WHERE profile_id=?",
+                result["profile_id"],
+            )
+        )
     if kind == "request":
         result.update(
             one(
@@ -292,6 +312,14 @@ def operation(
         result.update(one(db, "SELECT version FROM papers WHERE paper_id=?", result["paper_id"]))
     if kind == "batch":
         from .jobs import batch_status
+
+        if "gpu_advice" in result:
+            from . import gpu_consult
+
+            try:
+                gpu_consult.check_batch(db, key, op["project_id"], result)
+            except Problem, TypeError, KeyError, ValueError, AttributeError:
+                result.pop("gpu_advice", None)
 
         result["runs"] = db.execute(
             "SELECT run_id,state,version FROM runs WHERE batch_id=? ORDER BY position",

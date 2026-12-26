@@ -10,7 +10,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from . import desktop, devices, occupancy, research, training, units
+from . import desktop, devices, gpu_meter, gpu_online, occupancy, research, training, units
 from .actor import ticks
 from .catalog import project
 from .common import Problem, Record, boot_id, decode, encode, fingerprint, now, require
@@ -80,10 +80,36 @@ def consume(
 ) -> Record:
     row = owned(db, key, token)
     eligible(db, row, props)
+    from . import gpu_queue, gpu_reports, gpu_resume
+
+    tag = gpu_queue.binding(db, row)
     shared = False
     if row["plan"].get("research"):
         plan = row["plan"]
-        verify_research(project(db, row["project_id"]), row, actual["revision"])
+        verify_research(project(db, row["project_id"]), row, actual["revision"], tag)
+        if tag:
+            gpu_resume.check_copy(db, row, actual)
+            gpu_queue.check_start(
+                db,
+                row,
+                actual["device"]
+                | {
+                    "host": actual["gpu_host"],
+                    "observed_ns": actual["device"].get("observed_ns")
+                    or actual["device"].get("window", {}).get("ended_ns", 0),
+                },
+                copied=tag["purpose"] == "resume",
+            )
+            require(
+                actual["env"].get("AIRM_GPU_SPEC")
+                == (None if tag["level"] == "L1" else encode(gpu_reports.spec(row)))
+                and actual["env"].get("CUDA_VISIBLE_DEVICES") == plan["gpu_uuid"]
+                and actual["env"].get("AIRM_BACKEND") == "cuda"
+                and actual["env"].get("AIRM_SEED") == str(plan["seed"])
+                and all(actual[k] == row[k] for k in ("boot", "invocation", "cgroup")),
+                "gpu_spec",
+                409,
+            )
         require(
             actual["argv"] == plan["argv"]
             and actual["environment"] == plan["environment"]
@@ -243,14 +269,29 @@ def pid_for(group: str, ns_pid: int, started: int, sandbox: int) -> int:
     raise Problem(503, "child_identity")
 
 
-def sample_to(root: Path, row: Record, trial: devices.Observer | None = None):
-    reading = devices.sample(row["run_id"], row["cgroup"], row["plan"], trial)
+def sample_to(
+    root: Path,
+    row: Record,
+    trial: devices.Observer | None = None,
+    *,
+    meter: gpu_meter.Monitor | None = None,
+):
+    args = (row["run_id"], row["cgroup"], row["plan"], trial)
+    if meter:
+        meter.poll()
+        before = meter.member()
+        reading = devices.sample(*args, payload=str(row["pid"]))
+        meter.mark(reading, before)
+    else:
+        reading = devices.sample(*args)
     if (
         not row["plan"].get("research")
         and reading["gpu"]
         and set(reading["gpu"].get("run_vram_bytes", {})) - {str(row["pid"])}
     ):
         reading["errors"].append("external_compute")
+    if row["plan"].get("research") and row["plan"]["device"] == "gpu":
+        reading.update({k: row[k] for k in ("boot", "invocation", "cgroup")})
     with (root / "resources.jsonl").open("ab") as f:
         f.write((encode(reading) + "\n").encode())
         f.flush()
@@ -267,8 +308,12 @@ def monitor(
         if plan.get("research")
         else row["device"] == "gpu"
     )
+    publisher = gpu_online.Publisher(row) if "online" in plan.get("gpu", {}) else None
+    meter = gpu_meter.Monitor(folder, row) if gpu_meter.active(plan) else None
     while True:
-        reading = sample_to(folder, row, trial)
+        reading = (
+            sample_to(folder, row, trial, meter=meter) if meter else sample_to(folder, row, trial)
+        )
         if guarded:
             # PID 1 validates the control channel. No host PID is ever signalled.
             limit = (
@@ -276,6 +321,8 @@ def monitor(
                 if plan.get("research")
                 else training.limit(reading, desktop_trial=trial is not None)
             )
+            if meter and not limit and not gpu_meter.safe(reading):
+                limit = "monitor_lost"
             try:
                 parent.sendall(
                     {
@@ -289,7 +336,13 @@ def monitor(
                 return
             if limit:
                 return
-        if select.select([parent], [], [], 0.4 if guarded or row["device"] == "gpu" else 2)[0]:
+        if publisher:
+            publisher.offer(folder, reading)
+        if meter:
+            meter.confirm(reading)
+        if select.select(
+            [parent], [], [], 0.025 if meter else 0.4 if guarded or row["device"] == "gpu" else 2
+        )[0]:
             return
 
 
@@ -333,10 +386,26 @@ def enter(
         parent, init = socket.socketpair()
         with parent, init, ExitStack() as stack:
             mounts = mount_handles(store, row, stack)
+            if "online" in row["plan"].get("gpu", {}):
+                require("/control" not in mounts, "gpu_boundary", 409)
+                mounts["/control"] = gpu_online.handle(folder, stack)
+            if gpu_meter.active(row["plan"]):
+                require("/meter" not in mounts, "gpu_meter", 409)
+                mounts["/meter"] = stack.enter_context(root_handle(folder / "meter"))
+                require(not os.listdir(mounts["/meter"]), "gpu_meter", 409)
+            if "resume" in actual:
+                from . import gpu_resume
+
+                mounts.update(gpu_resume.handles(folder, actual["resume"]["files"], stack))
             argv = command(
                 store, row, folder, actual["device"], actual["env"], status.fileno(), mounts
             )
             with store.tx(True) as db:
+                tag = row["plan"].get("gpu") or {}
+                if tag.get("allocator_test"):
+                    from . import gpu_plans, gpu_quota
+
+                    gpu_quota.check_runtime(store, db, gpu_plans.get(db, tag["gpu_plan_id"]))
                 row = consume(db, key, token, props, actual, trial)
             # No launcher retry, even for a failed exec or an unconfirmed commit.
             process = subprocess.Popen(
@@ -477,6 +546,10 @@ def supervise(store: Store, key: str, token: str):
         }
         if plan.get("research"):
             env.update(research.variables(plan))
+            if plan.get("gpu") and plan["gpu"]["level"] != "L1":
+                from .gpu_reports import spec
+
+                env["AIRM_GPU_SPEC"] = encode(spec(row))
         elif plan.get("training"):
             env.update(
                 AIRM_BACKEND=plan["training"],
@@ -490,6 +563,15 @@ def supervise(store: Store, key: str, token: str):
             devices.require_gpu_scope(store, row, manifest)
             env["CUDA_VISIBLE_DEVICES"] = plan["gpu_uuid"]
             env["CUDA_MODULE_LOADING"] = "LAZY"
+        restore = None
+        if plan.get("gpu", {}).get("purpose") == "resume":
+            from . import gpu_resume
+
+            inputs = gpu_resume.copy_inputs(store, row, folder)
+            with ExitStack() as checks:
+                gpu_resume.handles(folder, inputs, checks)
+            restore = {"files": inputs, "stamp": gpu_resume.copy_stamp(folder, inputs)}
+        preflight = gpu_meter.preflight(store.root, plan) if gpu_meter.active(plan) else None
         trial = desktop.for_run(store, row)
         admission = None
         if row["device"] == "gpu" and plan.get("research"):
@@ -520,6 +602,35 @@ def supervise(store: Store, key: str, token: str):
             "invocation": row["invocation"],
             "cgroup": row["cgroup"],
         }
+        if preflight:
+            require(
+                device.get("source", "measured") == "measured"
+                and device.get("driver") == preflight["readings"][-1]["driver"],
+                "gpu_meter",
+                409,
+            )
+            actual["cuda_preflight"] = preflight
+            (folder / "meter").mkdir(mode=0o700)
+        if restore is not None:
+            actual["resume"] = restore
+        if plan.get("gpu"):
+            from .gpu_profiles import host_budget
+
+            actual["gpu_host"] = host_budget(store.root, plan)
+        if admission:
+            actual["memory_events_before"] = devices.memory_events(row["cgroup"])
+        if "online" in plan.get("gpu", {}):
+            if gpu_meter.active(plan):
+                require(
+                    preflight
+                    and plan["gpu"]["online"].get("source") == "measured"
+                    and device.get("source", "measured") == "measured",
+                    "gpu_boundary",
+                    409,
+                )
+            else:
+                require(device.get("source") == "simulated", "gpu_boundary", 409)
+            (folder / "control").mkdir(mode=0o700)
         save(folder, "actual.json", actual)
         if admission:
             enter(store, row, props, folder, actual, admission)

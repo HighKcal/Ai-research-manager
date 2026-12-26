@@ -143,10 +143,16 @@ type Observer = desktop.Trial | occupancy.Admission
 def desktop_reading(plan: Record, trial: Observer) -> Record:
     observed = (
         probe(plan)
-        if isinstance(trial, occupancy.Admission) and trial.available
+        if isinstance(trial, occupancy.Admission)
+        and trial.available
+        and not plan.get("gpu", {}).get("cuda_trial")
         else probe(plan, graphics=True)
     )
     require(observed["state"] not in ("absent", "probe_error"), observed["state"], 409)
+    if plan.get("gpu", {}).get("cuda_trial"):
+        from .gpu_meter import check_ready
+
+        check_ready(observed, plan)
     if isinstance(trial, desktop.Trial):
         training.verify_hardware(observed)
     summary = trial.review(observed)
@@ -182,7 +188,23 @@ def desktop_window(plan: Record, trial: Observer) -> Record:
         time.sleep(0.4)
 
 
-def sample(run_id: str, cgroup: str, plan: Record, trial: Observer | None = None) -> Record:
+def memory_events(cgroup: str) -> Record | None:
+    path = Path("/sys/fs/cgroup") / cgroup.lstrip("/") / "memory.events"
+    try:
+        counters = dict(line.split() for line in path.read_text().splitlines())
+        return {k: int(counters[k]) for k in ("oom", "oom_kill")}
+    except OSError, ValueError, KeyError:
+        return None
+
+
+def sample(
+    run_id: str,
+    cgroup: str,
+    plan: Record,
+    trial: Observer | None = None,
+    *,
+    payload: str | None = None,
+) -> Record:
     top = Path("/sys/fs/cgroup") / cgroup.lstrip("/")
     result: Record = {
         "run_id": run_id,
@@ -201,10 +223,18 @@ def sample(run_id: str, cgroup: str, plan: Record, trial: Observer | None = None
     except OSError, ValueError, KeyError:
         result["errors"].append("cgroup")
     if plan["device"] == "gpu":
+        if plan.get("research"):
+            # Service lifetime counters are distinct from memory.current.
+            result["memory_events"] = memory_events(cgroup)
+            try:
+                result["memory_peak_bytes"] = int((top / "memory.peak").read_text())
+            except OSError, ValueError, KeyError:
+                pass
         gpu = (
             probe(plan, graphics=True)
             if (
-                isinstance(trial, desktop.Trial)
+                payload is not None
+                or isinstance(trial, desktop.Trial)
                 or isinstance(trial, occupancy.Admission)
                 and not trial.available
                 and plan["research"]["sharing"] == "exclusive"
@@ -219,11 +249,21 @@ def sample(run_id: str, cgroup: str, plan: Record, trial: Observer | None = None
                 if gpu.get(field) is None:
                     result["errors"].append(field + "_missing")
         processes = gpu.pop("compute", {})
+        if payload and gpu.get("driver"):
+            gpu.setdefault("source", "measured")
         try:
             ids = set((top / "cgroup.procs").read_text().splitlines())
             gpu["run_vram_bytes"] = {k: v for k, v in processes.items() if k in ids}
             if trial:
                 external = {k: v for k, v in processes.items() if k not in ids}
+                if payload and payload in external:
+                    pending = external.pop(payload)
+                    if type(pending) is not int or not 0 < pending <= gpu["total_bytes"]:
+                        result["errors"].append("pid_scope")
+                    else:
+                        gpu["unresolved_b"] = pending
+                if payload and external.keys() - set(gpu.get("graphics", [])):
+                    result["errors"].append("external_compute")
                 try:
                     gpu.update(trial.review(gpu | {"compute": external}, running=True))
                 except Problem as exc:
@@ -244,10 +284,11 @@ def require_gpu_scope(store: Store, row: Record, manifest: Record):
     plan = row["plan"]
     if plan.get("research"):
         from .catalog import project
+        from .gpu_queue import binding
         from .jobs import verify_research
 
         with store.tx() as db:
-            verify_research(project(db, row["project_id"]), row, manifest)
+            verify_research(project(db, row["project_id"]), row, manifest, binding(db, row))
         return
     if plan.get("training") == "cuda":
         with store.tx() as db:

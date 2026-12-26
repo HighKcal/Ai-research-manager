@@ -177,10 +177,12 @@ export function removeCondition(rows: Condition[], index: number) {
     .map((r) => {
       const baseline =
         typeof r.baseline === "number" ? link(r.baseline) : r.baseline;
+      const dependency = link(r.depends_on);
+      if (baseline === r.baseline && dependency === r.depends_on) return r;
       return {
         ...r,
         baseline,
-        depends_on: link(r.depends_on),
+        depends_on: dependency,
         hypothesis: baseline ? r.hypothesis : null,
       };
     });

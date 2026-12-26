@@ -106,6 +106,26 @@ class Permit(Input):
             self.key,
             self.key,
         )
+        # Consume a task and both contacts in the same serialized transaction.
+        # Unknown delivery never restores capacity, even after a worker restart.
+        held = 0
+        if (
+            not self.trial
+            and db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name='gpu_advice' AND type='table'"
+            ).fetchone()
+        ):
+            held = one(
+                db,
+                "SELECT count(*) n FROM ("
+                "SELECT task_id FROM gpu_advice WHERE task_id IS NOT NULL AND json_extract(summary_json,'$.mode')='gpu_metrics' AND json_extract(summary_json,'$.permit_hash')=? "
+                "UNION SELECT json_extract(result_json,'$.task_id') FROM operations "
+                "WHERE json_extract(result_json,'$.kind')='gpu_advice' "
+                "AND json_extract(result_json,'$.gpu_metrics.permit_hash')=? "
+                "AND json_extract(result_json,'$.task_id') IS NOT NULL)",
+                fingerprint(self.key),
+                fingerprint(self.key),
+            )["n"]
         return {
             "revision_id": self.revision_id,
             "model": self.model,
@@ -114,8 +134,8 @@ class Permit(Input):
             "trial_steer": TRIAL_STEER if self.trial else None,
             "expires_at": self.expires_at,
             "permit": self.key,
-            "remaining": self.max_tasks - tasks["n"],
-            "requests_left": self.max_requests - requests["n"],
+            "remaining": self.max_tasks - tasks["n"] - held,
+            "requests_left": self.max_requests - requests["n"] - 2 * held,
         }
 
 

@@ -84,7 +84,9 @@ export function Activity({ w }: { w: Workspace }) {
     waiting.set(r.project_id, group);
   }
   const candidates = useMemo(() => {
-    const rows = s.batches.flatMap((b) => b.runs);
+    const rows = s.batches
+      .flatMap((b) => b.runs)
+      .filter((r) => r.gpu_attempt?.purpose !== "probe");
     const lookup = new Map(rows.map((r) => [r.run_id, r]));
     return rows.flatMap((target) => {
       const base = target.baseline_id && lookup.get(target.baseline_id);
@@ -141,7 +143,10 @@ export function Activity({ w }: { w: Workspace }) {
         b.created_at,
       ),
       task: false,
-      detail: b.runs.length + "개 조건",
+      detail:
+        b.runs[0]?.gpu_attempt?.purpose === "probe"
+          ? "사전 시험 · 성능 비교 제외"
+          : b.runs.length + "개 조건",
     })),
   ]
     .sort((a, b) => b.at - a.at)

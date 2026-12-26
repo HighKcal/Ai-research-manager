@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 from starlette.exceptions import HTTPException
 
-from . import conversations, editions, evidence, experiments, jobs, notices
+from . import conversations, editions, evidence, experiments, gpu_plans, gpu_profiles, jobs, notices
 from .access import IDLE, Api, Boundary, OpId, Write, csrf, login, operation, revoke_session
 from .catalog import Input, describe, install_project, prepare_revision, project
 from .codex_isolation import check_report
@@ -23,6 +23,8 @@ from .worker import worker_status
 router = APIRouter()
 router.include_router(conversations.router)
 router.include_router(experiments.router)
+router.include_router(gpu_profiles.router)
+router.include_router(gpu_plans.router)
 router.include_router(evidence.router)
 router.include_router(notices.router)
 
@@ -101,6 +103,7 @@ def revoke_device(db: DB, row: Record) -> Record:
     db.execute("UPDATE control SET devices_version=devices_version+1")
     notices.disable(db, key, "device_revoked")
     conversations.revoke_unattempted(db, key)
+    gpu_plans.stop_all(db, "device_revoked", device=key)
     jobs.revoke(db, key)
     event(db, "device", key, row["version"] + 1)
     return {"device_id": key, "version": row["version"] + 1, "state": "revoked"}
@@ -202,6 +205,13 @@ def archive(key: str, body: Write, api: Api):
     def commit(db: DB, actor: Record):
         row = project(db, key, inspect=False)
         expect(row, body.version)
+        require(
+            not db.execute(
+                "SELECT 1 FROM gpu_plans WHERE project_id=? AND " + gpu_plans.OPEN, (key,)
+            ).fetchone(),
+            "active_work",
+            409,
+        )
         require(
             not db.execute(
                 "SELECT 1 FROM conversations WHERE project_id=? AND state!='closed'", (key,)
@@ -364,6 +374,9 @@ def snapshot(
             require(project_id, "project_required")
             assert project_id is not None
             result["project"] = describe(project(db, project_id, history=history), admin)
+            result["project"]["gpu_profiles"] = gpu_profiles.profiles(db, project_id)
+            result["project"]["gpu_control"] = gpu_plans.setting(db)
+            result["project"]["gpu_plans"] = gpu_plans.listing(db, project_id)
             result["project"]["codex"] = codex_status(
                 api.store, db, project_id, api.boundary.private, worker_status(api.store)[1]
             )

@@ -1,0 +1,18 @@
+{
+  "schema": 1, "level": "L2",
+  "adapter": "masked-linear-v1", "workload": "regression",
+  "model": {
+    "identity": "masked-linear-v1",
+    "total": 4, "trainable": 4, "weights": "fp32", "grads": "fp32", "master": "none",
+    "optimizer": "sgd_momentum_fp32", "autocast": "none", "load_peak_b": 536870912
+  },
+  "shape": {
+    "unit": "tokens", "tokens_max": 16, "fixed_groups": true, "valid_tokens": "loss_mask",
+    "bucket": "variable_8_16"
+  },
+  "bindings": {"micro": "mb", "accum": "ga", "purpose": "phase"},
+  "pairs": [[1,16],[2,8],[4,4],[8,2],[16,1]], "effective_batch": 16,
+  "fixed": ["seed","lr","tokens_max","optimizer","autocast","dataset","split"],
+  "loss_reduction": "sum_over_valid_tokens", "restart": "from_start", "report": "airm-training-v1",
+  "ram_b": 1073741824, "output_b": 1048576
+}

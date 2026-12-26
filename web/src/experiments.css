@@ -586,3 +586,176 @@ textarea.literal-value {
 .research-args .stack {
   gap: 0.5rem;
 }
+
+.gpu-observation {
+  border-block: 1px solid var(--line);
+  padding: 16px 0;
+  margin-block: 12px 18px;
+  overflow-wrap: anywhere;
+}
+.gpu-observation header span {
+  color: var(--quiet);
+  font-size: var(--small);
+}
+.gpu-values {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr));
+  gap: 12px;
+  margin: 14px 0;
+}
+.gpu-values div {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+}
+.gpu-values strong {
+  font-size: 1.24rem;
+  font-variant-numeric: tabular-nums;
+}
+.gpu-values div:first-child strong {
+  color: var(--green);
+}
+
+.gpu-panel {
+  margin: 14px 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.gpu-panel > summary,
+.gpu-panel summary {
+  cursor: pointer;
+  padding: 10px 0;
+}
+.gpu-panel > button {
+  margin: 12px 0;
+}
+.gpu-panel pre,
+.gpu-panel code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.gpu-panel details {
+  min-width: 0;
+}
+.gpu-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+.gpu-options label {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  min-height: 44px;
+  gap: 6px;
+}
+.gpu-applied,
+.gpu-candidate {
+  border-left: 3px solid var(--accent, #366953);
+  padding: 10px 12px;
+  margin: 8px 0;
+  background: rgba(99, 149, 122, 0.08);
+  min-width: 0;
+}
+.gpu-candidate > button {
+  display: block;
+  margin-top: 10px;
+  min-height: 44px;
+}
+.gpu-panel .gpu-values,
+.gpu-panel .fields {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
+}
+.gpu-panel .gpu-values div {
+  min-width: 0;
+}
+.gpu-panel textarea {
+  width: 100%;
+  font-size: 16px;
+  line-height: 1.5;
+}
+
+.gpu-plan > summary span {
+  display: block;
+  color: var(--muted);
+  margin-top: 4px;
+}
+.gpu-plan button,
+.gpu-panel select {
+  min-height: 44px;
+  max-width: 100%;
+  white-space: normal;
+}
+.gpu-plan button + button {
+  margin-left: 6px;
+}
+.gpu-plan ol {
+  padding-inline-start: 1.5rem;
+}
+
+.gpu-plan :is(button, summary) {
+  scroll-margin-block: calc(12px + var(--safe-top))
+    calc(78px + var(--safe-bottom));
+}
+
+.gpu-consult {
+  min-width: 0;
+  margin: 6px 0 18px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(99, 149, 122, 0.055);
+}
+.gpu-consult p,
+.gpu-reference p {
+  margin: 8px 0;
+}
+.gpu-consult button {
+  display: block;
+  margin-top: 12px;
+  max-width: 100%;
+  min-height: 44px;
+}
+.gpu-consult summary,
+.gpu-reference summary {
+  min-height: 44px;
+  cursor: pointer;
+}
+.gpu-consult pre {
+  max-height: 18rem;
+  overflow: auto;
+}
+.gpu-consult ul {
+  padding-inline-start: 1.3em;
+}
+.gpu-consult [role="status"] {
+  font-weight: 650;
+  color: var(--green);
+}
+.gpu-prior {
+  border-left: 2px solid var(--line);
+  padding-left: 12px;
+}
+.gpu-reference,
+.gpu-consult {
+  overflow-wrap: anywhere;
+}
+.gpu-reference code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.gpu-reference summary {
+  padding-block: 12px;
+}
+.gpu-panel > small {
+  display: block;
+}
+@media (max-width: 389px) {
+  .gpu-consult {
+    padding: 10px;
+  }
+  .gpu-consult button {
+    width: 100%;
+    padding-inline: 6px;
+  }
+}

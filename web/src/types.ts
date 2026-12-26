@@ -94,6 +94,9 @@ export interface Root {
 }
 export interface Project extends Root, State {
   project_id: string;
+  gpu_profiles?: import("./gpu").Profile[];
+  gpu_control?: { enabled: boolean; version: number };
+  gpu_plans?: import("./gpu").PlanPage;
   arguments: Record<string, string[]>;
   codex?: {
     reason: string | null;
@@ -369,6 +372,7 @@ export type Run = State &
     position: number;
     baseline_id: string | null;
     dependency_id: string | null;
+    gpu_attempt?: import("./gpu").AttemptTag;
     retry_of: string | null;
     reason: string | null;
     created_at: number;
@@ -403,10 +407,71 @@ export interface TrainingResult {
   before: number[];
   after: number[];
 }
+export interface GpuSummary {
+  schema: number;
+  legacy?: boolean;
+  scope: "service_cgroup";
+  quality: "complete" | "partial" | "missing" | "invalid";
+  source: "measured" | "simulated" | "unknown";
+  trace_hash: string | null;
+  sample_count: number;
+  missing_count: number;
+  max_gap_ms: number | null;
+  run_peak_b: number | null;
+  free_min_b: number | null;
+  ram_peak_b: number | null;
+  details: {
+    reason?: string;
+    duration_ms?: number;
+    peak_offset_ms?: number | null;
+    cuda_window?: {
+      quality: string;
+      samples?: number;
+      peak_b?: number | null;
+      max_gap_ns?: number | null;
+      unresolved_tail?: number;
+      boundaries?: Array<{
+        edge: [number, string, number, number];
+        pid_b: number;
+        ram_b: number;
+        free_b: number;
+      }>;
+    };
+    vram_window?: {
+      before_first: number;
+      between: number;
+      after_last: number;
+      first_ms: number;
+      last_ms: number;
+    };
+    before?: number;
+    after?: number;
+    errors?: Record<string, number>;
+    cpu_delta_usec?: number | null;
+    memory_peak_b?: number | null;
+    external_count_max?: number | null;
+    external_peak_b?: number | null;
+    pressure?: import("./gpu").Pressure;
+    failure?: import("./gpu").Failure;
+    report?: import("./gpu").ControlEvidence & {
+      checkpoint?: import("./gpu").Checkpoint;
+      status?: string;
+      first_update?: number;
+      updates?: number;
+    };
+    memory_events?: Record<string, number> | null;
+    attributed?: boolean;
+    uuid?: string;
+    driver?: string;
+  };
+}
 export type RunDetail = Read &
   Run & {
+    gpu_choice?: import("./gpu").Choice | null;
+    probe_status?: string | null;
     training: TrainingResult | null;
     plan: Condition & {
+      gpu?: import("./gpu").AttemptTag;
       research?: ResearchOptions & {
         sharing: "available" | "desktop" | "exclusive";
       };
@@ -438,6 +503,10 @@ export type RunDetail = Read &
         | null;
       version: number;
     }[];
+    gpu_summary?: GpuSummary | null;
+    recent_pressure?: import("./gpu").Pressure | null;
+    resource_source?: "simulated" | "measured" | "unknown" | null;
+    resource_error?: string | null;
     resources: {
       at: number;
       mono_ns?: number | null;
@@ -464,6 +533,17 @@ export type Comparison = Read & {
   direction: string | null;
   hypothesis: string;
   incompatible: string[];
+  comparability?: "controlled" | "qualified" | "new_condition" | "incompatible";
+  control_differences?: Record<string, unknown>;
+  requested_vs_applied?: { purpose: string }[];
+  evidence_ids?: string[];
+  resource_delta?: {
+    throughput: number | null;
+    run_peak_b: number | null;
+    duration_ms: number | null;
+    unit: string | null;
+  } | null;
+  excluded_cost?: (import("./gpu").GPUPlan["cost"] | null)[];
 };
 export type Log = Read & {
   text: string;

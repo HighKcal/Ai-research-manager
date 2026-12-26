@@ -5,6 +5,79 @@ const labels: Record<string, string> = {
   source_changed: "선택한 파일이 달라졌습니다. 사본을 다시 확인하세요.",
   source_too_large:
     "전송할 내용이 너무 큽니다. 선택한 파일 수나 크기를 줄이세요.",
+  invalid_baseline: "비교 기준은 같은 프로젝트의 종료된 본 실행을 선택하세요.",
+  gpu_metrics_target:
+    "프로젝트·버전·전용 계정에 맞는 검증된 허가가 필요합니다.",
+  gpu_metrics_consent: "계정 확인, 수치 전송과 요금제 사용 범위를 확인하세요.",
+  gpu_metrics_proof: "검증된 합성 시험 두 건과 최종 실행이 필요합니다.",
+  gpu_metrics_reply: "답변과 시험 수치가 일치하지 않아 제외했습니다.",
+  gpu_advice_stale:
+    "분석 대상이 바뀌었거나 기한이 지났습니다. 요약을 다시 확인하세요.",
+  gpu_advice_spent: "이 요약은 이미 요청했습니다. 기록을 조회하세요.",
+  gpu_advice_integrity: "조언 기록과 근거가 일치하지 않아 제외했습니다.",
+  gpu_advice_invalid:
+    "검증할 수 없는 제안입니다. 로컬 추천을 사용할 수 있습니다.",
+  gpu_disabled: "PC 관리자가 이 서버의 GPU 계획을 껐습니다.",
+  gpu_independent: "계획은 다른 행에 의존하지 않는 한 조건으로 작성하세요.",
+  gpu_expired: "권한 기한이나 부팅 상태가 바뀌었습니다. 새 계획을 검토하세요.",
+  gpu_transformer:
+    "T23 전용 코드 세 파일과 프로필을 확인하세요. 시드 179로 원안 재현 또는 여유 우선 자동 선택을 사용하세요.",
+  gpu_loss:
+    "손실이 유한한 값인지, 고정된 합성 예제의 허용 오차 안인지 확인하세요.",
+  gpu_model: "저장된 모델과 실행 기록이 일치하지 않습니다.",
+  gpu_adapter: "지원하는 어댑터의 코드·환경·입출력과 일치하지 않습니다.",
+  gpu_probe_reserved:
+    "시험 목적 인자는 위임된 계획 안에서만 사용할 수 있습니다.",
+  gpu_minimum: "원안 재현에 필요한 최소 여유 VRAM을 지정하세요.",
+  gpu_mode: "계획 방식과 허용 범위를 확인하세요.",
+  gpu_candidates: "지정한 조합과 고정 변수가 등록 양식에 맞는지 확인하세요.",
+  gpu_consent: "수락한 범위 또는 계획 상태가 바뀌었습니다.",
+  gpu_user_stop: "사용자가 추가 실행을 중지했습니다.",
+  gpu_limit: "요구량이 명시한 한도를 초과합니다.",
+  gpu_probe_time: "남은 시험 시간 안에 완료할 수 없습니다.",
+  gpu_exhausted: "허용된 시작 횟수를 모두 사용했습니다.",
+  gpu_sampling: "같은 장치의 최신 표본을 다시 확인합니다.",
+  gpu_unverified: "검증한 후보나 실행 근거가 부족합니다.",
+  gpu_quota: "제한 시험 범위와 이 PC의 일회성 허가를 확인하세요.",
+  gpu_quota_invalid: "이 PC의 할당기 시험 허가 파일을 확인하세요.",
+  gpu_meter:
+    "실제 CUDA 시험의 시작 조건이나 단계별 관측 근거가 부족합니다. 장치 여유·외부 계산·실행 상세를 확인하세요.",
+  gpu_work_changed:
+    "시험 간 초기 가중치 또는 입력이 달라 추가 실행을 보류했습니다.",
+  gpu_samples: "실행에 귀속된 GPU 표본이 부족합니다.",
+  gpu_new_plan: "자동 시도는 새 계획에서 다시 검토하세요.",
+  gpu_reuse: "프로필의 재시작 방식과 허용할 조합, 추가 횟수를 확인하세요.",
+  gpu_resume:
+    "저장 지점을 검증하고 같은 조합으로 재개할 여유를 확인하고 있습니다.",
+  gpu_boundary:
+    "도중 조절은 모의 장치 또는 별도로 허용한 실제 CUDA 합성 시험의 L3 예제에서만 가능합니다. 장치 출처와 후보 시험 범위를 다시 확인하세요.",
+  gpu_control_time: "요청 수신 시각과 갱신 기록이 일치하지 않습니다.",
+  gpu_control_unknown: "조절 요청의 수신을 확인할 수 없습니다.",
+  gpu_control_evidence: "압박 기록이나 조절 근거를 확인할 수 없습니다.",
+  gpu_control_ack: "등록한 조절 요청과 단계별 응답이 일치하지 않습니다.",
+  gpu_checkpoint:
+    "저장 지점의 버전·근거·파일을 확인하지 못해 재개하지 않습니다.",
+  gpu_cooling:
+    "이전 실행 정리 후 30초 이상 기다립니다. 다시 측정한 뒤 결정합니다.",
+  gpu_external_wait: "외부 점유가 늘었습니다. 여유가 회복될 때까지 기다립니다.",
+  gpu_recovery_proof: "이전 실행의 종료·파일·판정 근거를 확인할 수 없습니다.",
+  gpu_probe_changed:
+    "통과한 시험의 근거가 바뀌었습니다. 새 계획에서 확인하세요.",
+  ram_capacity: "필요한 RAM 여유가 생길 때까지 대기합니다.",
+  disk_capacity: "저장 공간을 확보한 뒤 다시 확인합니다.",
+  gpu_arguments:
+    "등록 양식에서 바인딩에 쓰는 옵션 이름과 중복 여부를 확인하세요.",
+  gpu_value: "프로필의 쌍과 학습·시험 값이 양식의 허용값에 없습니다.",
+  gpu_bindings: "배치, 누적, 시험 목적에 서로 다른 변수를 지정하세요.",
+  gpu_contract: "계측 수준의 보고서와 학습 단위, 목적 인자를 확인하세요.",
+  duplicate_profile: "같은 버전에 이미 등록한 프로필입니다.",
+  stale_preview: "원안과 등록 버전을 다시 확인하고 추천을 새로 계산하세요.",
+  profile_changed: "선택한 프로필을 더 이상 사용할 수 없습니다.",
+  candidate_changed:
+    "선택값이나 자원 여유가 바뀌었습니다. 추천을 다시 확인하세요.",
+  effective_batch:
+    "모든 후보의 배치와 누적 횟수의 곱이 유효 배치와 같아야 합니다.",
+  gpu_time: "시험 한 건의 시간은 전체 시험 한도 이하여야 합니다.",
   codex_disabled: "실제 Codex 꺼짐",
   codex_worker_required: "PC에서 전용 작업자와 격리 검사를 확인하세요.",
   codex_config: "PC의 계정·워크스페이스·모델 범위를 확인하세요.",

@@ -5,7 +5,7 @@ import os
 from decimal import Decimal
 from pathlib import Path
 
-from . import training
+from . import gpu_profile, training
 from .common import Problem, Record, decode, digest, require
 from .files import MAX_INPUT, beneath, read_fd, root_handle, scan, stream_hash
 
@@ -41,8 +41,8 @@ def inventory(out: Path, seal: bool = False, *, large: bool = False) -> tuple[Re
 
 def evaluation(plan: Record, device: Record) -> Record:
     # A replay or simulated device can never produce a measured observation.
-    if device.get("source") == "simulated":
-        return {**plan["evaluation"], "source": "simulated"}
+    if device.get("source") in ("simulated", "unknown"):
+        return {**plan["evaluation"], "source": device["source"]}
     return plan["evaluation"]
 
 
@@ -110,7 +110,8 @@ def collect(r: Record, out: Path) -> Record:
         score = value.pop("value")
         require(type(score) in (float, int) and math.isfinite(score), "invalid_value")
         require(
-            value == evaluation(plan, (r.get("actual") or {}).get("device", {}))
+            value == evaluation(plan, gpu_profile.recorded_device(r))
+            and value.get("source") != "unknown"
             and type(value["denominator"]) is int,
             "wrong_evaluation",
         )
@@ -121,7 +122,7 @@ def collect(r: Record, out: Path) -> Record:
             # Only accept a matching allocation inside the actual execution interval.
             from .occupancy import evidence
 
-            evidence(r, out.parent)
+            result["cuda_trace_id"] = evidence(r, out.parent)
         return {
             **result,
             "training": extra,
@@ -172,15 +173,29 @@ def summary(row: Record) -> Record:
         )
     } | {
         **({"research": plan["research"]} if plan.get("research") else {}),
+        **(
+            {"gpu_attempt": {k: plan["gpu"][k] for k in ("gpu_plan_id", "ordinal", "purpose")}}
+            if plan.get("gpu")
+            else {}
+        ),
         "parameters": plan["parameters"],
         "seed": plan["seed"],
-        "evaluation": evaluation(plan, (row.get("actual") or {}).get("device", {})),
+        "evaluation": evaluation(plan, gpu_profile.recorded_device(row)),
         "hypothesis": plan["hypothesis"],
         "partial": row["state"] != "succeeded" and row["metrics"] is not None,
     }
 
 
 def compare(base: Record, run: Record) -> Record:
+    from .gpu_comparison import evaluate
+
+    result = _metrics(base, run)
+    if any(r["plan"].get("gpu", {}).get("purpose") == "probe" for r in (base, run)):
+        result.update(delta=None, reason="probe", direction=None, hypothesis="unjudged")
+    return evaluate(result, base, run)
+
+
+def _metrics(base: Record, run: Record) -> Record:
     before, after = summary(base), summary(run)
     changes = {
         k: [before[k], after[k]] for k in ("seed", "device", "revision_id") if before[k] != after[k]

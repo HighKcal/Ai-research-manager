@@ -316,12 +316,22 @@ def trial_proposal(payload: bytes) -> bytes:
     return encode(body).encode()
 
 
+@dataclass(frozen=True)
+class Projection:
+    """A narrower request and bounded, verified event stream for an advice-only peer."""
+
+    request: Callable[[bytes], bytes]
+    check_stream: Callable[[bytes], None]
+    before_contact: Callable[[bool], None]
+
+
 @dataclass
 class Routing:
     check: Callable[[str], object]
     reserve: Callable[[], None]
     cached: bytes | None = None
     attempted: bool = False
+    projection: Projection | None = None
 
 
 def handler(grant: Record, reserve: Reserve, connect: Open, routing: Routing | None):
@@ -387,6 +397,9 @@ def handler(grant: Record, reserve: Reserve, connect: Open, routing: Routing | N
                     try:
                         client.timeout = 12
                         require(not relay.stopping.is_set(), "relay_closed", 403)
+                        if routing.projection:
+                            routing.check(auth)
+                            routing.projection.before_contact(False)
                         client.request(
                             "GET",
                             ACCOUNT_ROUTE,
@@ -451,8 +464,19 @@ def handler(grant: Record, reserve: Reserve, connect: Open, routing: Routing | N
         def do_POST(self):
             relay = self.server
             assert isinstance(relay, Relay)
-            relay.failure = None
+            if not routing or not routing.projection:
+                relay.failure = None
             response_started = False
+            # The installed App Server probes Statsig before account discovery.
+            # Refuse it locally without spending a contact or changing the result
+            # of the separate GPU comparison. Other unexpected POSTs still abort.
+            if (
+                routing
+                and routing.projection
+                and self.requestline == "POST /backend-api/wham/statsig/bootstrap HTTP/1.1"
+            ):
+                self.send_error(403)
+                return
             try:
                 headers = self.headers
                 auth = self.authorization("POST", ROUTE)
@@ -465,7 +489,13 @@ def handler(grant: Record, reserve: Reserve, connect: Open, routing: Routing | N
                 data = limit_offers(data)
                 require(len(data) <= LIMIT, "model_size")
                 validate(data, grant["model"])
-                if grant["trial"]:
+                projection = routing.projection if routing else None
+                if projection:
+                    require(grant.get("trial") is False and not relay.failure, "model_scope", 403)
+                    data = projection.request(data)
+                    require(0 < len(data) <= 16384, "model_size")
+                    validate(data, grant["model"])
+                elif grant["trial"]:
                     data = trial_proposal(data)
                     require(len(data) <= LIMIT, "model_size")
                 outgoing = {
@@ -484,6 +514,9 @@ def handler(grant: Record, reserve: Reserve, connect: Open, routing: Routing | N
                 client = connect()
                 try:
                     require(not relay.stopping.is_set(), "relay_closed", 403)
+                    if routing and projection:
+                        routing.check(auth)
+                        projection.before_contact(True)
                     client.request("POST", ROUTE, body=data, headers=outgoing)
                     relay.stream = getattr(client, "sock", None)
                     require(not relay.stopping.is_set(), "relay_closed", 403)
@@ -497,13 +530,25 @@ def handler(grant: Record, reserve: Reserve, connect: Open, routing: Routing | N
                         )
                         self.send_error(reply.status if reply.status in (401, 403, 429) else 502)
                         return
-                    first = stream_start(reply, grant["model"])
+                    # A tool call must never reach the advice-only CLI, even as a delta.
+                    if projection:
+                        first = reply.read(256 * 1024 + 1)
+                        require(
+                            0 < len(first) <= 256 * 1024 and not relay.stopping.is_set(),
+                            "model_overflow",
+                            403,
+                        )
+                        projection.check_stream(first)
+                    else:
+                        first = stream_start(reply, grant["model"])
                     response_started = True
                     self.send_response_only(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Connection", "close")
                     self.end_headers()
                     self.wfile.write(first)
+                    if projection:
+                        return
                     total = len(first)
                     end = time.monotonic() + 180
                     while chunk := reply.read1(65536):

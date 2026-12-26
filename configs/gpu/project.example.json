@@ -1,0 +1,28 @@
+{
+  "name": "GPU 훈련 계약 · 합성 토큰 회귀",
+  "root": "/absolute/path/to/your/project",
+  "files": ["adapter.py"],
+  "entry": "adapter.py",
+  "data": [],
+  "dataset": "masked-linear-v1",
+  "split": "validation",
+  "parameters": {
+    "mb": [1, 2, 4, 8, 16],
+    "ga": [1, 2, 4, 8, 16],
+    "phase": ["train", "probe"]
+  },
+  "research": {
+    "venv": "/absolute/path/to/your/venv",
+    "sharing": "available",
+    "editable_arguments": false,
+    "arguments": ["--mb", "{mb}", "--ga", "{ga}", "--phase", "{phase}"],
+    "seed": 123,
+    "timeout_s": 120,
+    "min_vram_mib": 512
+  },
+  "evaluation": {
+    "metric": "mse", "definition": "masked-linear-v1", "unit": "MSE", "denominator": 256,
+    "aggregation": "mean", "interval": "last", "direction": "lower", "source": "measured"
+  },
+  "required_outputs": ["model.json", "airm-report.json", "airm-steps.jsonl"]
+}

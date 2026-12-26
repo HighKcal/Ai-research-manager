@@ -308,8 +308,11 @@ def record_result(key: str, body: Link, api: Api):
         expect(link, body.version)
         c = active(db, link["citation_id"])
         usable(api.store.root, db, c, body.edition_version)
+        from .jobs import is_probe
+
         r = run_row(db, body.run_id)
         require(r["project_id"] == link["project_id"], "not_found", 404)
+        require(not is_probe(db, body.run_id), "gpu_probe_result", 409)
         expect(r, body.run_version)
         require(
             r["state"] in TERMINAL

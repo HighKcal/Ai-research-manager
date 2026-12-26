@@ -7,6 +7,7 @@ from typing import Literal
 from fastapi import APIRouter
 from pydantic import Field
 
+from . import gpu_consult, gpu_metrics
 from .access import Api, Id, Withdrawal, Write
 from .catalog import project
 from .common import Problem, Record, digest, encode, now, require, uid
@@ -339,7 +340,12 @@ def trial_action(account: str, actor: Record) -> bool:
 
 
 @router.post("/projects/{key}/conversations")
-def create_conversation(key: str, body: Open, api: Api):
+def create_conversation(key: str, body: Open | gpu_consult.Open | gpu_metrics.Open, api: Api):
+    if isinstance(body, gpu_metrics.Open):
+        return gpu_consult.open_metrics(key, body, api)
+    if isinstance(body, gpu_consult.Open):
+        return gpu_consult.create(key, body, api)
+
     def commit(db: DB, a: Record):
         p = project(db, key)
         expect(p, body.version)
@@ -418,7 +424,10 @@ def close_conversation(key: str, body: End, api: Api):
 
 
 @router.post("/conversations/{key}/tasks")
-def create_task(key: str, body: Begin, api: Api):
+def create_task(key: str, body: Begin | gpu_consult.Task | gpu_consult.MetricsTask, api: Api):
+    if isinstance(body, (gpu_consult.Task, gpu_consult.MetricsTask)):
+        return gpu_consult.submit(key, body, api)
+
     def commit(db: DB, a: Record):
         c = conversation(db, key)
         require(c["project_id"] == body.project_id, "not_found", 404)
@@ -603,7 +612,16 @@ def scoped(db: DB, row: Record, project_id: str | None, history: bool):
 
 
 @router.get("/conversations/{key}")
-def detail(key: str, api: Api, project_id: str | None = None, history: bool = False):
+def detail(
+    key: str,
+    api: Api,
+    project_id: str | None = None,
+    history: bool = False,
+    mode: Literal["gpu_simulation", "gpu_metrics"] | None = None,
+):
+    if mode:
+        return gpu_consult.detail(api, key, project_id, external=mode == gpu_metrics.MODE)
+
     def read(db: DB, a: Record):
         c = conversation(db, key)
         scoped(db, c, project_id, history)

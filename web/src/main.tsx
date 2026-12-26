@@ -526,6 +526,7 @@ function App() {
           <button
             className="sync plain"
             aria-label="작업실 최신 상태 조회"
+            disabled={busy}
             title={"마지막 확인 " + time(last)}
             onClick={refresh}
           >
@@ -564,8 +565,11 @@ function App() {
                 이 조작의 접수 기록이 없습니다. 자동으로 다시 보내지 않습니다.
               </p>
               <div className="actions">
-                <button onClick={refresh}>다시 조회</button>
+                <button disabled={busy} onClick={refresh}>
+                  다시 조회
+                </button>
                 <button
+                  disabled={busy}
                   onClick={() =>
                     void w.write("/operations/" + uncertain + "/close", 0)
                   }

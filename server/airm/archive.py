@@ -26,6 +26,7 @@ from .db import (
     apply,
     available,
     control,
+    event,
     machine,
     one,
     overlaps,
@@ -148,8 +149,49 @@ def records(db: DB, root: Path) -> tuple[dict[str, str | None], list[str]]:
             run_evidence(root, run, files, loc)
             if run["actual"]:
                 files[loc + "actual.json"] = digest(encode(run["actual"]).encode())
+                if run["plan"].get("gpu", {}).get("purpose") == "resume":
+                    source = (run["actual"].get("resume") or {}).get("files", {})
+                    require(
+                        set(source) == {"manifest.json", "state.json"}, "archive_gpu_report", 409
+                    )
+                    for name, sha in source.items():
+                        files[loc + "resume/" + name] = sha
             for row in all_rows(db, "SELECT * FROM artifacts WHERE run_id=?", run["run_id"]):
                 files[loc + "out/" + relative(row["name"])] = row["sha256"]
+    if db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='gpu_observations'"
+    ).fetchone():
+        from . import gpu_boundary
+
+        for obs in db.execute(
+            "SELECT run_id,trace_hash,json_extract(details_json,'$.report.control') AS decision_json FROM gpu_observations"
+        ):
+            loc = "runs/" + relative(obs["run_id"]) + "/"
+            if obs["trace_hash"] is not None:
+                files[loc + "resources.jsonl"] = obs["trace_hash"]
+            decision = obs["decision"]
+            if decision is not None:
+                name = loc + gpu_boundary.PATH
+                expected = decision.get("request_hash")
+                require((name in files) == (expected is not None), "archive_gpu_report", 409)
+                if expected is not None:
+                    files[name] = expected
+    if db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='gpu_choices' AND type='table'"
+    ).fetchone():
+        from .gpu_profiles import check_records
+
+        check_records(db)
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='gpu_plans' AND type='table'").fetchone():
+        from . import gpu_plans
+
+        gpu_plans.check_records(db)
+    if db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='gpu_advice' AND type='table'"
+    ).fetchone():
+        from . import gpu_consult
+
+        gpu_consult.check_records(db)
     if version(db) >= 4:
         for e in all_rows(
             db, "SELECT edition_id,original,sha256 FROM editions WHERE original IS NOT NULL"
@@ -192,6 +234,21 @@ def sanitize(db: DB):
         )
     if version(db) >= 9:
         db.execute("DELETE FROM training_permits")
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='gpu_plans' AND type='table'").fetchone():
+        from .gpu_plans import stop_all
+
+        stop_all(db, "archive")
+        db.execute("UPDATE gpu_control SET enabled=0")
+    if db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='gpu_advice' AND type='table'"
+    ).fetchone():
+        for r in db.execute(
+            "UPDATE gpu_advice SET state=CASE state WHEN 'ready' THEN 'expired' ELSE 'unknown' END,"
+            "version=version+1,ended_at=max(?,coalesce(attempted_at,requested_at,created_at)) "
+            "WHERE state IN ('ready','requested') RETURNING conversation_id,version,project_id",
+            (stamp,),
+        ):
+            event(db, "gpu_advice", r["conversation_id"], r["version"], r["project_id"])
     db.commit()
     db.execute("VACUUM")
     integrity(db)
