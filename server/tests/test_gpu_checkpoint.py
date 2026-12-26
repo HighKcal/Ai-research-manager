@@ -159,3 +159,164 @@ def test_t17_manifest_and_cooperative_exit(tmp_path, damage):
     files = original if damage in ("link", "new") else results.inventory(out, large=True)[0]
     with pytest.raises((Problem, OSError)):
         gpu_reports.check(r, out, files)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        None,
+        "manifest",
+        "state",
+        "unverified",
+        "wrong_restored",
+        "duplicate",
+        "initial",
+        "model",
+        "ema",
+        "copy",
+    ],
+)
+def test_t17_trial_resume_requires_actual_snapshot_and_next_inputs(tmp_path, damage):
+    """Synthetic envelope only. The worker still requires the independent CUDA window."""
+    r = checkpoint_row()
+    p = r["plan"]
+    p["research"]["vram_limit_mib"] = 3072
+    p["gpu"].update(cuda_trial="bounded-v1", purpose="resume", ordinal=3)
+    previous = uid()
+    state = fingerprint("actual")
+    original = {"weights_hash": fingerprint("restored w"), "files": [{"sha256": state}]}
+    copy = tmp_path / "resume"
+    copy.mkdir()
+    (copy / "manifest.json").write_text(encode(original))
+    manifest = fingerprint(original)
+    tmp_path = tmp_path / "out"
+    tmp_path.mkdir()
+    cp = p["gpu"]["checkpoint"]
+    cp.update(
+        pause_at=None,
+        restore={
+            "run_id": previous,
+            "plan_hash": fingerprint("first"),
+            "manifest_hash": manifest,
+            "next_update": 5,
+        },
+    )
+    r.update(plan_hash=fingerprint(p), exit_code=0)
+    r["actual"]["device"]["total_bytes"] = 8 << 30
+    r["actual"]["resume"] = {"files": {"state.json": state, "manifest.json": manifest}}
+    report, steps = simulated_report(r, tmp_path, elapsed=100)
+    (tmp_path / "metrics.json").write_text("{}")
+    data = r["actual"]["resume"]["files"]
+    edges = [[0, "ready", 5, 10]]
+    for step in steps:
+        start = edges[-1][-1] + 100
+        edges.append([step["seq"], step["phase"], start, start + 100000000])
+    report.update(
+        initial_hash=fingerprint("restored w"),
+        input_hashes=[fingerprint(i) for i in range(5, 11)],
+        edges=edges,
+        allocator_b=2048 << 20,
+        restored_state_hash=state,
+    )
+    if damage == "manifest":
+        data["manifest.json"] = fingerprint("replaced")
+    elif damage == "state":
+        data["state.json"] = fingerprint("replaced")
+    elif damage == "unverified":
+        del report["restored_state_hash"]
+    elif damage == "wrong_restored":
+        report["restored_state_hash"] = fingerprint("replaced")
+    elif damage == "initial":
+        report["initial_hash"] = fingerprint("not the saved weight")
+    elif damage == "copy":
+        (copy / "manifest.json").write_text(encode(original | {"extra": True}))
+    elif damage in ("model", "ema"):
+        model = decode((tmp_path / "model.json").read_bytes())
+        model["weights" if damage == "model" else "ema"][1] = 1.0
+        (tmp_path / "model.json").write_text(encode(model))
+        report["model_hash"] = fingerprint(model)
+    elif damage == "duplicate":
+        report["input_hashes"][-1] = report["input_hashes"][0]
+    (tmp_path / "airm-report.json").write_text(encode(report))
+    files, _ = results.inventory(tmp_path, large=True)
+    if damage:
+        with pytest.raises(Problem):
+            gpu_reports.check(r, tmp_path, files)
+        return
+    checked = gpu_reports.check(r, tmp_path, files)
+    assert checked["restored_state_hash"] == state
+    assert checked["first_update"] == 5 and checked["updates"] == 10
+    assert len(checked["input_hashes"]) == 6
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "valid",
+        "duplicate",
+        "missing",
+        "modified",
+        "wrong_state",
+        "stale",
+        "no_prior",
+        "weights",
+        "missing_digest",
+    ],
+)
+def test_t17_recheck_the_loaded_prefix_before_marking_resume_complete(change, monkeypatch):
+    from typing import cast
+
+    from airm import gpu_profile, gpu_queue
+    from airm.db import DB
+
+    tags = checkpoint_row()["plan"]["gpu"]
+    src = {"run_id": uid(), "manifest_hash": fingerprint("manifest"), "next_update": 5}
+    tags.update(purpose="resume", cuda_trial="bounded-v1")
+    tags["checkpoint"].update(pause_at=None, restore=src)
+    r = {"plan": {"gpu": tags}}
+    old = {
+        "checkpoint": src | {"state_hash": fingerprint("state"), "weights_hash": fingerprint("w")},
+        "status": "checkpoint_exit",
+        "input_hashes": [fingerprint(i) for i in range(4)],
+        "updates": 4,
+        "first_update": 1,
+        "tokens": 35,
+        "actual_config": {"pair": [1, 16]},
+    }
+    current = {
+        "restored_state_hash": old["checkpoint"]["state_hash"],
+        "initial_hash": fingerprint("w"),
+        "status": "verified",
+        "input_hashes": [fingerprint(i) for i in range(4, 10)],
+        "updates": 10,
+        "first_update": 5,
+        "tokens": 95,
+        "timed_units": 60,
+        "actual_config": {"pair": [1, 16]},
+    }
+    if change == "duplicate":
+        current["input_hashes"][0] = old["input_hashes"][-1]
+    if change == "missing":
+        current["input_hashes"].pop()
+    if change == "modified":
+        current["tokens"] = 96
+    if change == "weights":
+        current["initial_hash"] = fingerprint("other")
+    if change == "missing_digest":
+        del old["checkpoint"]["weights_hash"]
+    if change == "wrong_state":
+        current["restored_state_hash"] = fingerprint("another")
+    if change == "stale":
+        src["manifest_hash"] = fingerprint("another")
+    monkeypatch.setattr(
+        gpu_profile,
+        "stored",
+        lambda db, key: (
+            {"details": {"report": old}} if key == src["run_id"] and change != "no_prior" else None
+        ),
+    )
+    gpu_queue.match_probes(cast(DB, None), r, {"details": {"report": current}})
+    if change == "valid":
+        assert current["status"] == "verified"
+    else:
+        assert current["status"] == "unverified" and current["reason"] == "gpu_checkpoint"

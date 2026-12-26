@@ -42,6 +42,8 @@ def simulated_generation(out, key, spec, config, order, update, tokens, versions
             }
         ],
     }
+    if spec.get("cuda_trial"):
+        manifest.update(weights_hash=fingerprint([0.0] * 4), ema_hash=fingerprint([0.0] * 4))
     (folder / "manifest.json").write_text(encode(manifest))
     return fingerprint(manifest)
 

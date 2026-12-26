@@ -42,7 +42,7 @@ def test_t23_stop_only_the_attached_disposable_process(lab, monkeypatch, status)
     "error", ["none", "last_input", "initial", "tokens", "score", "ledger", "late_loss"]
 )
 def test_t23_both_full_runs_need_independent_agreement(lab, monkeypatch, error):
-    from manual_cuda_plan import quality
+    from cuda_evidence import quality
 
     records = {}
     for key in ("a", "b"):
@@ -157,3 +157,137 @@ def test_t23_revoke_before_rereading_the_slot(lab, monkeypatch, won):
     assert calls[-1] == "revoke" and len(calls) == 3
     with pytest.raises(Problem):
         pc.revoke(lab, "wrong", key="test")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "ok",
+        "rng",
+        "velocity",
+        "weights",
+        "mismatch",
+        "partial",
+        "first",
+        "unlinked",
+        "both",
+        "export_ema",
+        "export_weight",
+        "export_update",
+    ],
+)
+def test_t17_actual_resume_must_match_the_read_only_copy(lab, monkeypatch, change):
+    import copy
+
+    from cuda_evidence import prefix
+
+    order = list(range(160))
+    reports = {}
+
+    def row(key, n):
+        folder = lab.store.root / "runs" / key / "out" / f"checkpoint-{n:06d}"
+        folder.mkdir(parents=True)
+        state = {
+            "weights": [0.1] * 4,
+            "ema": [0.0] * 4,
+            "optimizer": {"velocity": [0.5] * 4},
+            "config": {},
+            "sampler": {"order": order, "cursor": 16 * n, "next_sample": 64 if n == 4 else None},
+            "tokens": 10 * n,
+            "scheduler": {"completed": n, "next_lr": 0.03 / (n + 1)},
+            "rng": {k: "present" for k in ("python", "numpy", "cuda", "cpu")},
+            "pending_gradients": 0,
+            "scaler": None,
+            "segments": [],
+        }
+        if key == "new":
+            if change == "rng":
+                state["rng"]["cuda"] = "different"
+            if change == "velocity":
+                state["optimizer"]["velocity"][2] = 0.9
+        model = {"weights": [0.1] * 4, "ema": [0.0] * 4, "update": n}
+        if n == 10:
+            if change == "export_weight" and key == "baseline":
+                model["weights"][1] = 1.0
+            if change == "export_ema" and key == "new":
+                model["ema"][1] = 1.0
+            if change == "export_update":
+                model["update"] = 9
+            (folder.parent / "model.json").write_text(encode(model))
+            if change == "both":
+                state["weights"][2] = 0.9
+        raw = encode(state).encode()
+        (folder / "state.json").write_bytes(raw)
+        info = {
+            "run_id": key,
+            "plan_hash": "plan",
+            "tokens": 10 * n,
+            "files": [{"sha256": digest(raw)}],
+            "sampler_hash": fingerprint(state["sampler"]),
+            "weights_hash": fingerprint(state["weights"]),
+            "ema_hash": fingerprint(state["ema"]),
+            "update": n,
+            "next_update": n + 1,
+        }
+        (folder / "manifest.json").write_text(encode(info))
+        rep = {
+            "checkpoint": {"manifest_hash": fingerprint(info), "state_hash": digest(raw)},
+            "updates": n,
+            "model_hash": fingerprint(model) if n == 10 else None,
+            "tokens": 10 * n,
+            "samples": 16 * n,
+            "input_hashes": [str(i) for i in (range(4, n) if key == "new" else range(n))],
+        }
+        r = {"run_id": key, "plan_hash": "plan", "gpu_summary": {"details": {"report": rep}}}
+        reports["/runs/" + key] = r
+        return folder, rep, r
+
+    row("baseline", 10)
+    source, first, early = row("first", 4)
+    new, latest, late = row("new", 10)
+    prev = [{"optimizer_applied": True, "update": n + 1} for n in range(4)]
+    steps = [
+        {
+            "update": n + 1,
+            "sample_hash": fingerprint(order[16 * n : 16 * (n + 1)]),
+            "valid_units": 10,
+        }
+        for n in range(4, 10)
+    ]
+    raw = "".join(encode(s) + "\n" for s in prev).encode()
+    (source.parent / "airm-steps.jsonl").write_bytes(raw)
+    first.update(steps_hash=digest(raw), initial_hash="origin", status="checkpoint_exit")
+    early.update(exit_code=75, cleaned_at=11)
+    latest.update(
+        first_update=5,
+        restored_state_hash=first["checkpoint"]["state_hash"],
+        initial_hash=fingerprint([0.1] * 4),
+    )
+    target = new.parents[1] / "resume"
+    target.mkdir()
+    files = {}
+    for name in ("manifest.json", "state.json"):
+        data = (source / name).read_bytes()
+        path = target / name
+        if change == "unlinked" and name == "state.json":
+            path.hardlink_to(source / name)
+        else:
+            path.write_bytes(data)
+        path.chmod(0o400)
+        files[name] = digest(data)
+    late.update(retry_of="first", started_at=12, actual={"resume": {"files": files}})
+    if change == "weights":
+        latest["initial_hash"] = "wrong"
+    if change == "partial":
+        steps.pop()
+    if change == "mismatch":
+        files["state.json"] = "replaced"
+    if change == "first":
+        steps[0]["sample_hash"] = steps[1]["sample_hash"]
+    monkeypatch.setattr(lab.pc, "get", lambda path: copy.deepcopy(reports[path]))
+    if change != "ok":
+        with pytest.raises(Problem):
+            prefix(lab, late, "baseline", steps)
+        return
+    joined, inputs, start = prefix(lab, late, "baseline", steps)
+    assert joined == prev + steps and inputs == [str(i) for i in range(10)] and start == "origin"

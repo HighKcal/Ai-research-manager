@@ -532,3 +532,62 @@ def test_t17_approval_missing_after_completion_excludes_only_combined_result(lab
     p = rig.view()
     assert p["attempts"][-1]["measurement"]["combined"] is None
     assert p["attempts"][-1]["measurement"]["throughput"] > 0
+
+
+@pytest.mark.parametrize("point", ["before_issue", "changed_code", "after_consume", "after_exit"])
+def test_t17_lost_resume_response_does_not_restart_or_duplicate(lab, monkeypatch, point):
+    from airm import units
+    from tests.test_gpu_plans import decision
+
+    rig = prepared(lab, monkeypatch)
+    paused = rig.run(until=boundary)
+    previous = paused["attempts"][-1]
+    original = (
+        lab.store.root / "runs" / previous["run_id"] / "out" / "checkpoint-000004" / "state.json"
+    )
+    frozen = original.read_bytes()
+    calls = []
+
+    def lost(store, row):
+        calls.append(row["run_id"])
+        assert row["plan"]["gpu"]["purpose"] == "resume"
+        rig.start(store, row)
+        raise Problem(503, "creation_uncertain")
+
+    monkeypatch.setattr(units, "start", lost)
+    if point == "before_issue":
+        key = uid()
+        decision(lab.pc, paused, "stop", op_id=key)
+        assert lab.pc.get("/operations/" + key)["state"] == "stopped"
+    elif point == "changed_code":
+        (lab.path / "masked" / "adapter.py").write_text("# different source")
+    elif point == "after_consume":
+        rig.block_at = "consumed"
+
+    # Reopening the old acceptance must never issue a new delegation.
+    decision(lab.pc, rig.d, code=409)
+    rig.s = scheduler.Scheduler(lab.store)
+    result = rig.run()
+    for _ in range(6):
+        scheduler.Scheduler(lab.store).tick()
+    refreshed = rig.view()
+    assert refreshed.pop("server_time") >= result.pop("server_time")
+    assert result == refreshed
+    assert original.read_bytes() == frozen
+    assert len(set(rig.starts)) == len(rig.starts) == result["issued"]
+    assert not rig.services
+    with lab.store.tx() as db:
+        assert jobs.slot(db)["run_id"] is None
+    if point in ("before_issue", "changed_code"):
+        assert rig.starts == [a["run_id"] for a in paused["attempts"]]
+        assert result["state"] == ("stopped" if point == "before_issue" else "review")
+        assert not calls
+        return
+    last = result["attempts"][-1]
+    assert calls == [last["run_id"]] == rig.starts[3:]
+    assert last["resume_from_run_id"] == last["retry_of"] == previous["run_id"]
+    if point == "after_consume":
+        assert result["state"] == "review" and last["started_at"] is None
+        assert last["measurement"].get("combined") is None
+    else:
+        assert result["state"] == "completed" and last["measurement"]["combined"]["updates"] == 10

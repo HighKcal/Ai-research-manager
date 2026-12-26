@@ -447,6 +447,39 @@ def check_recorded_copy(prior: list[Record], run: Record):
     )
 
 
+def loaded(old: Record, current: Record, ref: Record) -> bool:
+    """A delivered file is insufficient evidence of a contiguous measured continuation."""
+    try:
+        before, after = old["input_hashes"], current["input_hashes"]
+        first = old["checkpoint"]
+        return bool(
+            old["status"] == "checkpoint_exit"
+            and current["status"] == "verified"
+            and first["manifest_hash"] == ref["manifest_hash"]
+            and cp.identifier(first["state_hash"], 64)
+            and first["state_hash"] == current.get("restored_state_hash")
+            and cp.identifier(first["weights_hash"], 64)
+            and first["weights_hash"] == current["initial_hash"]
+            and old["actual_config"] == current["actual_config"]
+            and old["first_update"] == 1
+            and old["updates"] == cp.PAUSE
+            and first["next_update"]
+            == ref["next_update"]
+            == current["first_update"]
+            == cp.PAUSE + 1
+            and current["updates"] == 10
+            and current["tokens"] == old["tokens"] + current["timed_units"]
+            and isinstance(before, list)
+            and isinstance(after, list)
+            and len(before) == cp.PAUSE
+            and len(after) == 10 - cp.PAUSE
+            and all(cp.identifier(i, 64) for i in before + after)
+            and len(set(before + after)) == 10
+        )
+    except KeyError, TypeError, AttributeError:
+        return False
+
+
 def combined(db: DB, previous: Record | None, current: Record, obs: Record | None) -> Record | None:
     """Compute a rate only for a verified, continuous sequence over both attempts."""
     from . import gpu_plans
@@ -487,6 +520,7 @@ def combined(db: DB, previous: Record | None, current: Record, obs: Record | Non
         == cp.PAUSE + 1
         and new["updates"] == 10
         and old["actual_config"] == new["actual_config"]
+        and (not plan["grant"].get("cuda_trial") or loaded(old, new, ref))
         and new["tokens"] == old["tokens"] + new["timed_units"]
         and first["source"] == obs["source"]
         and first["details"]["uuid"] == obs["details"]["uuid"]

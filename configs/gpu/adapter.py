@@ -230,7 +230,7 @@ class Journal:
         (self.out / "airm-steps.jsonl").touch(exist_ok=False)
         self.edges = []
         self.inputs = []
-        self.initial = None
+        self.initial = self.restored = None
         self.meter = spec.get("cuda_trial") is not None
         self.quota = "allocator_test" in spec
         self.buffer = None
@@ -546,6 +546,8 @@ class Journal:
             )
         if self.quota:
             report["input_buffer"] = self.buffer
+        if self.meter and self.restored:
+            report["restored_state_hash"] = self.restored
         publish(self.out / "airm-report.json", report)
 
 
@@ -597,7 +599,23 @@ def save_checkpoint(j, order, w, velocity, ema, rng, numpy, np):
     folder = j.out / f"checkpoint-{j.update:06d}"
     folder.mkdir(mode=0o700)
     sync_directory(j.out)
-    state = progress(j, order, j.update, j.units) | {
+    state = capture(j, order, w, velocity, ema, rng, numpy)
+    publish(folder / "state.json", state)
+    sync_directory(folder)
+    info = manifest(
+        j, j.key, order, j.update, j.units, len(encode(state).encode()), digest(state), np
+    )
+    if j.meter:
+        info.update(weights_hash=digest(state["weights"]), ema_hash=digest(state["ema"]))
+    publish(folder / "manifest.json", info)
+    sync_directory(folder)
+    j.manifest = digest(info)
+    j.emit("checkpoint")
+
+
+def capture(j, order, w, velocity, ema, rng, numpy):
+    """Reconstruct state from the live tensors and generators, including after restore."""
+    return progress(j, order, j.update, j.units) | {
         "weights": w.detach().tolist(),
         "optimizer": {"velocity": velocity.tolist()},
         "ema": ema.tolist(),
@@ -608,15 +626,6 @@ def save_checkpoint(j, order, w, velocity, ema, rng, numpy, np):
             "cuda": bytes(j.torch.cuda.get_rng_state().tolist()).hex() if j.cuda else None,
         },
     }
-    publish(folder / "state.json", state)
-    sync_directory(folder)
-    info = manifest(
-        j, j.key, order, j.update, j.units, len(encode(state).encode()), digest(state), np
-    )
-    publish(folder / "manifest.json", info)
-    sync_directory(folder)
-    j.manifest = digest(info)
-    j.emit("checkpoint")
 
 
 def verified_json(name, sha, limit):
@@ -642,6 +651,8 @@ def restore(j, order, rng, numpy, np):
     file = info["files"][0]
     identity = {"schema": 1, "run_id": src["run_id"], "plan_hash": src["plan_hash"]}
     expected = manifest(j, identity, order, update, units, file["size"], file["sha256"], np)
+    if j.meter:
+        expected.update(weights_hash=info["weights_hash"], ema_hash=info["ema_hash"])
     if (
         encode(info) != encode(expected)
         or type(file["size"]) is not int
@@ -650,6 +661,10 @@ def restore(j, order, rng, numpy, np):
     ):
         raise ValueError("wrong checkpoint")
     state = verified_json("state.json", file["sha256"], file["size"])
+    if j.meter and (
+        digest(state["weights"]) != info["weights_hash"] or digest(state["ema"]) != info["ema_hash"]
+    ):
+        raise ValueError("checkpoint tensor digest changed")
     if len(encode(state).encode()) != file["size"]:
         raise ValueError("invalid checkpoint size")
     randoms = state.pop("rng")
@@ -684,6 +699,11 @@ def restore(j, order, rng, numpy, np):
         for i, v in enumerate(tensors)
     ]
     j.update, j.units = update, units
+    w, ema, velocity = restored
+    proof = digest(capture(j, order, w, velocity, ema, rng, numpy))
+    if proof != file["sha256"]:
+        raise ValueError("restored training state changed")
+    j.restored = proof
     return restored
 
 

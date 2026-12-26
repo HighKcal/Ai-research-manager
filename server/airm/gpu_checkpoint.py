@@ -4,7 +4,7 @@ import os
 import re
 from pathlib import Path
 
-from .common import Record, digest, encode, fingerprint, require
+from .common import Record, decode, digest, encode, fingerprint, require
 from .files import beneath, read_fd, root_handle, stream_hash
 
 MAX_MANIFEST = 16 * 1024
@@ -132,10 +132,31 @@ def check(
         "sampler_hash": fingerprint(sampler),
         "files": [metadata],
     }
+    tensors = {}
+    if tag.get("cuda_trial"):
+        meta = decode(raw)
+        require(isinstance(meta, dict), "gpu_checkpoint")
+        for field in ("weights_hash", "ema_hash"):
+            require(identifier(meta.get(field), 64), "gpu_checkpoint")
+            tensors[field] = meta[field]
+        expected.update(tensors)
     require(raw == encode(expected).encode(), "gpu_checkpoint")
     return {
+        **tensors,
         "manifest_hash": digest(raw),
         "state_hash": metadata["sha256"],
         "next_update": update + 1,
         "bytes": len(raw) + s.st_size,
     }
+
+
+def verify_loaded(folder: Path, source: Record, state_hash: str, initial_hash: str):
+    """Bind the loaded tensors to the sealed manifest without opening training state."""
+    with root_handle(folder) as fd, beneath(fd, "resume/manifest.json") as entry:
+        raw = read_fd(entry, MAX_MANIFEST)
+    require(digest(raw) == source["manifest_hash"], "gpu_checkpoint")
+    meta = decode(raw)
+    require(
+        meta["weights_hash"] == initial_hash and meta["files"][0]["sha256"] == state_hash,
+        "gpu_checkpoint",
+    )

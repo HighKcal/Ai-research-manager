@@ -415,10 +415,14 @@ def match_probes(db: DB, row: Record, observation: Record):
     tag = row["plan"]["gpu"]
     details = observation["details"]
     info = details.get("report") or {}
-    if (
-        info.get("status") not in ("verified", "failed", "checkpoint_exit")
-        or tag["purpose"] == "resume"
-    ):
+    if info.get("status") not in ("verified", "failed", "checkpoint_exit"):
+        return
+    if tag["purpose"] == "resume":
+        ref = tag["checkpoint"]["restore"]
+        original = stored(db, ref["run_id"])
+        prior = original["details"].get("report") if original else None
+        if info["status"] == "verified" and (not prior or not gpu_resume.loaded(prior, info, ref)):
+            info.update(status="unverified", reason="gpu_checkpoint")
         return
     for earlier in db.execute(
         "SELECT run_id FROM gpu_attempts WHERE gpu_plan_id=? AND ordinal<? AND verdict='passed'",
