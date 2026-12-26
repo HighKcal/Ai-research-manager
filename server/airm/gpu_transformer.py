@@ -109,8 +109,16 @@ def validate(ctx: Context, profile: Profile, journal_hash: str):
             policy.mode == "reproduce"
             or (
                 policy.mode == "auto"
-                and policy.goal == "memory"
                 and 0 < policy.max_probes <= len(policy.pairs) <= 2
+                and (
+                    policy.goal == "memory"
+                    or (
+                        profile_hash == PROFILE_HASH
+                        and policy.goal == "throughput"
+                        and policy.max_probes == 2
+                        and sorted(policy.pairs) == sorted(PAIRS)
+                    )
+                )
                 and policy.probe_timeout_s <= 40
                 and policy.allow_unmeasured_probe
             )

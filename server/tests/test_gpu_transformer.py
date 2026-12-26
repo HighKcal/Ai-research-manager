@@ -95,7 +95,8 @@ def test_t09_t23_exact_transformer_contract(lab, monkeypatch, auto):
         "adapter.py",
         "transformer.py",
         "seed",
-        "goal",
+        "one_pair_speed",
+        "one_probe_speed",
         "restart",
         "profile",
         "timeout",
@@ -118,8 +119,10 @@ def test_t07_t11_t23_no_wider_delegation(lab, monkeypatch, mutation):
     policy = POLICY.copy()
     if mutation == "seed":
         c["seed"] = "42"
-    if mutation == "goal":
-        policy.update(goal="throughput")
+    if mutation == "one_pair_speed":
+        policy.update(goal="throughput", pairs=[[8, 4]], max_probes=1)
+    if mutation == "one_probe_speed":
+        policy.update(goal="throughput", max_probes=1)
     if mutation == "restart":
         policy.update(reuse="from_start", max_extra_runs=1)
     if mutation == "timeout":
@@ -166,6 +169,25 @@ def test_t23_check_original_and_staged_manifest_pairs_in_both_directions(lab, mo
     gpu_transformer.validate(ctx, old, gpu_reports.ENTRY_HASH)
     with pytest.raises(Problem, match="gpu_transformer"):
         gpu_transformer.validate(ctx, current, gpu_reports.ENTRY_HASH)
+    ctx.policy.goal = "throughput"
+    with pytest.raises(Problem, match="gpu_transformer"):
+        gpu_transformer.validate(ctx, old, gpu_reports.ENTRY_HASH)
+
+
+def test_t23_speed_requires_a_new_choice_and_a_bound_pair_of_trials(lab, monkeypatch):
+    p, c, key = example(lab, monkeypatch)
+    enable(lab)
+    d = draft(lab, p, c, key, POLICY | {"goal": "throughput"})
+    assert d["policy"]["goal"] == "throughput"
+    assert d["grant"]["max_starts"] == 3
+    assert d["pairs"] == POLICY["pairs"]
+    with lab.store.tx() as db:
+        saved = gpu_plans.get(db, d["gpu_plan_id"])
+        assert saved["consent_hash"] == d["consent_hash"]
+        assert (
+            gpu_plans.consent(saved | {"policy": saved["policy"] | {"goal": "memory"}})
+            != d["consent_hash"]
+        )
 
 
 def test_t23_original_profile_must_not_authorize_a_different_transfer_path(lab, monkeypatch):

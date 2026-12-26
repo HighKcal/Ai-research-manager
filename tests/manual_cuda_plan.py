@@ -136,7 +136,10 @@ def proposal(
     page.get_by_label("시작 권한 유효 시간 (초)").fill("300")
     if auto:
         if transformer:
-            expect(page.get_by_label("선택 목표")).to_have_value("memory")
+            goal = page.get_by_label("선택 목표")
+            expect(goal).to_have_value("memory")
+            if name == "transformer-speed":
+                goal.select_option("throughput")
         page.get_by_label("시험 횟수 상한").fill(str(len(pairs)))
         page.get_by_label("시험 한 건 (초)").fill(str(TIMEOUT))
         page.get_by_label("시험 전체 (초)").fill("200")
@@ -221,7 +224,7 @@ def proposal(
         and policy["max_extra_runs"] == extra
         and policy["advice"] == "off"
         and policy["reuse"] == ("from_start" if allocation else "checkpoint" if restore else "none")
-        and policy["goal"] == ("memory" if transformer and auto else "throughput"),
+        and policy["goal"] == ("memory" if name == "transformer-auto" else "throughput"),
         "trial_scope",
     )
     save(lab.path / (name + ".draft.json"), draft)
@@ -235,6 +238,10 @@ def proposal(
     if transformer:
         expect(card).to_contain_text("본 학습 8회 갱신")
         expect(card).to_contain_text("64,512토큰")
+        if auto:
+            expect(card).to_contain_text(
+                "처리량이 최고치의 95%" if name == "transformer-speed" else "여유가 큰 조합"
+            )
     if allocation:
         expect(card).to_contain_text("할당기 제한 시험")
         expect(card).to_contain_text("128 MiB")
@@ -529,13 +536,14 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
     source = folder / "project"
     source.mkdir(mode=0o700)
     hashes = {"adapter.py": gpu_reports.ENTRY_HASH}
-    if scenario == "transformer":
+    transformer = scenario in ("transformer", "transformer-speed")
+    if transformer:
         config, profile = recipe(source, venv, uuid, transformer=True)
         require(research.environment(config.model_dump()) == runtime, "trial_inputs")
         hashes.update(
             {"t23.py": gpu_transformer.SOURCE_HASH, "transformer.py": gpu_transformer.ENTRY_HASH}
         )
-    entry = "transformer.py" if scenario == "transformer" else "adapter.py"
+    entry = "transformer.py" if transformer else "adapter.py"
     require(config.entry == entry and set(config.files) == set(hashes), "trial_inputs")
     for filename, expected_hash in hashes.items():
         shutil.copyfile(EXAMPLE / filename, source / filename)
@@ -586,8 +594,9 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
             try:
                 ids = register(page, profile)
                 cases = (("fixed", 1), ("automatic", 3))
-                if scenario == "transformer":
-                    cases = ((TRANSFORMER[0], 1), (TRANSFORMER[1], 3))
+                if transformer:
+                    choice = TRANSFORMER[2] if scenario == "transformer-speed" else TRANSFORMER[1]
+                    cases = ((TRANSFORMER[0], 1), (choice, 3))
                 if scenario in ("checkpoint", "save"):
                     cases = (("continuous", 1), (scenario, 3))
                 if scenario == "shrink":
@@ -621,7 +630,7 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
                         if baseline is None:
                             baseline = rid
                         else:
-                            quality(lab, baseline, rid, transformer=scenario == "transformer")
+                            quality(lab, baseline, rid, transformer=transformer)
                         page = revisit(browser, lab, services, ids, name, cap)
                     else:
                         if not card.locator("xpath=self::*[@open]").count():
@@ -678,7 +687,15 @@ def main(argv: list[str] | None = None):
     parser.add_argument("--runtime", type=Path, help="pinned runtime.json")
     parser.add_argument(
         "--scenario",
-        choices=["selection", "allocator", "checkpoint", "save", "shrink", "transformer"],
+        choices=[
+            "selection",
+            "allocator",
+            "checkpoint",
+            "save",
+            "shrink",
+            "transformer",
+            "transformer-speed",
+        ],
         help="allocator requires specific permission for one deliberate per-process OOM",
     )
     args = parser.parse_args(argv)

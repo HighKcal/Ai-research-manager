@@ -12,7 +12,7 @@ from tests.test_gpu_plans import enable
 from tests.test_gpu_transformer import UUID, example
 
 
-@pytest.mark.parametrize("case,cap", tuple(zip(TRANSFORMER, (1, 3), strict=True)))
+@pytest.mark.parametrize("case,cap", tuple(zip(TRANSFORMER, (1, 3, 3), strict=True)))
 def test_t09_t22_t23_fixed_or_automatic_then_stop(lab, services, browser, monkeypatch, case, cap):
     p, row, profile = example(lab, monkeypatch)
     pid = p["project_id"]

@@ -12,6 +12,7 @@ export type Profile = {
     cuda_trial?: "bounded-v1";
     allocator_test?: "allocation-test-v1";
     workload: string;
+    shape?: { bucket?: string | null };
     pairs: Pair[];
     effective_batch: number;
     bindings: { micro: string; accum: string; purpose?: string };
