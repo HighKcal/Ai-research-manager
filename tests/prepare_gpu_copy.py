@@ -161,6 +161,15 @@ def replay(temp, combined, base, next_tree):
         raise ValueError("review required: " + ", ".join(conflicts))
 
 
+def integrated_base(develop, gpu):
+    """After the first GPU merge, preserve its resolutions and replay only new work."""
+    bases = git("merge-base", "--all", develop, gpu).decode().splitlines()
+    if len(bases) != 1:
+        raise ValueError("review required: multiple merge bases")
+    base = bases[0]
+    return base if git("merge-base", GPU, base).decode().strip() == GPU else None
+
+
 def manifest(files):
     return "".join(f"{sha(files[name])}  {name}\n" for name in sorted(files)).encode()
 
@@ -228,6 +237,9 @@ def prepare(evidence, parent, develop, gpu, *, gpu_test_streams=False):
     if any(parent.is_relative_to(root) for root in [*roots, evidence.parent]):
         raise ValueError("use a separate private directory outside worktrees and evidence")
     dev_head, gpu_head = tip(develop, REVIEW), tip(gpu, GPU)
+    integrated = integrated_base(dev_head, gpu_head)
+    if integrated and gpu_test_streams:
+        raise ValueError("use the historical pre-merge inputs for the stream fixture")
     v1, reviewed = tree(V1), tree(REVIEW)
     dev_tree, gpu_tree = tree(dev_head), tree(gpu_head)
     with tempfile.TemporaryDirectory(dir=parent) as directory:
@@ -238,15 +250,20 @@ def prepare(evidence, parent, develop, gpu, *, gpu_test_streams=False):
         fixed = sha(manifest(combined))
         if fixed != REVIEW_HASH:
             raise ValueError("reconstructed tree does not match the reviewed files")
-        replay(work, combined, reviewed, dev_tree)
-        gpu_base = tree(GPU)
-        history = git("rev-list", "--ancestry-path", f"{GPU}..{gpu_head}").splitlines()
-        exchange = EXCHANGE.encode() in history
-        if exchange:
-            reviewed_exchange(work, combined, gpu_base)
-        replay(work, combined, gpu_base, gpu_tree)
+        exchange = False
+        if integrated:
+            combined = dev_tree.copy()
+            replay(work, combined, tree(integrated), gpu_tree)
+        else:
+            replay(work, combined, reviewed, dev_tree)
+            gpu_base = tree(GPU)
+            history = git("rev-list", "--ancestry-path", f"{GPU}..{gpu_head}").splitlines()
+            exchange = EXCHANGE.encode() in history
+            if exchange:
+                reviewed_exchange(work, combined, gpu_base)
+            replay(work, combined, gpu_base, gpu_tree)
     raw = manifest(combined)
-    archive_patch = align_archive_fixture(combined)
+    archive_patch = None if integrated else align_archive_fixture(combined)
     patch = complete_test_streams(combined) if gpu_test_streams else None
     destination = Path(tempfile.mkdtemp(prefix="airm-check-", dir=parent))
     if patch or archive_patch:
@@ -261,6 +278,8 @@ def prepare(evidence, parent, develop, gpu, *, gpu_test_streams=False):
     report = (
         f"develop {dev_head}\ngpu {gpu_head}\nreview {fixed}\nsource {sha(manifest(combined))}\n"
     )
+    if integrated:
+        report += f"integrated_base {integrated}\n"
     if exchange:
         report += f"exchange {EXCHANGE}\nexchange_patch {EXCHANGE_PATCH}\n"
         report += f"exchange_before {EXCHANGE_START}\nexchange_after {EXCHANGE_RESULT}\n"
