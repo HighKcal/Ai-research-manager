@@ -2,11 +2,13 @@
 
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 from test_gpu_adapter import PYTHON, ROOT, cpu_case
 
 from airm.common import decode, digest, encode, fingerprint, uid
+from airm.isolate import PYTHON as SYSTEM_PYTHON
 from airm.isolate import isolation
 from airm.results import inventory
 
@@ -42,11 +44,22 @@ def l3(root, binding, *, pause=False, resume=None, probe=False, micro=4):
 def isolated_cpu(case, source=None, *, code=0, controls=None, setup=None, mounts=None):
     out, row, env, args = case
     assert env["AIRM_BACKEND"] == "cpu" and not env["CUDA_VISIBLE_DEVICES"]
+    # uv may keep a host-only /usr/bin/python3 link. Expose just the locked
+    # environment and the versioned interpreter already mounted by isolation().
+    python = Path(args[0])
+    assert python.resolve(strict=True) == Path(SYSTEM_PYTHON)
+    venv = python.parent.parent
     cmd = [
         *isolation(),
         "--ro-bind",
-        str(PYTHON.parent.parent),
-        "/venv",
+        str(venv / "pyvenv.cfg"),
+        "/venv/pyvenv.cfg",
+        "--ro-bind",
+        str(venv / "lib"),
+        "/venv/lib",
+        "--symlink",
+        SYSTEM_PYTHON,
+        "/venv/bin/python",
         "--ro-bind",
         str(ROOT / "adapter.py"),
         "/adapter.py",
@@ -210,6 +223,23 @@ def test_t17_corruption_never_restarts_from_zero(tmp_path):
         assert not (files.keys() & {"metrics.json", "model.json"})
         assert not read_steps(case[0])
         assert decode((case[0] / "airm-report.json").read_bytes())["status"] == "failed"
+
+
+def test_t17_venv_interpreter_via_host_alias(tmp_path):
+    from airm import gpu_reports
+
+    # Exercise a host-only symlink even if uv recorded the versioned path.
+    env = tmp_path / "venv"
+    (env / "bin").mkdir(parents=True)
+    launcher = env / "bin/python"
+    launcher.symlink_to(PYTHON)
+    for name in ("pyvenv.cfg", "lib"):
+        (env / name).symlink_to(PYTHON.parent.parent / name)
+    case = l3(tmp_path, scope(), probe=True)
+    out, row, _, args = case
+    args[0] = str(launcher)
+    result = gpu_reports.check(row, out, isolated_cpu(case))
+    assert result["status"] == "verified" and result["checkpoint"]["next_update"] == 4
 
 
 def test_t17_cpu_verified_reports(tmp_path):
