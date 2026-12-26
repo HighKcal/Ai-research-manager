@@ -17,7 +17,7 @@ from airm.catalog import Specification, register_root
 from airm.common import Problem, encode, now, uid
 from airm.db import one
 from airm.isolate import simulator_command
-from airm.model_relay import HOST, ROUTE, Relay, validate
+from airm.model_relay import HOST, LITE, ROUTE, Relay, validate
 from airm.secrets import create_secret
 
 from .support import API, Client
@@ -147,10 +147,12 @@ class FixtureResponse:
 class FixtureClient:
     def __init__(self):
         self.requests = []
+        self.lite_headers = []
 
     def request(self, method, path, body, headers):
         assert method == "POST" and path == ROUTE and "cookie" not in {k.lower() for k in headers}
         self.requests.append(body)
+        self.lite_headers.append(headers.get(LITE))
 
     def getresponse(self):
         return FixtureResponse()
@@ -208,6 +210,7 @@ def test_relay_has_one_upstream_and_no_redirects(lab, monkeypatch):
             {"Host": "elsewhere"},
             {"Content-Encoding": "zstd"},
             {"host": HOST},
+            {LITE: "true", LITE.title(): "true"},
         ]:
             assert call(relay, body, **headers)[0] == 403
         assert not reserved and not client.requests
@@ -215,6 +218,7 @@ def test_relay_has_one_upstream_and_no_redirects(lab, monkeypatch):
         monkeypatch.setattr(FixtureResponse, "status", 302)
         assert call(relay, body) == (502, b"")
         assert len(reserved) == len(client.requests) == 2
+        assert client.lite_headers == [None, None]
     assert not path.exists()
 
 
@@ -819,7 +823,6 @@ def test_additional_tool_items_can_only_reduce_the_advertised_scope(lab):
 
 def test_lite_namespace_preserves_only_allowed_declarations_and_header(lab):
     from airm.common import decode
-    from airm.model_relay import LITE
 
     grant = trial(lab)
     patch = {"type": "custom", "name": "apply_patch", "format": {"type": "text"}}
