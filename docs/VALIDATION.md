@@ -45,7 +45,9 @@ python3 -B tests/prepare_gpu_copy.py "$AIRM_GPU_EVIDENCE" "$CHECK_PARENT" --deve
 (cd "$CHECK_PARENT"/airm-check-*/source && sha256sum --quiet -c ../source.sha256)
 ```
 
-최신 후속 검사에서는 두 커밋 옵션을 생략해 현재 로컬 브랜치를 한 번씩 고정한다. 출력한 경로 안에 `heads.txt`, 두 입력·출력의 파일별 해시 목록과 `source/`가 있다. 설치와 검사는 이 `source/`에서 [README](../README.md)의 잠금 파일과 명령을 사용한다. 공유 브랜치·인덱스·증거 파일은 바뀌지 않는다.
+두 커밋 옵션을 생략하면 로컬 `develop`과 `feature/gpu-optimization`을 입력으로 고정한다. 출력한 경로 안에 `heads.txt`, 두 입력·출력의 파일별 해시 목록과 `source/`가 있다. 설치와 검사는 이 `source/`에서 [README](../README.md)의 잠금 파일과 명령을 사용한다. 공유 브랜치·인덱스·증거 파일은 바뀌지 않는다.
+
+`66d53ae`부터 공통 조상에 이미 GPU 이력이 들어 있으면 V1의 충돌 해결 결과를 보존한다. `heads.txt`의 `integrated_base`에서 선택한 GPU 입력까지의 변경만 별도 사본에 재적용한다. 입력이 이미 포함된 경우 현재 파일을 그대로 대조한다. 여러 공통 조상이나 같은 줄을 바꾼 경우에는 중지한다. GPU 통합 뒤에는 예전 모의 로그 보정 옵션을 거부한다. 과거 조합을 재현하려면 아래 기록과 같이 병합 전 V1 커밋을 명시한다. 이 도구는 개발 이력을 대조할 때 쓴다. 일반 설치에는 별도 패치나 인계 패키지가 필요 없다.
 
 - `695935c`와 `d29fa07`의 인계 파일 117개 및 패치 77개 경로·191개 변경 구간을 확인했다. 원래 기준에서는 `patch -p1 --dry-run --forward --fuzz=0`과 실제 적용 전후 해시가 일치했다. 후속 `6308f0e`에 바로 적용하면 대화·실험 API와 웹 응답 처리의 4개 구간이 맞지 않았다.
 - `6701656`까지 두 API의 가져오기, 등록 복구와 GPU 계획 취소, 기기별 제한 응답과 조언 표시, 인계 문서 말미를 함께 보존했다. 고정본 목록의 SHA-256은 `35d4514d9ccb95840460af54edcc17565a25cd95bc7e172bafdcba7d96143781`이다. 이후 변경은 각 기준 커밋에서 따로 대조한다. 새 충돌은 수동 검토 대상이다. 추가·삭제·본문 경합, 잘못된 기준, 작업 트리 안의 출력, 변조한 시험 패치는 거부했다.
@@ -247,7 +249,7 @@ V1 `0f70783`과 사본 구성 대상 GPU `759a95e`를 [앞선 고정 방법](#12
 
 [두 사본 간 검사](../tests/manual_gpu_history.py)는 이전 GPU 사본에서 일회용 시험 DB를 새로 만든다. 자동 시험·실패 후 재개·실행 중 조건 전환을 모의로 완료한다. 각 DB를 복사해 후속 GPU 사본에서 읽는다. 두 시험 세션용 로그인 값은 익명 파이프로만 전달한다. 실제 사용자 자료나 기존 로그인은 입력이 아니다.
 
-저장소 루트에서 [인계 자료와 설치 조건](#gpu-통합-사본-재현)을 준비한다. 두 사본 모두 이 검사를 포함하는 같은 V1 커밋을 써야 한다. 시험하는 동안 다른 통합 검사·작업자와 실행 서비스가 없는지 확인한다. 아래에서는 서버 환경만 설치한다. CUDA 도우미와 실제 작업자를 호출하지 않는다.
+저장소 루트에서 [인계 자료와 설치 조건](#gpu-통합-사본-재현)을 준비한다. 두 사본에는 이 검사가 들어 있는 병합 전 V1 커밋을 동일하게 지정한다. 이미 통합된 이력에 과거 GPU 판본을 덧붙이면 그 시점의 동작을 재현할 수 없다. 시험하는 동안 다른 통합 검사·작업자와 실행 서비스가 없는지 확인한다. 아래에서는 서버 환경만 설치한다. CUDA 도우미와 실제 작업자를 호출하지 않는다.
 
 ```sh
 (
@@ -256,7 +258,7 @@ umask 077
 AIRM_CHECK="$(mktemp -d "${TMPDIR:-/tmp}/airm.XXXXXXXX")"
 CHECK_PARENT="$(mktemp -d "$HOME/.local/share/airm-verify.XXXXXXXX")"
 printf '%s\n' "$AIRM_CHECK" "$CHECK_PARENT"
-V1_REF="$(git rev-parse develop)"
+V1_REF="$(git rev-parse ae6a7b0)"
 python3 -B tests/prepare_gpu_copy.py "$AIRM_GPU_EVIDENCE" "$CHECK_PARENT" --develop "$V1_REF" --gpu 759a95e >"$CHECK_PARENT/prev"
 python3 -B tests/prepare_gpu_copy.py "$AIRM_GPU_EVIDENCE" "$CHECK_PARENT" --develop "$V1_REF" --gpu bab1e71 >"$CHECK_PARENT/next"
 PREV="$(tail -n 1 "$CHECK_PARENT/prev")/source"
@@ -268,6 +270,124 @@ NEXT="$(tail -n 1 "$CHECK_PARENT/next")/source"
 ```
 
 세 경우 모두 통과했다. 각 경우에 원본과 사본, 이전·후속 버전에서 생성한 읽기 전용 백업 총 4개씩 12개 DB를 대조했다. 4·4·3회 모의 시도, 13·20·16개 산출물, 42·51·39개 사본과 실행 파일의 식별자·해시가 일치했다. 시각은 조회 구간 안에 있었고, 백업에서만 자동 실행 허용이 꺼졌다. 이전 백업을 새 버전에서도 검증했다. 두 사본이 모두 스키마 15인 경우를 확인하는 검사다. 스키마를 변경할 때는 [V1 이관 검사](#v1-사용-기록을-gpu-사본으로-이관)를 별도로 수행한다.
+
+### 12월 26일 최종 사본 회귀
+
+V1의 제품 코드 기준은 [빈 홈을 거친](#readme-기본-포트에서-재설치와-재기동) `0f70783`이다. `dd22bc9`와 `a2cd7f4`까지 바뀐 경로는 두 인계 문서와 명시적으로 실행하는 [사본 간 검사](../tests/manual_gpu_history.py)뿐이다. `a2cd7f4`를 새로 설치했다. 파일 180개 목록의 SHA-256은 `a49ceeff9fed82df76f1cfd9d581b097bba0b9bedf05ebf2d828a08ecd548d61`이다. 두 버전에서 기본 서버·통합 검사 목록이 각각 같고 재빌드한 웹 배포 파일은 개발 트리와 일치했다.
+
+[사본 구성](#gpu-통합-사본-재현)에서 `--develop a2cd7f4`를 고정하고 각 GPU 커밋을 `--gpu`에 지정했다. 사본마다 [README §1](../README.md#1-준비와-설치)과 [§7](../README.md#7-전체-검사)을 적용했다. Ubuntu 26.04.1에서 세 잠금 파일이 일치했고 Ruff 검사·서식, Pyright, Prettier, TypeScript와 Vite 빌드를 통과했다. 공유 원본과 GPU 작업 트리는 병합하지 않았다. 인계 패키지 117개 파일은 최초 목록과 일치했다. 아래 수는 행마다 별개다.
+
+| 실행 기준 | 서버 | 웹 | 기본 통합 | 읽기 전용으로 대조한 통합 DB |
+| --- | ---: | ---: | ---: | ---: |
+| V1 단독 | 428 | 34 | 86 | 81 |
+| V1 + GPU `24e694d` | 1,202 | 45 | 219 | 161 |
+| V1 + GPU `8950a5b` | 1,266 | 45 | 223 | 163 |
+
+기본 통합은 `server`에서 `uv run --locked pytest -p no:cacheprovider --collect-only -q ../tests`의 목록을 먼저 고정했다. 공유 검사 잠금을 오래 점유하지 않도록 파일별로 공통 실험·이관 35건, 두 화면·재접속·HTTPS 51건, GPU 전용 검사를 나눴다. 각 묶음에는 서로 다른 빈 `--basetemp`와 `--junitxml` 경로를 지정했다. 검사별 파일·함수·매개변수를 포함한 이름과 출현 횟수를 수집 목록과 대조했다. 실패·오류·건너뜀·누락·중복은 최종 각 0건이다. 정렬한 이름 목록 해시 앞 16자는 V1 `7af245621692bd20`, 첫 조합 `8009c2da64c0c48b`, 다음 조합 `b9d777f39710bbf4`이다. 세 환경에서 공통 86건은 같았다. DB 무결성·외래 키 이상 및 남은 WAL 데이터는 없었다.
+
+- **A·D** Chrome 159의 PC와 모바일 역할로 [경합과 응답 유실](#ad-두-브라우저의-승인-경합과-응답-유실), 처리된 알림 재열기와 프로젝트 보관을 확인했다. V1에서 [Linux WebKit](#linux-webkit-추가-검사) 일반 36건과 별도 nginx HTTPS 검사 Chrome 17건·WebKit 8건이 통과했다. Chrome의 HTTPS DB 16개와 WebKit 8개에서 모의 접수 6·3회, 410 응답 2·1회, 명시적 허용과 거절은 각 2·1회다. 사용자 해제·기기 철회·410에 따른 구독 8·4건에서 암호문과 목적지 해시가 비워졌다. 알림 열기나 연결 복귀로 결정이 추가되지 않았다. 실기기·제공자 전송은 재개하지 않았다.
+- **B·C** 각 환경에서 [CPU 여섯 조건](../tests/test_queue.py) 종료 코드는 0·0·3·0·0·0이었다. [PC 연구·모바일 역할 인용](../tests/test_workbench.py)의 네 조건은 시작 1·1·0·1회, 종료 코드 0·7·미시작·0이었다. 두 묶음 모두 최대 동시 1건이었다. 각각 시작한 ID의 순서 해시 앞 12자는 V1 `cf91351df1b2`·`9e965ba21bbc`, 첫 조합 `ca66e73a2e69`·`73fc6f4bcd14`, 다음 조합 `d00c16b8ab4c`·`f2466c7b645d`다. [두 프로젝트에 같은 판본을 인용하는 검사](../tests/test_evidence_flow.py)를 포함한 여섯 시나리오에서 각 환경마다 실제 시작 16건과 산출물 46개의 해시를 대조했다.
+
+### GPU 사본 간 이관과 변경 대조
+
+[사본 준비 도구](../tests/prepare_gpu_copy.py)의 출력에서 바뀐 경로 집합이 인접 GPU 커밋의 `git diff --name-only`와 일치했다. `web/src/network.ts`는 양쪽에서 바뀌었다. V1의 등록·승인 확인 문구를 유지하며 할당량 안내 두 개와 실행 중 조절 안내 변경만 더해졌음을 확인했다. [이관 시험용 해시](#r5r9-배정-전의-기록도-백업에서-대조) 한 줄 조정은 모든 사본에 동일했다. 패치 SHA-256은 `86521444fc91b2d1fc1dd097735646f5369fc9efc0c2d027a1ba3162e3043fdc`다. 아래 네 버전에는 이 조정이 필요했다. GPU 담당자가 이후 수정한 `0c12f41`부터는 조정 없이 통과했다.
+
+| GPU 입력 | 직전 입력에서 바뀐 경로 | 조합한 파일 목록의 SHA-256 | 추가 확인 |
+| --- | ---: | --- | --- |
+| `5c52b1e` | `bab1e71` 대비 19 | `04467799da737f0f61bac7b3b8a10065c8b84b0343ce90f8c448e4a4c9c6bf33` | 서버 1,179건, 웹 45건, GPU 전용 통합 121건 |
+| `24e694d` | 11 | `4fa858ff0962c056edf07cf871d9ca5ea02d5cf0ee72c7f67a06d2fc96ef9cbb` | 읽기 전용 체크포인트와 재개 상태 대조 |
+| `eeceb87` | 22 | `67a67ca0f71e4956939b183753eb9652b871a2a180c9e64f854a4fdcbeb5b50a` | 서버 1,263건과 웹 45건. 늦게 온 조절 응답 검사 추가 |
+| `8950a5b` | 7 | `0625f190209b1a8236b6ddc65bec108052b804bcfa38393b34cfbeef0e9e81fb` | 모의 계측 요약·재개 직후 갱신과 위 전체 회귀 |
+
+- [이전 계획 재검사](#모의-계획-이력을-다음-사본에서-재검사)를 빈 홈에서 그대로 실행했다. 같은 명령의 두 입력을 바꿔 `759a95e` 및 `bab1e71` 각각에서 `24e694d`로, `24e694d`에서 `8950a5b`로도 검사했다. 매 조합마다 세 경우, DB 12개와 모의 시도 11건·산출물 49개·파일 132개가 일치했다.
+- [스키마 10 → 15](#v1-사용-기록을-gpu-사본으로-이관)에서 두 전체 회귀 조합은 이관 실패 시 복구와 재시도, 업무 테이블 15개와 자료 파일 34개를 확인했다. 목록 해시 앞 12자 `be011796487e`·`558a40377e40`가 같았다. [대기 중 이관](#대기-중인-일반-연구-묶음의-이관) 후 시작 1·1·0회, 기기 철회 1건 유지, ID 순서 해시 앞 12자는 `e47d15b11d2f`·`d82759b82c1f`다. [등록 복구 모의](../tests/manual_gpu_recovery.py)도 각각 3건 통과했다.
+- 중간 `bab1e71` 대기열 검사와 `8950a5b` 완료 기록 이관 검사는 각각 다른 사본이 검사 잠금을 점유해 600초 후 준비 중 종료됐다. DB가 생기기 전이었다. 다른 작업을 그대로 두고 새 시험 경로에서 재실행해 모두 통과했다. `bab1e71`의 대기열은 시작 1·1·0회, ID 순서 해시 앞 12자 `321d9c733827`이다. 대기 초과분은 통과 수에 없다.
+- GPU 관련 시험은 CPU와 모의 계측만 썼다. 실제 GPU 작업, T23 실측, 원격 접속이나 Codex 전송은 이 결과에 포함하지 않는다. V1에 적용할 판정은 [R1–R9](#이번-변경을-r1r9에-대조한-결과)와 같다.
+
+### GPU 조언을 포함하는 사본
+
+`0c12f41`에서 GPU 담당자가 [이관 검사](#r5r9-배정-전의-기록도-백업에서-대조)의 고정 문자열을 없앴다. `--develop a2cd7f4`와 이 커밋을 조합하면 `8950a5b` 사본과 다른 파일은 `server/tests/test_archive.py` 하나였다. `archive-plan.patch`와 모의 로그 조정이 모두 사라졌다. 서버 1,266건, 웹 45건을 다시 실행했다. 스키마 5와 7–14에서 각각 실패 직전 백업, 재시도 직전 백업, 이관한 원장 총 27개를 읽었다. 시험용 열이 없는지, 각 실행·묶음·프로젝트·코드 ID와 계획 본문·해시가 같은지 확인했다.
+
+GPU `2b5ed6e`를 처음 조합했을 때 `conversations.py`와 `model_relay.py`의 여섯 구간이 겹쳤다. `9383d1e`에서 [사본 준비 도구](../tests/prepare_gpu_copy.py)와 [두 파일 조정 내용](../tests/fixtures/gpu-advice.patch)을 갱신했다. V1의 첨부용 `Begin`, PC의 등록 복구 권한, 시험 제안과 일반 대화의 응답 시작 검사를 유지했다. 조언 요청은 별도로 허용한 합성 측정 요약만 사용하며 전용 경로에서 상한을 지키고 도구 호출이 없는 응답 전체를 검증한 뒤에만 전달한다. 계정이나 전송을 켜는 변경은 없다.
+
+- 두 파일의 최초 조합은 입력·패치·결과 해시를 모두 고정한다. `heads.txt`의 `exchange` 항목들로 재확인할 수 있다. 별도 시험 경로에서 입력, 패치, 적용 결과를 각각 한 번 바꾸자 세 번 모두 거부됐다. 그 이후의 겹치지 않는 변경은 보존했고 같은 구간을 다시 수정하면 충돌을 보고했다. `bab1e71`과 `0c12f41`의 이전 조합도 같은 해시로 재구성했다.
+- `--develop 9383d1e --gpu 3f12e10`으로 만든 256개 파일 목록의 SHA-256은 `baa2a0d36994c357f6002c170d92a9e48396227e17ea928ce54d0a21e9ffdf83`이다. 서버 1,309건, 웹 45건, 통합 227건을 대조했다. 사전 수집과 통과 목록이 일치했고 통합 목록 해시 앞 16자는 `75eec92c4dab59f2`다. [Codex 설치판의 안정 스키마](#같은-설치판의-오프라인-계약-재검사)를 가리켜 `server/tests`의 `test_protocol.py`, `test_live.py`, `test_gpu_peer.py`, `test_gpu_exchange.py`, `test_gpu_consult.py`, `test_gpu_metrics.py`를 추가로 실행했다. 210건 통과했다. 실제 모델 요청은 없다.
+- 화면 검사 51건의 앞선 세 번은 잠금 대기 중 종료 코드 143 두 번과 600초 대기 만료 한 번으로 끝났다. 143의 발신자는 확인하지 못했다. 시험 DB 생성 전이었다. 당시 시험용 서비스·리스너가 남지 않았음을 확인하고 새 경로에서 원래 명령을 반복해 51건이 모두 통과했다. 대기 중단분은 통과 수에 없다. 이 조합의 통합 원장 167개에서 DB 무결성·외래 키 이상은 없었다.
+- PC 관리자 1280·390·375·320px에서 비교 요약을 열거나 보내지 않고 닫을 때 모의 수신자에 전달된 요청은 0건이다. 세 확인란을 모두 선택한 뒤에만 보낼 수 있었다. 375px에서 접수 응답을 잃었을 때도 계정 확인 1회와 모델 요청 1회로 끝났다. 조회와 새로고침은 이를 반복하지 않았다. 모바일 자격에는 전송 버튼과 계정 표시가 없다. WebKit은 [전용 시험 API](#webkit으로-모의-gpu-api를-직접-호출하기)로 다시 확인했다.
+- [두 사본 이력](#모의-계획-이력을-다음-사본에서-재검사)에서 `8950a5b`의 이전 기록도 동일했다. [대기열 이관](#대기-중인-일반-연구-묶음의-이관)은 초기 600초 대기로 준비가 중단됐다. DB 생성 전임을 확인하고 새 경로에서 다시 실행해 두 건만 시작하고 철회 상태를 유지했다. ID 순서 해시 앞 12자는 `fb80cff8ee12`다. PC의 이전 등록을 확인할 수 없을 때 GPU 계획을 중지하는 3건과 [완료된 연구 이관](#v1-사용-기록을-gpu-사본으로-이관) 1건도 통과했다.
+
+### WebKit으로 모의 GPU API를 직접 호출하기
+
+Linux WebKit에서 GPU `3f12e10`의 비교 화면을 처음 검사했을 때 1280·390·375·320px 모두 요약 조회 직후 로그인으로 돌아갔다. 네 원장에 철회된 세션과 조언·대화·작업 생성은 각각 0건이었다. 임시 루프백 서버에서 값이 고정된 시험 쿠키로 GET과 POST를 대조했다. WebKit의 실제 요청은 서버에 도착할 때 쿠키가 있었지만 Playwright의 `route.request.all_headers()`에는 없었다. Chrome은 두 지점 모두 있었다. 가로챈 헤더를 `TestClient`에 복사한 방식이 원인이었다.
+
+[시험 API](../tests/conftest.py)의 `simulated_api`는 임의의 루프백 포트에서 실행한다. 모의 장치·계정·모델만 같은 시험 프로세스에서 대체한다. 로그인과 인증 정보 전송은 브라우저가 처리하며 앱의 출처·세션·CSRF 검사와 원장 잠금은 유지한다. [V1의 모의 CUDA 양식](../tests/test_simulated_cuda.py)은 브라우저에서 등록 요청과 응답이 POST 201 단 한 건인지 확인한다. V1 `ae6a7b0`에서 `AIRM_TEST_WEBKIT=1 uv run --locked pytest -p no:cacheprovider -qs ../tests/test_simulated_cuda.py::test_simulated_cuda_pair_browser_and_recovery`가 통과했다. 앞선 두 번은 다른 실행을 기다리던 중 종료 코드 143으로 끝났다. 원인은 미확정이다. 시험 DB를 생성하기 전이었고 두 번 모두 시험 서비스와 리스너가 남지 않았다. 이후 기존 잠금이 비면 pytest를 기동했다. 시험의 600초 제한과 기능 단언은 바꾸지 않았다.
+
+GPU 통합 사본에서는 [비교 화면용 변경분](../tests/fixtures/gpu-comparison-http.patch)으로 **별도 검사 파일**을 만든다. 원래 검사는 그대로 두며 통합 검사 수에 더하지 않는다. [사본 준비](#gpu-통합-사본-재현)에서 V1 `ae6a7b0`과 GPU `3f12e10`을 사용한다. 해당 사본의 `source/`에서 실행한다. 서버 설치·웹 빌드와 [WebKit 경로](#linux-webkit-추가-검사)를 먼저 준비하고 `AIRM_CHECK`는 비어 있는 새 경로를 사용한다.
+
+```sh
+(
+set -eu
+umask 077
+export PLAYWRIGHT_BROWSERS_PATH
+test ! -e tests/manual_gpu_comparison_http.py
+printf '%s  %s\n' 88e5be35583c38c50c146b5ea732c860497ae4ef497366f1700d5eabc325d4d3 tests/test_gpu_comparison.py | sha256sum --check -
+patch --batch --forward --fuzz=0 -o tests/manual_gpu_comparison_http.py tests/test_gpu_comparison.py <tests/fixtures/gpu-comparison-http.patch
+printf '%s  %s\n' dd9b145c5eda9b7960bc3b5d758ef2328ee6f89798693da0c2625ce4ed1d6ff3 tests/manual_gpu_comparison_http.py | sha256sum --check -
+cd server
+for engine in 0 1
+do
+  AIRM_TEST_WEBKIT="$engine" uv run --locked pytest -p no:cacheprovider -qs --tb=short \
+    ../tests/manual_gpu_comparison_http.py \
+    ../tests/test_simulated_cuda.py::test_simulated_cuda_pair_browser_and_recovery \
+    --basetemp="$AIRM_CHECK/http-$engine"
+done
+)
+```
+
+`ae6a7b0`의 시험 코드로 Chrome 5건, WebKit 5건을 통과했다. 각 엔진에서 모의 계산 등록 1건과 비교 4건이다. 비교 원장 네 개 각각에 검증된 조언 1건·서로 다른 생성과 요청 ID, 시험용 계정 조회 1회와 모의 모델 요청 1회가 있었다. 375px에서 접수 202 직후 연결을 끊은 뒤에도 재송신 0회였다. 두 엔진의 총 10개 DB에서 무결성·외래 키 이상이 없었다. GPU 측 원래 시험의 헤더 복사 방식은 WebKit에서 계속 사용할 수 없다. 실제 iPhone 판정에 포함하지 않는다.
+
+### 재개 전후의 측정과 일반 연구를 함께 검사
+
+기준은 `develop 9383d1e`와 GPU `aa898e1`이다. [사본 준비 절차](#gpu-통합-사본-재현)에 `--develop 9383d1e --gpu aa898e1`을 지정했다. 합친 파일 263개 목록의 SHA-256은 `37424ace159e3d7bbb567ee025f5cd20adb0cb18bc5a8667b0fdde6e362efc00`다. 서버·학습·웹 잠금 파일은 단독 V1과 같다. 공유 브랜치에 병합하지 않았다.
+
+- [README §7](../README.md#7-전체-검사)의 서버 1,325건, 웹 45건과 형식·타입·빌드를 확인했다. 기동 전 통합 목록을 수집하고 일반 연구 35건, 브라우저·재접속·사설 경로 51건, GPU 전용 212건을 파일별로 나눠 실행했다. 각 그룹은 별도 임시 디렉터리에서 차례로 실행했다. 298건의 수집 목록과 통과 목록이 같았다. 정렬한 검사 ID의 해시 앞 16자는 `ecd4ed9518656746`이다. 단독 V1의 86건을 모두 포함한다. 통합 원장 189개에서 무결성과 외래 키를 확인했다.
+- 독립적인 CPU 기록에서 야간 6건은 종료 코드 `[0,0,3,0,0,0]`, 동시 최대 1건, 자원 12개·산출물 18개였다. 일반 연구 묶음은 `[0,7,미시작,0]`, 실제 시작 3건·자원 7개·산출물 7개였다. ID 순서 해시 앞 12자는 각각 `0f0394b56e5e`, `65f3baacd611`이다.
+- [완료된 연구 이관](#v1-사용-기록을-gpu-사본으로-이관) 1건에서 15개 테이블과 자료 34개가 일치했다. [대기열 이관](#대기-중인-일반-연구-묶음의-이관)은 시작 1·1·0회로 ID 순서 해시 앞 12자가 `c9d82459a649`였다. 등록 복구 모의 3건, `3f12e10`에서 만든 이전 계획 이력 3건도 통과했다. 이전 스키마 9종에서 이관 실패 전과 재시도 전 백업 및 이관 후 DB 총 27개의 계획·해시가 일치했다.
+- 실제 GPU를 점유하지 않았다. 장치 정보, CUDA 프레임워크·계측·조언 응답은 모의다. Linux에서 CPU로 실행한 학습·HTTP·화면·로그 확인과 GPU 담당자의 별도 실측을 구분한다. R1–R9의 구현 경로는 [요구 대조표](#이번-변경을-r1r9에-대조한-결과)와 같다.
+
+### 측정 항목과 PC 수락 검사 추가
+
+GPU `9ecf020`의 변경 8개 경로와 조합 사본의 변경 목록이 같았다. `web/src/types.ts`의 V1 필드가 유지되는지 별도로 확인했다. 사본 목록의 SHA-256은 `5298a114dba5ba1a4137b913b3695f37e85c4e3e1128ab0d104f298bf2f324e8`이다. 형식·타입·빌드, 웹 45건과 서버의 `test_cuda_flow.py`·`test_gpu_queue.py` 86건을 확인했다. `35d01e0`과 `ce94ebb`에서 바뀐 파일은 서버 검사 하나와 브라우저 검사 두 개다. 후자의 웹 빌드 결과는 `9ecf020`과 같았다.
+
+[두 사본 이력 검사](#모의-계획-이력을-다음-사본에서-재검사)는 기본적으로 같은 응답을 요구한다. 이 전환만 이전 입력에 `--gpu aa898e1`, 다음 입력에 `--gpu 9ecf020`을 쓰고 마지막 명령에 `AIRM_TEST_GPU_COPY="$NEXT"`와 함께 `AIRM_TEST_EXPECT_TIMING=1`을 지정한다. 이전 사본의 저장된 실행에서만 추가될 다섯 필드를 계산한다. 이전 답변에 이미 이 필드가 있거나 기존 값이 변하면 실패한다. 새 버전이 돌려주는 내용은 그대로 대조한다. 소스·대상 양쪽에 같은 검사 코드를 쓴다.
+
+- `51f50ba`의 검사를 이전과 같은 응답을 기대하는 기본 모드와 다섯 추가 필드를 기대하는 모드에서 실행했다. 각 3건 통과했고 매번 12개 DB, 모의 시도 11건·산출물 49개·파일 132개가 일치했다.
+- 모의 재개 전 528토큰, 재개 후 835토큰, 최종 1,363토큰이다. 재개 시도에는 뒤의 835토큰만 귀속됐다. 모의 자료인 경우 `includes_simulation=true`, 실제 유효 처리량 `effective=null`이다. 앞서 저장한 세 계획의 읽기 전용 원장과도 대조했다. 모의 출처·품질·상태·계측 범위·기존 필드 혼입 등을 바꾼 89가지 입력을 거부했다.
+- `35d01e0`은 `server/tests/test_gpu_queue.py` 한 파일이 달라졌다. `-k 'constrained_8gb or release_cannot'`로 재기동 후 여유 메모리 재확인, 시험 중복 방지, 중지·기한 만료 후 재시작 방지 등 5건을 확인했다. `9383d1e`와 `ce94ebb`를 조합한 사본에서 `../tests/test_gpu_transformer_pc.py ../tests/test_gpu_plans.py`의 26건이 통과했다. 작업자 없이 PC에서 수락하고 복귀한 뒤 중지한 7건을 원장과 대조했다. 각각 생성·수락·중지 ID가 달랐고 계획은 `draft → pending → stopped`를 한 번만 거쳤다. 실행과 시도는 각각 0건이었다.
+
+### 두 브랜치의 검사 목록과 통합 결과
+
+`develop ae6a7b0`과 `feature/gpu-optimization ce94ebb`를 고정했다. 각 커밋과 두 커밋을 조합한 사본은 서로 다른 디렉터리와 전용 환경을 썼다. [사본 생성](#gpu-통합-사본-재현)의 인자는 `--develop ae6a7b0 --gpu ce94ebb`다. 원래 GPU 인계 패키지의 파일 117개를 다시 대조했다. `Final-package.sha256`의 SHA-256은 `d42ec1cc50240aea446bb25e9c13464339f985504f2291d5e751db4ef31a5730`이다.
+
+| 검사 | V1 | GPU 단독 목록 | 공통 ID | 통합 사본의 통과 수 | 누락·중복 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 서버 | 428 | 1,277 | 375 | 1,330 | 0 |
+| 웹 | 34 | 40 | 29 | 45 | 0 |
+| 통합 | 86 | 292 | 74 | 304 | 0 |
+
+[§7](../README.md#7-전체-검사)의 명령을 기준으로 각각의 서버와 통합은 `pytest -p no:cacheprovider -q --collect-only`에 `tests`와 `../tests` 경로를 넣어 이름을 수집했다. V1과 통합 사본은 전체 실행 후 `--junitxml`의 이름·상태·개수를 대조했다. 웹은 `npm run test -- --reporter=json --outputFile="$AIRM_CHECK/web.json"`의 파일명과 전체 검사명을 사용했다. 각 행에서 V1·GPU 단독 집합의 합집합이 통합 사본과 같다. GPU 단독은 `d1be7bd`에서 서버·통합 목록 수집과 웹 실행만 했다. GPU 담당자의 단독 전체 회귀는 해당 커밋의 인계를 참조한다.
+
+- **V1** 설치 원본 182개 파일의 목록 SHA-256은 `78caabaf4b91efd787f52c16b192e71d387eb559ab30706fbe96cbce1441c8b0`이다. 타입·형식 검사와 빌드를 다시 실행했다. 이전 V1과 웹 배포본은 바이트가 같았다. 81개 시험 DB의 무결성과 외래 키, CPU 6건의 순서 해시 앞 12자 `a9fb92057a49`, 실제 진입 횟수와 구간을 대조했다.
+- **통합 사본** 파일 264개 목록의 SHA-256은 `5538e56a84cba358440e3bfa0f6f70cfb25d840a48bb82eceaf360f2cfa724a5`이다. 잠금 3종은 동일하다. 타입·형식·빌드도 통과했다. 통합 검사는 일반 35건, 두 화면과 접속 51건, GPU 관련 218건으로 나눴다. 검사 ID를 오름차순으로 정렬해 줄바꿈으로 잇고 마지막 줄바꿈을 뺀 SHA-256 앞 16자는 서버 `9acf11ac13af8cae`, 웹 `28ca4cbd4b695e12`, 통합 `3962271d82c58132`다.
+- **A·D** V1과 통합 사본 모두 PC 선행은 허용, 모바일 선행과 동시 경합은 거절이 기록됐다. 동시 경합은 어느 쪽이 먼저여도 응답 200과 409가 각 하나다. 각 원장에서 결정 영수증·모의 응답 쓰기는 각 1건, 허용한 사본만 1회 변경, 원본 변경은 0건이다. 통합 사본 HTTPS 시험 원장 16개에서 모의 알림 접수 6건·실패 2건, 구독 종료 뒤 비밀값 제거 8건을 확인했다.
+- **B·D** 통합 사본의 시험 원장 195개에서 무결성·외래 키 이상이 없었다. 실제 CPU 6건은 각각 한 번씩 실행됐고 종료 코드는 0·0·3·0·0·0, 순서 해시 앞 12자는 `be643ef498d0`이다. 자원 기록 12개·결과 파일 18개를 확인했다. 일반 연구의 시작 횟수는 1·1·0·1회, 종료 코드는 0·7·미시작·0이고 순서 해시는 `c8e379328dd2`다. 최대 동시 실행은 두 경우 모두 1건이다.
+- **C** V1과 조합본에서 각 2개 프로젝트·서로 다른 인용 이유·코드 버전·실행 결과를 확인했다. 원장과 백업에서 한 프로젝트만 보관, 그쪽 인용만 해제, 확인한 판본 원본의 해시와 여기에 연결된 메모 4개·다음 판본 초안의 메모 2개가 같았다.
+- **이관** 별도 검사 8건을 통과했다. 스키마 10 → 15에서 15개 업무 테이블·34개 파일을 대조했다. 대기 중 이관한 세 건의 실제 시작은 1·1·0회, ID 순서 해시는 `41b8ef77c9e6`이다. 철회된 기기의 예약은 취소로 남았다. 모의 계획 복구 3건과 GPU `aa898e1`에서 이관한 모의 계획 3건에서 새 측정값과 기존 관측을 확인했다. 이전 계획의 시도 11건·산출물 49개·파일 132개는 사본·백업과 일치했다.
+- **자료와 종료** 요약과 목록은 저장소 밖에 남겼다. 이 시점까지 시험용 사용자 서비스, 작업 디렉터리를 사용하는 프로세스와 시험 리스너는 종료 후 0개였다. 실제 iPhone, VPN, 알림 전송과 계정 연결은 재개하지 않았다.
+
+`ce94ebb` 이후 GPU 인계 `d1be7bd`를 같은 V1과 조합했을 때 `README.md`, `docs/HANDOFF.md`, `docs/VALIDATION.md` 세 경로만 달랐다. 새 목록 해시는 `ea008cf2c3a54d5669d718826b7e91e9f5321e931918702f26f21c95e02628e7`이다. 통합 사본의 로컬 문서 링크도 확인했다. 코드·테스트·설정은 같은 내용이다. 여기까지의 검사는 병합 전 별도 사본을 사용했다.
+
+**실측 귀속** `git show d1be7bd:docs/VALIDATION.md`의 ‘T23 자동 선택과 복구’에 GPU 전담자의 실측이 있다. 보고된 합성 CUDA 5계획·12회는 사전 시험 5회, 본 실행 성공 5회, 의도한 할당 실패 1회, 저장 후 종료 1회다. 재개와 복구를 포함한다. 한 예제의 갱신 처리량은 4.61배였고 두 설정의 표본 피크는 모두 320 MiB였다. 시험과 준비 등까지 포함한 시간은 원안 26.714초, 자동 선택 75.160초였다. 이 수치를 일반 모델의 속도 향상이나 메모리 절감으로 해석하지 않는다. 이번 V1 검사는 GPU를 사용하지 않았다. 실행 중 배치 축소와 Transformer 추가 측정은 이 커밋 이후 전담자가 별도로 진행했다.
 
 ## S7 최종 회귀와 재현
 
@@ -886,8 +1006,18 @@ AIRM_TEST_WEBKIT=1 uv run --locked pytest -p no:cacheprovider -q --tb=short \
   ../tests/test_queue.py::test_conflicting_supervisor_record_holds_the_queue_across_restart \
   ../tests/test_queue.py::test_pc_and_mobile_submit_and_follow_changes \
   ../tests/test_research_flow.py::test_mobile_batch_pc_comparison_and_restart \
+  ../tests/test_research_flow.py::test_browser_preserves_multiline_research_args \
+  ../tests/test_workbench.py \
+  ../tests/test_reconnect.py::test_processed_notice_after_project_archive_returns_to_read_only_inbox \
+  ../tests/test_reconnect.py::test_moved_registration_recovers_a_lost_receipt_and_can_be_retired \
+  ../tests/test_reconnect.py::test_registration_recheck_and_local_close_never_send_an_approval \
+  ../tests/test_reconnect.py::test_opposing_browser_decisions_and_processed_notice \
+  ../tests/test_research_flow.py::test_distinct_research_options_and_comparison \
+  ../tests/test_queue.py::test_restart_at_binding_and_consumption \
   --basetemp="$AIRM_CHECK/webkit"
 ```
+
+**12월 26일 재검사** 위 명령에 연구용 인자·선택 구분, PC와 모바일 역할의 논문과 결과 왕복, 처리한 알림, 등록 경로 변경 및 작업자의 시작권 경계 검사를 더했다. V1 `0f70783`에서 36건 모두 통과했다. 36개 DB의 무결성과 외래 키를 확인했다. 이전 회차 수에 합산하지 않는다.
 
 별도 [WebKit HTTPS 검사](../tests/manual_webkit.py)는 §7의 nginx 실행 파일을 사용한다. 임시 인증서, 호스트명 매핑, WebKit과 nginx를 격리된 마운트·네트워크 공간에 둔다. 통신 대상은 시험 모바일 소켓으로 한정했다. 내부 `127.0.0.1:8443`과 신뢰할 시험 인증서를 확인한 뒤 375 × 750 화면에서 같은 [모바일 시나리오](../tests/test_phone_https.py)를 실행한다. 시스템의 신뢰 설정과 네트워크는 그대로 둔다. 루프백만 있는 환경의 첫 진단에서 HTTP 200인데도 `navigator.onLine=false`라 입력이 잠겼다. 시험 브라우저에서만 GIO 기본 모니터를 쓰고 Playwright의 오프라인과 복귀를 명시한다.
 
