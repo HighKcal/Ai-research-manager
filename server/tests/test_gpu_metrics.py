@@ -289,6 +289,7 @@ def test_t19_codex_stream_metadata_is_never_the_advice(frame):
         {"error": {"type": "failed"}},
         {"item": {"type": "message"}},
         {"delta": "extra"},
+        {"text": "private"},
         {"output": []},
         {"type": "codex.rate_limits", "rate_limits": {}, "text": "extra"},
         {"type": "codex.rate_limits", "rate_limits": []},
@@ -309,6 +310,81 @@ def test_t19_processing_metadata_cannot_supply_an_item_or_change_the_route(chang
     note = b"data: " + encode(frame).encode() + b"\n\n"
     with pytest.raises(Problem, match=gpu_reply.INVALID):
         gpu_reply.stream(data, raw.replace(marker, note + marker))
+
+
+@pytest.mark.parametrize(
+    "info",
+    [
+        None,
+        False,
+        "private",
+        0,
+        ["private", {"flags": [True, None]}],
+        {"presentation": None, "checks": [{"flagged": False}]},
+        {"presentation": {"display": "private"}, "scores": [0.002]},
+        {"presentation": {"text": "private"}},
+        {"checks": [{"type": 1}]},
+    ],
+)
+def test_t19_moderation_between_deltas_is_data_only(info):
+    from tests.test_gpu_peer import stream
+
+    data = summary()
+    raw = stream(data["model"], "tier_auto")
+    body = decode(raw.split(b"event: response.completed\ndata: ")[1])
+    item = body["response"]["output"][0]
+    text = item["content"][0]["text"]
+    delta = {"type": "response.output_text.delta", "item_id": item["id"]}
+    notice = {
+        "type": "response.metadata",
+        "response_id": body["response"]["id"],
+        "sequence_number": 2,
+        "metadata": {"openai_chatgpt_moderation_metadata": info},
+    }
+    pieces = [delta | {"delta": text[:8]}, notice, delta | {"delta": text[8:]}]
+    frames = b"".join(b"data: " + encode(event).encode() + b"\n\n" for event in pieces)
+    marker = b"event: response.completed"
+    assert gpu_reply.stream(data, raw.replace(marker, frames + marker)) == gpu_reply.stream(
+        data, raw
+    )
+    with pytest.raises(Problem, match=gpu_reply.INVALID):
+        gpu_reply.stream(data, raw.split(marker)[0] + frames)
+
+
+@pytest.mark.parametrize(
+    "control",
+    [
+        {"item": {}},
+        {"type": "function_call"},
+        {"tools": []},
+        {"toolChoice": "auto"},
+        {"headers": {"openai-model": ["other"]}},
+        {"response_id": "different"},
+        {"model": "other"},
+        {"service-tier": "priority"},
+        {"output": []},
+        {"delta": "extra"},
+        {"candidate": "B", "evidence": ["A", "B"], "reason": "higher_throughput"},
+        {"retry_model": "other"},
+        {"command": "change"},
+        {"safety_buffering": {}},
+        decode("[" * 20 + "null" + "]" * 20),
+    ],
+)
+def test_t19_moderation_cannot_supply_output_or_controls(control):
+    from tests.test_gpu_peer import stream
+
+    data = summary()
+    raw = stream(data["model"], "ok")
+    envelope = {
+        "type": "response.metadata",
+        "response_id": "r",
+        "metadata": {"openai_chatgpt_moderation_metadata": {"checks": [control]}},
+    }
+    marker = b"event: response.completed"
+    frame = b"data: " + encode(envelope).encode() + b"\n\n"
+    with pytest.raises(Problem, match=gpu_reply.INVALID):
+        gpu_reply.stream(data, raw.replace(marker, frame + marker))
 
 
 @pytest.mark.parametrize(

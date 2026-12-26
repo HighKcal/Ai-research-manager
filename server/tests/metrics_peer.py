@@ -179,8 +179,19 @@ def main():
                 return
             if case == "duplicate":
                 contact(folder, route, workspace, body, lite=lite)
-            last = [json.loads(s[5:]) for s in raw.splitlines() if s.startswith(b"data:")][-1]
-            proposal = last["response"]["output"][0]["content"][0]["text"]
+            frames = [json.loads(s[5:]) for s in raw.splitlines() if s.startswith(b"data:")]
+            if case == "moderation":
+                assert len(frames) == 3 and frames[1]["type"] == "response.metadata"
+                assert frames[1]["metadata"]["openai_chatgpt_moderation_metadata"] == {
+                    "checks": [
+                        {
+                            "flagged": False,
+                            "presentation": {"text": "private-moderation"},
+                            "details": [{"type": 1}],
+                        }
+                    ]
+                }
+            proposal = frames[-1]["response"]["output"][0]["content"][0]["text"]
             scope = {"threadId": thread["id"], "turnId": turn["id"] if case != "turn" else "other"}
             if case == "request":
                 emit(id=22, method="item/fileChange/requestApproval", params=scope)
