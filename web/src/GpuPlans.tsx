@@ -17,6 +17,7 @@ import {
 } from "./GpuObservation";
 import { reasonText, source } from "./comparison";
 import { AdviceRecord } from "./GpuConsultation";
+import { GPUComparison } from "./GpuComparison";
 
 const states: Record<string, string> = {
   draft: "수락 대기",
@@ -495,6 +496,7 @@ function Plan({ w, plan: p, reopen }: PlanProps & { plan: GPUPlan }) {
             원안으로 새 조건 작성
           </button>
         )}
+      <GPUComparison w={w} plan={p} />
       <History w={w} plan={p} />
     </details>
   );

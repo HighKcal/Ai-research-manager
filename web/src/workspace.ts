@@ -494,7 +494,7 @@ export function useWorkspace() {
       return;
     const advisory = closing
       ? closing === pendingAdvice.current
-      : data.mode === "gpu_simulation" &&
+      : (data.mode === "gpu_simulation" || data.mode === "gpu_metrics") &&
         (path.endsWith("/conversations") || path.endsWith("/tasks"));
     if (advisory && !closing) pendingAdvice.current = key;
     sending.current = true;

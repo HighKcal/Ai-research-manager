@@ -2,6 +2,11 @@ import type { Read, Route } from "./types";
 
 const labels: Record<string, string> = {
   invalid_baseline: "비교 기준은 같은 프로젝트의 종료된 본 실행을 선택하세요.",
+  gpu_metrics_target:
+    "프로젝트·버전·전용 계정에 맞는 검증된 허가가 필요합니다.",
+  gpu_metrics_consent: "계정 확인, 수치 전송과 요금제 사용 범위를 확인하세요.",
+  gpu_metrics_proof: "검증된 합성 시험 두 건과 최종 실행이 필요합니다.",
+  gpu_metrics_reply: "답변과 시험 수치가 일치하지 않아 제외했습니다.",
   gpu_advice_stale:
     "분석 대상이 바뀌었거나 기한이 지났습니다. 요약을 다시 확인하세요.",
   gpu_advice_spent: "이 요약은 이미 요청했습니다. 기록을 조회하세요.",
