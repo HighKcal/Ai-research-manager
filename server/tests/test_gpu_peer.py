@@ -135,6 +135,44 @@ class Fake:
         return c.read()
 
 
+@pytest.mark.parametrize("before", ["ready", "requested", "verified", "model_refused"])
+def test_t19_pre_lite_consent_is_read_only_after_upgrade(lab, monkeypatch, before):
+    c = Comparison(lab, monkeypatch)
+    fake = Fake(c, monkeypatch, "model_refused" if before == "model_refused" else "ok")
+    with monkeypatch.context() as old:
+        old.setattr(gpu_metrics, "payload", gpu_metrics._legacy_payload)
+        c.open()
+        if before != "ready":
+            c.submit()
+        if before in ("verified", "model_refused"):
+            last = fake.run(c)
+            assert last["state"] == ("verified" if before == "verified" else "unknown")
+    original = c.pre["wire"]
+    assert decode(original)["tools"] == []
+    with pytest.raises(Problem):
+        gpu_metrics.project_request(c.pre["summary"], original.encode())
+    if before == "ready":
+        assert c.read()["state"] == "expired"
+        assert c.submit(409)["code"] == "gpu_advice_stale"
+        assert c.preview()["input_hash"] != c.pre["input_hash"]
+    contacts = len(fake.contacts)
+    row = fake.run(c)
+    assert (
+        row["state"]
+        == {
+            "ready": "expired",
+            "requested": "stale",
+            "verified": "verified",
+            "model_refused": "unknown",
+        }[before]
+    )
+    assert row["wire"] == original and row["bytes"] == len(original.encode())
+    assert len(fake.contacts) == contacts == (2 if before in ("verified", "model_refused") else 0)
+    if before != "ready":
+        assert c.preview()["reason"] == "gpu_advice_spent"
+    c.check(int(before != "ready"))
+
+
 @pytest.mark.parametrize(
     ("case", "expected", "n"),
     [
@@ -200,7 +238,11 @@ def test_t19_static_summary_over_real_local_relay(lab, monkeypatch, case, expect
     if case in ("ok", "bootstrap"):
         assert result["result"]["candidate"] == "B" and len(result["result"]["peer_hash"]) == 64
         assert c.preview()["advice"]["result_hash"] == result["result_hash"]
-        assert decode(fake.contacts[-1][1])["tools"] == []
+        body = decode(fake.contacts[-1][1])
+        assert "tools" not in body and "instructions" not in body
+        assert body["tool_choice"] == "none"
+        assert [item["role"] for item in body["input"]] == ["developer", "user"]
+        assert all(item["type"] == "message" for item in body["input"])
         with c.store.tx(True) as db:
             db.execute("SAVEPOINT before_damage")
             db.execute("DELETE FROM changes WHERE kind='gpu_metrics_model.changed'")
