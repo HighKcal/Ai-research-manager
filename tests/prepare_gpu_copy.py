@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import difflib
 import hashlib
 import io
 import os
@@ -157,7 +158,28 @@ def manifest(files):
     return "".join(f"{sha(files[name])}  {name}\n" for name in sorted(files)).encode()
 
 
-def prepare(evidence, parent, develop, gpu):
+def complete_test_streams(combined):
+    """Make the in-memory GPU test double open the same streams as supervisor.enter."""
+    name = "server/tests/test_gpu_queue.py"
+    original = combined[name]
+    if sha(original) != "2ea180e72dbc0025c4b2f7ad2f4119c3fbc5dc7ebb4e247139f1c03eb4dcb3b5":
+        raise ValueError("review the updated GPU test double before adapting it")
+    before = b'        if self.hook:\n            self.hook("before", r, actual)\n'
+    if original.count(before) != 1:
+        raise ValueError("unexpected payload entry")
+    added = b'        for stream in ("stdout", "stderr"):\n            (folder / stream).touch(exist_ok=False)\n'
+    combined[name] = original.replace(before, added + before)
+    return "".join(
+        difflib.unified_diff(
+            original.decode().splitlines(True),
+            combined[name].decode().splitlines(True),
+            "a/" + name,
+            "b/" + name,
+        )
+    )
+
+
+def prepare(evidence, parent, develop, gpu, *, gpu_test_streams=False):
     trees = git("worktree", "list", "--porcelain", "-z").split(b"\0")
     roots = [Path(os.fsdecode(row[9:])) for row in trees if row.startswith(b"worktree ")]
     if any(parent.is_relative_to(root) for root in [*roots, evidence.parent]):
@@ -175,13 +197,20 @@ def prepare(evidence, parent, develop, gpu):
             raise ValueError("reconstructed tree does not match the reviewed files")
         replay(work, combined, reviewed, dev_tree)
         replay(work, combined, tree(GPU), gpu_tree)
+    raw = manifest(combined)
+    patch = complete_test_streams(combined) if gpu_test_streams else None
     destination = Path(tempfile.mkdtemp(prefix="airm-check-", dir=parent))
+    if patch:
+        (destination / "unadjusted.sha256").write_bytes(raw)
+        (destination / "gpu-test-streams.patch").write_text(patch)
     write_tree(destination / "source", combined)
     for name, files in (("develop", dev_tree), ("gpu", gpu_tree), ("source", combined)):
         (destination / f"{name}.sha256").write_bytes(manifest(files))
     report = (
         f"develop {dev_head}\ngpu {gpu_head}\nreview {fixed}\nsource {sha(manifest(combined))}\n"
     )
+    if patch:
+        report += f"unadjusted {sha(raw)}\nfixture_patch {sha(patch.encode())}\n"
     (destination / "heads.txt").write_text(report)
     print(report + str(destination))
 
@@ -192,8 +221,17 @@ if __name__ == "__main__":
     parser.add_argument("parent", type=Path)
     parser.add_argument("--develop", default="develop")
     parser.add_argument("--gpu", default="feature/gpu-optimization")
+    parser.add_argument(
+        "--gpu-test-streams",
+        action="store_true",
+        help="add empty stdout/stderr to the GPU test payload only",
+    )
     args = parser.parse_args()
     os.umask(0o077)
     prepare(
-        args.evidence.resolve(strict=True), args.parent.resolve(strict=True), args.develop, args.gpu
+        args.evidence.resolve(strict=True),
+        args.parent.resolve(strict=True),
+        args.develop,
+        args.gpu,
+        gpu_test_streams=args.gpu_test_streams,
     )

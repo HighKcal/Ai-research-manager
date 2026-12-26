@@ -83,6 +83,16 @@ python3 -B tests/prepare_gpu_copy.py "$AIRM_GPU_EVIDENCE" "$CHECK_PARENT" --deve
 
 정상 사본 35개 파일 검증과 손상 7벌 거부를 확인했다. `server/`에서 `uv run --locked pytest tests/test_archive.py tests/test_experiments.py tests/test_training.py tests/test_research.py -q` 137건과 `../tests/test_archive_flow.py ../tests/test_evidence_flow.py` 3건 통과. 시작·종료·로그·계획 누락, 실행 간 파일 혼입, 백업 파일 목록과 해시만 일치하는 모순도 검사했다. 정상 C의 원문·코드·실험 관계는 유지됐다.
 
+### 통합 모의 감독의 로그 준비
+
+`e21b343`의 백업 검사와 GPU `42fe129`의 `server/tests/test_gpu_queue.py` 조합은 모의 실행기가 표준 출력·오류를 만들지 않는다. 실제 감독은 시작권 소비 전에 두 파일을 연다. 이 차이로 최초 이관·보관 검사에서 `archive_stream_missing` 14건이 실패했다. 모의 실행 직전에 두 빈 파일을 새로 만드는 패치를 통합 사본에만 적용했다. 아래 옵션이 없으면 조정 전 결과를 그대로 재현한다.
+
+```sh
+python3 -B tests/prepare_gpu_copy.py "$AIRM_GPU_EVIDENCE" "$CHECK_PARENT" --gpu-test-streams
+```
+
+`unadjusted.sha256`은 옵션 없이 만든 사본의 `source.sha256`과 같다. 출력한 `gpu-test-streams.patch`는 모의 실행기 한 파일에 두 줄만 추가한다. 해시는 `637145e080f3b3eb5f045c89e7822233015814f8e3ef8075e7c6221bb9d18b0f`다. `patch --dry-run --fuzz=0 -p1`과 재적용 거부를 확인했다. 기존 기대값과 제품 코드는 양쪽이 같다. 조정 후 `server/`에서 `uv run --locked pytest tests/test_gpu_{queue,resume,online,consult,plans,planner}.py tests/test_archive.py -k 'archive or t21' -q` 82건 통과. 실제 통합 시 이 패치를 시험 코드에 반영해야 한다. GPU 원본이 변경되면 해당 모의 실행기의 파일 해시와 로그 생성을 다시 검토한다.
+
 ## S7 최종 회귀와 재현
 
 2026-12-25 KST, `develop`의 구현 기준 `74e066a`. Ubuntu 26.04.1 LTS x86_64, systemd 259, Bubblewrap 0.11.1, Python 3.14.4·SQLite 3.46.1, uv 0.14.0, FastAPI 0.168.4, Node 26.15.1·npm 11.21.3, React 19.3.1·Vite 8.4.6, Chrome 159.0.8154.112와 Playwright 1.66.1에서 확인했다. [요구별 대조](#요구별-대조)는 현재 판정이며 아래 과거 재현 사례의 수치와 합산하지 않는다.
