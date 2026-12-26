@@ -93,6 +93,20 @@ python3 -B tests/prepare_gpu_copy.py "$AIRM_GPU_EVIDENCE" "$CHECK_PARENT" --gpu-
 
 `unadjusted.sha256`은 옵션 없이 만든 사본의 `source.sha256`과 같다. 출력한 `gpu-test-streams.patch`는 모의 실행기 한 파일에 두 줄만 추가한다. 해시는 `637145e080f3b3eb5f045c89e7822233015814f8e3ef8075e7c6221bb9d18b0f`다. `patch --dry-run --fuzz=0 -p1`과 재적용 거부를 확인했다. 기존 기대값과 제품 코드는 양쪽이 같다. 조정 후 `server/`에서 `uv run --locked pytest tests/test_gpu_{queue,resume,online,consult,plans,planner}.py tests/test_archive.py -k 'archive or t21' -q` 82건 통과. 실제 통합 시 이 패치를 시험 코드에 반영해야 한다. GPU 원본이 변경되면 해당 모의 실행기의 파일 해시와 로그 생성을 다시 검토한다.
 
+### V1 사용 기록을 GPU 사본으로 이관
+
+`tests/test_workbench.py`가 끝나고 모든 시험 프로세스가 정지한 뒤 그 시험의 결과만 입력으로 사용한다. V1과 통합 사본의 `server/`에서 순서대로 실행한다. `AIRM_CHECK`는 [README §7](../README.md)의 새 임시 폴더다. 실제 자료 폴더나 실행 중인 DB는 지정하지 않는다.
+
+```sh
+# V1
+uv run --locked pytest -p no:cacheprovider ../tests/test_workbench.py -q --basetemp="$AIRM_CHECK/v1"
+export AIRM_TEST_WORKBENCH="$AIRM_CHECK/v1/test_pc_research_workbench0"
+# 통합 사본
+uv run --locked pytest -p no:cacheprovider ../tests/manual_gpu_migration.py -qs --basetemp="$AIRM_CHECK/migration"
+```
+
+`b3575bd` + `42fe129`에서 새 시험을 추가해 통과했다. 스키마 10의 원래 시험 폴더에는 쓰지 않는다. 다른 폴더에 복사한 뒤 백업 경로 없음, 종료 기록 없음에서 이관을 거부하고 스키마 10을 유지했다. 종료 기록을 되돌리고 CLI 이관·백업 검증·동일 이관 재호출을 확인했다. 15개 업무 테이블과 34개 파일의 목록 해시 앞 12자 `48046162ddc0`, `04da1b165179`가 시험 원본·조회 전용 백업·스키마 15 사본에서 일치했다. 난수 ID가 있어 다음 시험의 값은 달라진다. 무결성 정상, 외래 키 오류 0, 백업 실사용 차단, 새 GPU 계획·시도 0건을 확인했다. 이관본 API에서도 −0.05, 같은 인용과 코드 버전, 같은 실행의 0.35를 확인했다.
+
 ## S7 최종 회귀와 재현
 
 2026-12-25 KST, `develop`의 구현 기준 `74e066a`. Ubuntu 26.04.1 LTS x86_64, systemd 259, Bubblewrap 0.11.1, Python 3.14.4·SQLite 3.46.1, uv 0.14.0, FastAPI 0.168.4, Node 26.15.1·npm 11.21.3, React 19.3.1·Vite 8.4.6, Chrome 159.0.8154.112와 Playwright 1.66.1에서 확인했다. [요구별 대조](#요구별-대조)는 현재 판정이며 아래 과거 재현 사례의 수치와 합산하지 않는다.
