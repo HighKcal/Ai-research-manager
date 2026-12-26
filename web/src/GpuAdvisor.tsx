@@ -685,6 +685,13 @@ export function GpuAdvisor({
       )}
       {planning && (
         <>
+          {profile?.spec.allocator_test && (
+            <p role="alert">
+              격리된 할당기 제한 시험입니다. 시험 2건 뒤 본 실행에서 128 MiB를
+              넘는 입력 버퍼를 요청하면 의도적으로 실패합니다. 시작 전 전용 PC
+              허가가 필요합니다.
+            </p>
+          )}
           {profile?.spec.cuda_trial && (
             <p>
               이 합성 예제는 RTX 5060 Ti 8GB 실측용입니다. 시작 여유 5,120 MiB

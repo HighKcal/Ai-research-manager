@@ -23,6 +23,12 @@ def eligible(parent: Record, a: Record, details: Record) -> bool:
         and p["max_extra_runs"] == 1
         and a["state"] == "failed"
         and a["purpose"] in ("probe", "train")
+        and (
+            not parent["grant"].get("allocator_test")
+            or a["purpose"] == "train"
+            and a["selection"]["pair"] == [16, 1]
+            and failure.get("allocator_test") is True
+        )
         and failure.get("class") == "cuda_oom_confirmed"
         and failure.get("reducible") is True
         and any(v["pair"][0] < a["selection"]["pair"][0] for v in parent["grant"]["candidates"])

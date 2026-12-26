@@ -102,3 +102,58 @@ def test_t23_both_full_runs_need_independent_agreement(lab, monkeypatch, error):
     else:
         with pytest.raises(Problem):
             quality(lab, "a", "b")
+
+
+@pytest.mark.parametrize("won", [False, True])
+def test_t23_revoke_before_rereading_the_slot(lab, monkeypatch, won):
+    import manual_cuda_plan as pc
+
+    owner = lab.pc.auth["device_id"]
+    match = {
+        "project_id": "proj",
+        "revision_id": "rev",
+        "profile_id": "profile",
+        "created_by": owner,
+        "accepted_by": owner,
+        "gpu_plan_id": "test",
+        "grant": {"cuda_trial": "bounded-v1", "gpu_uuid": "gpu"},
+    }
+    foreign = match | {"project_id": "elsewhere", "gpu_plan_id": "other"}
+    calls = []
+
+    out = lab.store.root / "runs" / "mine" / "out"
+    out.mkdir(parents=True)
+
+    def write(self, flag=False):
+        if not flag:
+            assert calls == ["revoke"]
+            calls.append("checked")
+            return nullcontext(
+                SimpleNamespace(execute=lambda *_: SimpleNamespace(fetchone=lambda: True))
+            )
+        return nullcontext(SimpleNamespace(execute=lambda *_: [foreign, match]))
+
+    def stop(db, row, reason):
+        assert row == match and reason == "gpu_trial_stop"
+        calls.append("revoke")
+
+    row = {
+        "plan": {"gpu": {"cuda_trial": "bounded-v1", "gpu_plan_id": "test"}},
+        "actual": {"device": {"uuid": "gpu"}, "invocation": "call"},
+        "unit": "mine",
+        "cgroup": "/test/mine",
+        "invocation": "call",
+        "consumed_at": 1 if won else None,
+        "ended_ns": None,
+    }
+
+    monkeypatch.setattr(type(lab.store), "tx", write)
+    monkeypatch.setattr(pc.gpu_plans, "stop", stop)
+    monkeypatch.setattr(pc, "slot", lambda db: {"run_id": "mine"})
+    monkeypatch.setattr(pc, "run_row", lambda db, current: row)
+    pc.abort(lab, "test", "gpu")
+    assert calls == ["revoke", "checked"] and (out / "stop_requested").exists() == won
+    pc.revoke(lab, "gpu", ids=("proj", "rev", "profile"))
+    assert calls[-1] == "revoke" and len(calls) == 3
+    with pytest.raises(Problem):
+        pc.revoke(lab, "wrong", key="test")

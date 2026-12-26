@@ -52,7 +52,11 @@ export function FailureInfo({ failure: f }: { failure?: Failure | null }) {
   return (
     <div>
       <p>
-        <strong>{classes[f.class] ?? classes.unknown_failure}</strong>
+        <strong>
+          {f.allocator_test
+            ? "시험용 CUDA 할당기 한도 초과"
+            : (classes[f.class] ?? classes.unknown_failure)}
+        </strong>
         {f.phase && " · " + (stages[f.phase] ?? f.phase)}
         {f.guard && " · " + f.guard}
         {f.requested_b != null && " · 할당 요청 " + memory(f.requested_b)}

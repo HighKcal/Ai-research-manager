@@ -401,6 +401,11 @@ def enter(
                 store, row, folder, actual["device"], actual["env"], status.fileno(), mounts
             )
             with store.tx(True) as db:
+                tag = row["plan"].get("gpu") or {}
+                if tag.get("allocator_test"):
+                    from . import gpu_plans, gpu_quota
+
+                    gpu_quota.check_runtime(store, db, gpu_plans.get(db, tag["gpu_plan_id"]))
                 row = consume(db, key, token, props, actual, trial)
             # No launcher retry, even for a failed exec or an unconfirmed commit.
             process = subprocess.Popen(

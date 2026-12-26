@@ -24,6 +24,8 @@ const labels: Record<string, string> = {
   gpu_exhausted: "허용된 시작 횟수를 모두 사용했습니다.",
   gpu_sampling: "같은 장치의 최신 표본을 다시 확인합니다.",
   gpu_unverified: "검증한 후보나 실행 근거가 부족합니다.",
+  gpu_quota: "제한 시험 범위와 이 PC의 일회성 허가를 확인하세요.",
+  gpu_quota_invalid: "이 PC의 할당기 시험 허가 파일을 확인하세요.",
   gpu_meter:
     "실제 CUDA 시험의 시작 조건이나 단계별 관측 근거가 부족합니다. 장치 여유·외부 계산·실행 상세를 확인하세요.",
   gpu_work_changed:

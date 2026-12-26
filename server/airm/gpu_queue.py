@@ -3,7 +3,7 @@
 import time
 from collections.abc import Callable
 
-from . import desktop, devices, gpu_meter, gpu_online, gpu_resume, jobs, research
+from . import desktop, devices, gpu_meter, gpu_online, gpu_quota, gpu_resume, jobs, research
 from . import gpu_planner as planner
 from . import gpu_plans as plans
 from . import gpu_profiles as profiles
@@ -162,6 +162,7 @@ def build(
         "prediction_hash": fingerprint(picked),
         "level": profile.level,
         **({"cuda_trial": profile.cuda_trial} if profile.cuda_trial else {}),
+        **({"allocator_test": profile.allocator_test} if profile.allocator_test else {}),
         **gpu_resume.contract(parent, picked),
         **gpu_online.contract(parent, picked),
     }
@@ -670,6 +671,7 @@ class Dispatch:
             try:
                 with self.store.tx() as db:
                     ctx = plans.validate(db, plan)
+                    gpu_quota.check_runtime(self.store, db, plan)
                     previous = outcomes(db, key)
                 # Long reads must precede the short device window. A fresh
                 # plan/context is loaded every tick, and reserve + consume

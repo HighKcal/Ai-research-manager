@@ -401,6 +401,7 @@ def observations(db: DB, ctx: Context, gpu: Record, keys: set[str]) -> dict[str,
     if (
         not keys
         or not ctx.profile
+        or ctx.profile["spec"].get("allocator_test")
         or not gpu.get("driver")
         or gpu.get("source", "measured") != "measured"
     ):

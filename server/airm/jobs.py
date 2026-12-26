@@ -311,7 +311,7 @@ def check_training_purpose(db: DB, p: Record, revision: Record, plan: Record):
     entry = "code/" + p["spec"]["entry"]
     if revision["manifest"]["files"].get(entry) in {
         gpu_reports.ENTRY_HASH,
-        gpu_reports.LEGACY_HASH,
+        *gpu_reports.LEGACY_HASHES,
     }:
         check_probe_flag(plan["argv"][3:], "--phase", "probe")
     if p["spec"].get("research"):

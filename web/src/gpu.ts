@@ -9,6 +9,7 @@ export type Profile = {
   spec: {
     level: "L1" | "L2" | "L3";
     cuda_trial?: "bounded-v1";
+    allocator_test?: "allocation-test-v1";
     workload: string;
     pairs: Pair[];
     effective_batch: number;
@@ -440,6 +441,7 @@ export type Pressure = {
   external_jump_b: number | null;
 };
 export type Failure = {
+  allocator_test?: true;
   class: string;
   guard: string | null;
   phase: string | null;
@@ -537,6 +539,7 @@ export type GPUPlan = {
   max_starts: number;
   grant: {
     cuda_trial?: "bounded-v1";
+    allocator_test?: "allocation-test-v1";
     advice?: AdviceRef;
     profile_hash: string;
     environment_hash: string;

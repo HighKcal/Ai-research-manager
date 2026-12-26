@@ -13,13 +13,16 @@ import struct
 from collections import Counter
 from pathlib import Path
 
-from . import gpu_boundary, gpu_checkpoint, gpu_failures, gpu_meter
+from . import gpu_boundary, gpu_checkpoint, gpu_failures, gpu_meter, gpu_quota
 from .common import Problem, Record, decode, digest, encode, fingerprint, require
 from .files import beneath, read_fd, root_handle
 
 ADAPTER = "masked-linear-v1"
-LEGACY_HASH = "1909bb59eccd60604cdf7fc88b5fec0cce8683f602e3098dedd1cfeeae611251"
-ENTRY_HASH = "fca241e0147ef2ff3857236f68b311ee5e4608ca43bc986309cd841cc6e70563"
+LEGACY_HASHES = {
+    "1909bb59eccd60604cdf7fc88b5fec0cce8683f602e3098dedd1cfeeae611251",
+    "fca241e0147ef2ff3857236f68b311ee5e4608ca43bc986309cd841cc6e70563",
+}
+ENTRY_HASH = "88c24822746bb4110092376b6ff395fc3e455c6fe9edbddcb2e10c07544bb3a0"
 REPORT = "airm-training-v1"
 MAX_REPORT = 256 * 1024
 MAX_ROW = 16 * 1024
@@ -56,6 +59,7 @@ def spec(row: Record) -> Record:
         "pair": [values["mb"], values["ga"]],
         "report": REPORT,
         **({"cuda_trial": gpu_meter.TRIAL} if gpu_meter.active(plan) else {}),
+        **gpu_quota.contract(tag, [values["mb"], values["ga"]]),
         **gpu_checkpoint.spec(tag, row["run_id"]),
         **gpu_boundary.spec(row),
     }
@@ -326,6 +330,8 @@ def check(row: Record, out: Path, files: Record) -> Record:
             loss = step["loss"]
             require(fp32(loss) and loss is not None and loss >= 0, "gpu_loss")
         if phase == "update":
+            if params.get("allocator_test") and update == 2:
+                require(a is not None and a >= gpu_quota.CHUNK * pair[0], "gpu_quota")
             if a is not None:
                 peaks.append(a)
             timed += units
@@ -412,6 +418,9 @@ def check(row: Record, out: Path, files: Record) -> Record:
             "input_hashes": inputs,
             "allocator_b": min(2048, row["plan"]["research"]["vram_limit_mib"]) << 20,
         }
+        if params.get("allocator_test"):
+            measurement.update(gpu_quota.check_buffer(row["plan"]["gpu"], pair, report, fault))
+            measurement["allocator_b"] = measurement["input_buffer"]["limit_b"]
     expected = identity | {
         **measurement,
         **segments,

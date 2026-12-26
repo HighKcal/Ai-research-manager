@@ -147,5 +147,11 @@ def classify(
     pair = report["actual_config"]["pair"]
     return result | {
         "class": "cuda_oom_confirmed",
+        **(
+            {"allocator_test": True}
+            if report.get("input_buffer")
+            and row.get("plan", {}).get("gpu", {}).get("allocator_test")
+            else {}
+        ),
         "reducible": fault["phase"] in STAGES and pair[0] > 1 and not rising,
     }

@@ -23,12 +23,13 @@ from t23_observer import preflight, read_gpu, safe
 from t23_workloads import MIB, MIN_FREE, RAM, VRAM
 from test_browser import sign_in
 
-from airm import gpu_meter, gpu_reports, research
+from airm import gpu_meter, gpu_plans, gpu_quota, gpu_reports, research
 from airm.catalog import Specification, register_root
-from airm.common import PLATFORM, Record, decode, digest, encode, fingerprint, require
+from airm.common import PLATFORM, Record, boot_id, decode, digest, encode, fingerprint, now, require
 from airm.db import overlaps
 from airm.files import root_handle
 from airm.jobs import run_row, slot
+from airm.secrets import create_secret
 from tests.support import API, TEST_WAIT_SECONDS, Lab, integration_turn, make_lab
 
 EXAMPLE = PLATFORM / "configs/gpu"
@@ -112,6 +113,7 @@ def proposal(
     page.get_by_text("GPU 설정 검토", exact=True).click()
     page.get_by_label("남길 여유 (MiB)").fill("1536")
     auto = cap > 1
+    allocation = name == "allocator"
     page.get_by_role("combobox", name="실행 방식", exact=True).select_option(
         "auto" if auto else "reproduce"
     )
@@ -120,6 +122,8 @@ def proposal(
         page.get_by_label("시험 횟수 상한").fill("2")
         page.get_by_label("시험 한 건 (초)").fill(str(TIMEOUT))
         page.get_by_label("시험 전체 (초)").fill("200")
+        if allocation:
+            page.get_by_label("CUDA 메모리 부족 시 처음부터 1회 재시도").check()
         page.get_by_label("미측정 후보 시험 허용").check()
         for m, a in PAIRS:
             expect(page.get_by_label(f"{m}×{a}", exact=True)).to_be_checked()
@@ -148,6 +152,7 @@ def proposal(
         and grant["gpu_uuid"] == uuid
         and grant["preview_hash"] == preview["preview_hash"]
         and grant["cuda_trial"] == gpu_meter.TRIAL
+        and grant.get("allocator_test") == (gpu_quota.NAME if allocation else None)
         and grant["level"] == "L2"
         and grant["pairs"] == (PAIRS if auto else PAIRS[:1])
         and grant["limits"]["memory_limit_mib"] == RAM
@@ -163,13 +168,13 @@ def proposal(
         and policy["allow"] == (["micro_accum_pair"] if auto else [])
         and policy["headroom_mib"] == 1536
         and policy["valid_for_s"] == 300
-        and policy["max_probes"] == cap - 1
+        and policy["max_probes"] == cap - 1 - int(allocation)
         and policy["allow_unmeasured_probe"] == auto
         and (not auto or (policy["probe_timeout_s"] == TIMEOUT and policy["probe_total_s"] == 200))
         and not policy["online_change"]
-        and not policy["max_extra_runs"]
+        and policy["max_extra_runs"] == int(allocation)
         and policy["advice"] == "off"
-        and policy["reuse"] == "none"
+        and policy["reuse"] == ("from_start" if allocation else "none")
         and policy["goal"] == "throughput",
         "trial_scope",
     )
@@ -180,6 +185,9 @@ def proposal(
     card.get_by_text("원안 명령·변경 전후·승인 범위").click()
     for s in ("adapter.py", "시작 기한", f"0 / {cap}건", f"VRAM {VRAM} MiB", "1 × 16"):
         expect(card).to_contain_text(s)
+    if allocation:
+        expect(card).to_contain_text("할당기 제한 시험")
+        expect(card).to_contain_text("128 MiB")
     card.screenshot(path=lab.path / (name + ".grant.png"))
     accepted = post(page, f"/gpu-plans/{key}/accept", button(card, "GPU 계획 수락"))
     require(
@@ -261,17 +269,104 @@ def observation_loop(
     raise TimeoutError("trial deadline")
 
 
-def stop_open(lab: Lab):
-    with lab.store.tx() as db:
-        pending = list(
-            db.execute(
-                "SELECT * FROM gpu_plans WHERE state IN ('pending','waiting','active','draft')"
+def revoke(lab: Lab, uuid: str, *, key: str | None = None, ids: tuple[str, str, str] | None = None):
+    """Serialize the product system stop against its final start check.
+
+    A lost PC response can leave a draft or a pending grant. Scope that case to
+    the new project's exact profile and creator, never another operator's plan.
+    """
+    require((key is None) != (ids is None), "trial_service")
+    with lab.store.tx(True) as db:
+        for p in list(db.execute("SELECT * FROM gpu_plans WHERE " + gpu_plans.OPEN)):
+            if key is not None and p["gpu_plan_id"] != key:
+                continue
+            if ids and (p["project_id"], p["revision_id"], p["profile_id"]) != ids:
+                continue
+            require(
+                p["created_by"] == lab.pc.auth["device_id"]
+                and p["accepted_by"] in (None, p["created_by"])
+                and p["grant"].get("cuda_trial") == gpu_meter.TRIAL
+                and p["grant"]["gpu_uuid"] == uuid,
+                "trial_service",
             )
-        )
-    for p in pending:
-        lab.pc.post(
-            "/gpu-plans/" + p["gpu_plan_id"] + "/stop", p["version"], consent_hash=p["consent_hash"]
-        )
+            gpu_plans.stop(db, p, "gpu_trial_stop")
+
+
+def finish_owned(lab: Lab, uuid: str, ids: tuple[str, str, str] | None):
+    """The ordinary teardown may only see runs belonging to this isolated project."""
+    with lab.store.tx() as db:
+        for row in db.execute(
+            "SELECT r.plan_json,r.device_id,p.project_id,p.revision_id,p.profile_id,p.created_by "
+            "FROM runs r LEFT JOIN gpu_attempts a USING(run_id,project_id) "
+            "LEFT JOIN gpu_plans p USING(gpu_plan_id,project_id)"
+        ):
+            require(
+                ids
+                and (row["project_id"], row["revision_id"], row["profile_id"]) == ids
+                and row["device_id"] == row["created_by"] == lab.pc.auth["device_id"]
+                and gpu_meter.active(row["plan"])
+                and row["plan"]["gpu_uuid"] == uuid,
+                "trial_service",
+            )
+    finish(lab)
+
+
+def abort(lab: Lab, key: str, uuid: str):
+    # If consumption won the writer race, re-read the slot after revocation.
+    try:
+        revoke(lab, uuid, key=key)
+    finally:
+        halt_owned(lab, key, uuid)
+
+
+def verify_allocator(lab: Lab, runs: list[Record]):
+    first, large, failed, retry = runs
+    reports = [r["gpu_summary"]["details"]["report"] for r in runs]
+    details = failed["gpu_summary"]["details"]
+    a, b, fault, last = reports
+    cooldown_ms = retry["started_at"] - failed["cleaned_at"]
+    require(
+        [r["plan"]["gpu"]["purpose"] for r in runs] == ["probe", "probe", "train", "retry"]
+        and [rep["actual_config"]["pair"] for rep in reports]
+        == [PAIRS[0], PAIRS[1], PAIRS[1], PAIRS[0]]
+        and [rep["input_buffer"]["ooms_after"] for rep in reports] == [0, 0, 1, 0]
+        and all(rep["input_buffer"]["ooms_before"] == 0 for rep in reports)
+        and [rep["input_buffer"]["request_b"] // MIB for rep in reports] == [16, 256, 256, 16]
+        and [rep["allocator_b"] // MIB for rep in reports] == [2048, 2048, 128, 128]
+        and details["failure"]["class"] == "cuda_oom_confirmed"
+        and details["failure"]["allocator_test"] is True
+        and details["failure"]["reducible"] is True
+        and details["events_complete"]
+        and details["memory_events"] == {"oom": 0, "oom_kill": 0}
+        and fault["failure"]["free_b"] >= 1024 * MIB
+        and fault["failure"]["phase"] == "input"
+        and fault["failure"]["last_update"] == 1
+        and not failed["metrics"]
+        and (lab.store.root / "runs" / failed["run_id"] / "stderr").read_bytes()
+        == b"AIRM: torch.cuda.OutOfMemoryError\n"
+        and retry["retry_of"] == failed["run_id"]
+        and cooldown_ms >= 30000
+        and len({rep["initial_hash"] for rep in reports}) == 1
+        and a["input_hashes"] == b["input_hashes"] == last["input_hashes"][:3]
+        and fault["input_hashes"] == last["input_hashes"][:2]
+        and len(last["input_hashes"]) == 10
+        and last["tokens"] == 1349
+        and last["samples"] == 160
+        and first["run_id"] != large["run_id"],
+        "trial_allocator",
+    )
+    save(
+        lab.path / "allocator-proof.json",
+        {
+            "cooldown_ms": cooldown_ms,
+            "failure": details["failure"],
+            "free_b": fault["failure"]["free_b"],
+            "counters": [r["input_buffer"] for r in reports],
+            "retry_of": retry["retry_of"],
+            "restart": retry["run_id"],
+            "mse": retry["metrics"]["value"],
+        },
+    )
 
 
 def verify(lab: Lab, key: str, name: str, cap: int, site: str, uuid: str) -> str:
@@ -295,12 +390,15 @@ def verify(lab: Lab, key: str, name: str, cap: int, site: str, uuid: str) -> str
         report = g["details"]["report"]
         pair = a["selection"]["pair"]
         m, ga = pair
+        denied = name == "allocator" and a["purpose"] == "train"
         require(
-            a["verdict"] == ("passed" if phase == "probe" else "completed")
-            and r["state"] == "succeeded"
-            and r["exit_code"] == 0
-            and r["collection"] == (None if phase == "probe" else "valid")
-            and not r["retry_of"]
+            a["verdict"] == ("failed" if denied else "passed" if phase == "probe" else "completed")
+            and r["state"] == ("failed" if denied else "succeeded")
+            and r["exit_code"] == int(denied)
+            and r["collection"] == ("missing" if denied else None if phase == "probe" else "valid")
+            and bool(r["retry_of"]) == (a["purpose"] == "retry")
+            and tag["purpose"] == a["purpose"]
+            and tag.get("allocator_test") == plan["grant"].get("allocator_test")
             and r["released_at"]
             and r["cleaned_at"]
             and r["actual_revision_id"] == r["revision_id"] == plan["revision_id"]
@@ -335,9 +433,9 @@ def verify(lab: Lab, key: str, name: str, cap: int, site: str, uuid: str) -> str
             and g["run_peak_b"] > 0
             and g["details"]["cuda_window"]["quality"] == "complete"
             and report["actual_config"]["pair"] == pair
-            and report["updates"] == (3 if phase == "probe" else 10)
-            and report["status"] == "verified"
-            and report["throughput"] > 0
+            and report["updates"] == (1 if denied else 3 if phase == "probe" else 10)
+            and report["status"] == ("failed" if denied else "verified")
+            and (denied or report["throughput"] > 0)
             and 0 < r["ended_ns"] - r["started_ns"] <= TIMEOUT * 10**9
             and digest((folder / "resources.jsonl").read_bytes()) == g["trace_hash"]
             and all(
@@ -348,10 +446,12 @@ def verify(lab: Lab, key: str, name: str, cap: int, site: str, uuid: str) -> str
             and decode((folder / "end.json").read_bytes())["ended_ns"] == r["ended_ns"],
             "trial_evidence",
         )
+    if name == "allocator":
+        verify_allocator(lab, runs)
     main = runs[-1]
     chosen = plan["attempts"][-1]["selection"]
     require(
-        main["plan"]["gpu"]["purpose"] == "train"
+        main["plan"]["gpu"]["purpose"] == ("retry" if name == "allocator" else "train")
         and main["metrics"]["source"] == "measured"
         and len({r["invocation"] for r in runs}) == len({r["batch_id"] for r in runs}) == cap
         and all(a["ended_ns"] <= b["started_ns"] for a, b in itertools.pairwise(runs))
@@ -492,14 +592,15 @@ def run_case(
 ):
     idle()
     timing = {"begin_ns": time.monotonic_ns(), "plan": key}
-    require(timing["begin_ns"] - start < (WINDOW - cap * TIMEOUT) * 10**9, "trial_budget")
     timing["preflight"] = preflight(lab.path, uuid)
+    needed = gpu_quota.remaining_s(0) if name == "allocator" else cap * TIMEOUT
+    require(time.monotonic_ns() - start < (WINDOW - needed) * 10**9, "trial_budget")
     pynvml.nvmlInit()
     try:
         services.start("worker")
         observation_loop(lab, services, page, key, uuid, cap, start, timing)
     except BaseException:
-        halt_owned(lab, key, uuid)
+        abort(lab, key, uuid)
         raise
     finally:
         try:
@@ -521,13 +622,15 @@ def revisit(browser, lab: Lab, services: Services, ids, name: str, cap: int):
     if not card.locator("xpath=self::*[@open]").count():
         card.locator(":scope > summary").click()
     expect(card.get_by_role("button", name="실행 상세")).to_have_count(cap)
+    if name == "allocator":
+        expect(card).to_contain_text("시험용 CUDA 할당기 한도 초과")
     button(card, "상태 이력 조회").click()
     expect(card.locator("ol li").first).to_be_visible()
     card.screenshot(path=lab.path / (name + ".result.png"))
     return page
 
 
-def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Record):
+def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Record, scenario: str):
     require(
         __debug__
         and folder.is_absolute()
@@ -547,6 +650,8 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
     shutil.copyfile(EXAMPLE / "adapter.py", source / "adapter.py")
     uuid = device["uuid"]
     config, profile = recipe(source, venv, uuid)
+    if scenario == "allocator":
+        profile.update(allocator_test=gpu_quota.NAME)
     require(
         research.environment(config.model_dump()) == runtime
         and runtime["versions"]["torch"] == "2.16.0+cu132"
@@ -571,6 +676,7 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
             "mono_ns": start,
             "time_ns": time.time_ns(),
             "live": live,
+            "scenario": scenario,
             "site": runtime["site_hash"],
             "source": gpu_reports.ENTRY_HASH,
             "preflight": preflight(folder, uuid),
@@ -581,6 +687,7 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
     register_root(lab.store, config)
     services = Services(lab.store.root)
     baseline = None
+    ids = None
     try:
         services.start("api")
         with (
@@ -600,7 +707,26 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
             page = pc_session(browser, lab, services)
             try:
                 ids = register(page, profile)
-                for name, cap in (("fixed", 1), ("automatic", 3)):
+                cases = (("fixed", 1), ("automatic", 3))
+                if scenario == "allocator":
+                    cases = (("allocator", 4),)
+                    create_secret(
+                        lab.store.root / "secrets" / "gpu-allocation-trial.json",
+                        encode(
+                            {
+                                "enabled": True,
+                                "test": gpu_quota.NAME,
+                                "boot": boot_id(),
+                                "project_id": ids[0],
+                                "revision_id": ids[1],
+                                "profile_id": ids[2],
+                                "expires_at": now()
+                                + (start + WINDOW * 10**9 - time.monotonic_ns()) // 10**6,
+                                "until_ns": start + WINDOW * 10**9,
+                            }
+                        ).encode(),
+                    )
+                for name, cap in cases:
                     key, card = proposal(page, lab, ids, name, baseline, cap, uuid)
                     print(name, "accepted", key[:8], "limit", cap, flush=True)
                     if live:
@@ -630,10 +756,15 @@ def exercise(folder: Path, live: bool, venv: Path, device: Record, runtime: Reco
                     page.screenshot(path=folder / "failure.png")
                 raise
     finally:
-        if "api" in services.active:
-            services.stop("api")
-        stop_open(lab)
-        finish(lab)
+        try:
+            if ids is not None:
+                revoke(lab, uuid, ids=ids)
+        finally:
+            try:
+                if "api" in services.active:
+                    services.stop("api")
+            finally:
+                finish_owned(lab, uuid, ids)
     idle()
     with lab.store.tx() as db:
         all_runs = list(db.execute("SELECT * FROM runs ORDER BY started_ns"))
@@ -657,6 +788,12 @@ if __name__ == "__main__":
     parser.add_argument("--venv", type=Path, required=True)
     parser.add_argument("--device", type=Path, required=True)
     parser.add_argument("--runtime", type=Path, required=True)
+    parser.add_argument(
+        "--scenario",
+        choices=["selection", "allocator"],
+        default="selection",
+        help="allocator requires specific permission for one deliberate per-process OOM",
+    )
     args = parser.parse_args()
     # Lock waiting is outside the trial. Recheck worker, services, device and environment inside.
     with integration_turn(TEST_WAIT_SECONDS):
@@ -666,4 +803,5 @@ if __name__ == "__main__":
             args.venv,
             decode(args.device.read_bytes()),
             decode(args.runtime.read_bytes()),
+            args.scenario,
         )

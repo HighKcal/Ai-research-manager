@@ -232,6 +232,26 @@ class Journal:
         self.inputs = []
         self.initial = None
         self.meter = spec.get("cuda_trial") is not None
+        self.quota = "allocator_test" in spec
+        self.buffer = None
+        if self.quota:
+            allowed = {
+                ("probe", 1, 1),
+                ("probe", 2, 16),
+                ("train", 3, 1),
+                ("train", 3, 16),
+                ("retry", 4, 1),
+            }
+            if (
+                spec["allocator_test"] != "allocation-test-v1"
+                or not self.meter
+                or self.checkpoint
+                or self.online
+                or (spec["purpose"], spec["ordinal"], self.micro) not in allowed
+                or int(os.environ["AIRM_TIMEOUT_S"]) > 40
+                or int(os.environ["AIRM_VRAM_LIMIT_MIB"]) != 3072
+            ):
+                raise ValueError("unexpected allocation test")
         if self.meter:
             if (
                 not self.cuda
@@ -247,6 +267,8 @@ class Journal:
             torch.cuda.init()
             total = torch.cuda.get_device_properties(0).total_memory
             self.allocator = min(2048, int(os.environ["AIRM_VRAM_LIMIT_MIB"])) << 20
+            if self.quota and spec["purpose"] != "probe":
+                self.allocator = 128 << 20
             torch.cuda.set_per_process_memory_fraction(self.allocator / total, 0)
             if abs(torch.cuda.get_per_process_memory_fraction(0) * total - self.allocator) > 1:
                 raise ValueError("CUDA allocator limit")
@@ -276,6 +298,42 @@ class Journal:
             raise TimeoutError("missing CUDA boundary observation")
         finally:
             gate.unlink()
+
+    def input_buffer(self):
+        """Only issued by the single-use local test. No device-wide saturation."""
+        if not self.quota or self.update != 1:
+            return
+        self.stage = "input"
+        cuda = self.torch.cuda
+        n = self.micro * (16 << 20)
+        before = cuda.memory_stats()["num_ooms"]
+        if before != 0 or self.buffer is not None:
+            raise RuntimeError("unexpected prior allocation")
+        self.buffer = {
+            "request_b": n,
+            "update": 2,
+            "limit_b": self.allocator,
+            "ooms_before": before,
+            "ooms_after": None,
+        }
+        try:
+            staging = self.torch.empty(n, device="cuda", dtype=self.torch.uint8)
+        finally:
+            self.buffer["ooms_after"] = cuda.memory_stats()["num_ooms"]
+        del staging
+
+    def denied(self):
+        return (
+            self.quota
+            and self.plan["purpose"] == "train"
+            and self.stage == "input"
+            and self.update == 1
+            and self.micro == 16
+            and self.buffer
+            and self.buffer["request_b"] > self.allocator
+            and self.buffer["ooms_before"] == 0
+            and self.buffer["ooms_after"] == 1
+        )
 
     def check_headroom(self):
         if self.meter and (
@@ -392,7 +450,16 @@ class Journal:
         is_cuda_oom = (
             self.cuda
             and type(error) is self.torch.cuda.OutOfMemoryError
-            and allocation_message(error)
+            and (
+                (
+                    self.denied()
+                    and error.__context__ is None
+                    and error.__cause__ is None
+                    and str(error).startswith("CUDA out of memory.")
+                )
+                if self.quota
+                else allocation_message(error)
+            )
             and self.torch.cuda.is_initialized()
             and self.torch.cuda.current_device() == 0
             and self.torch.cuda.device_count() == 1
@@ -437,7 +504,7 @@ class Journal:
                 else 16
                 if self.update
                 else 8,
-                "requested_b": None,
+                "requested_b": self.buffer["request_b"] if self.quota and is_cuda_oom else None,
                 "free_b": free,
                 "allocated_b": allocated,
                 "reserved_b": reserved,
@@ -477,6 +544,8 @@ class Journal:
                 input_hashes=self.inputs,
                 allocator_b=self.allocator,
             )
+        if self.quota:
+            report["input_buffer"] = self.buffer
         publish(self.out / "airm-report.json", report)
 
 
@@ -656,6 +725,7 @@ def train(journal, torch, np):
             j.inputs.append(
                 hashlib.sha256(x.numpy().tobytes() + bytes(lengths) + bytes(samples)).hexdigest()
             )
+            j.input_buffer()
         w.grad = None
         losses = []
         for start in range(0, 16, j.micro):

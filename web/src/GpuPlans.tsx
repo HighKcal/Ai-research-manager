@@ -311,6 +311,14 @@ function Plan({ w, plan: p, reopen }: PlanProps & { plan: GPUPlan }) {
           : String(g.limits.vram_limit_mib) + " MiB"}{" "}
         · 시작 하한 {String(g.limits.min_vram_mib)} MiB
       </p>
+      {g.allocator_test && (
+        <p>
+          <strong>할당기 제한 시험</strong> · 후보 시험 한도 2,048 MiB, 본
+          실행·복구 한도 128 MiB. 두 번째 입력에서 16×1의 256 MiB 요청이 거부될
+          수 있습니다. 확인된 실패가 한 번일 때만 30초 이상 기다린 뒤 1×16으로
+          처음부터 한 번 재시도합니다.
+        </p>
+      )}
       {g.cuda_trial && (
         <p>
           <strong>실제 CUDA 합성 시험</strong> · 각 시도 직전에 여유와 온도,

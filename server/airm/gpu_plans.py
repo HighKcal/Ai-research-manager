@@ -6,7 +6,7 @@ from typing import Annotated
 from fastapi import APIRouter, Query
 from pydantic import Field
 
-from . import gpu_consult, gpu_meter, gpu_online, gpu_resume, jobs, research
+from . import gpu_consult, gpu_meter, gpu_online, gpu_quota, gpu_resume, jobs, research
 from . import gpu_planner as planner
 from . import gpu_profiles as profiles
 from . import gpu_reports as reports
@@ -362,6 +362,7 @@ def grant(ctx: profiles.Context, view: Record) -> Record:
         "max_starts": pol.max_probes + 1 + pol.max_extra_runs,
         "seal_observation": True,
         **gpu_meter.grant(profile, view),
+        **gpu_quota.grant(profile, pol, view),
         **gpu_online.grant(pol, profile, view),
         **({"checkpoint": gpu_resume.allowance()} if pol.reuse == "checkpoint" else {}),
     }
@@ -396,6 +397,7 @@ def validate(db: DB, plan: Record, *, draft: bool = False) -> profiles.Context:
     require(plan["grant"]["algorithm"] == planner.ALGORITHM, "stale_preview", 409)
     assert ctx.profile
     profile = planner.Profile.model_validate(ctx.profile["spec"])
+    require(profile.allocator_test == plan["grant"].get("allocator_test"), "gpu_quota", 409)
     require(profile.cuda_trial == plan["grant"].get("cuda_trial"), "gpu_meter", 409)
     if profile.level != "L1" or ctx.policy.mode == "auto":
         require(
@@ -485,7 +487,7 @@ def create(key: str, body: Draft, api: Api):
     result: Record = {}
     selected_view: Record = {}
 
-    def checked(db: DB):
+    def checked(db: DB, a: Record):
         require(setting(db)["enabled"], "gpu_disabled", 403)
         p = project(db, key)
         expect(p, body.version)
@@ -494,10 +496,21 @@ def create(key: str, body: Draft, api: Api):
         if body.prior_plan_id:
             prior = get(db, body.prior_plan_id)
             require(prior["project_id"] == key and prior["state"] not in STATES, "gpu_prior", 409)
-        return profiles.context(db, p, body.condition, body.profile_id, body.policy)
+        ctx = profiles.context(db, p, body.condition, body.profile_id, body.policy)
+        if ctx.profile and ctx.profile["spec"].get("allocator_test"):
+            require(
+                not api.boundary.private
+                and not body.advice_hash
+                and not db.execute("SELECT 1 FROM gpu_plans LIMIT 1").fetchone()
+                and not db.execute("SELECT 1 FROM runs LIMIT 1").fetchone(),
+                "gpu_quota",
+                403,
+            )
+            gpu_quota.check(api.store, a, key, body.condition.revision_id, body.profile_id)
+        return ctx
 
     def prepare(db: DB, a: Record):
-        ctx = checked(db)
+        ctx = checked(db, a)
 
         def inspect():
             view = profiles.inspect_context(api.store, ctx)
@@ -509,7 +522,7 @@ def create(key: str, body: Draft, api: Api):
         return inspect
 
     def commit(db: DB, a: Record):
-        ctx = checked(db)
+        ctx = checked(db, a)
         require(
             ctx.profile and result["profile_hash"] == ctx.profile["profile_hash"],
             "profile_changed",
@@ -560,7 +573,7 @@ def create(key: str, body: Draft, api: Api):
 
 @router.post("/gpu-plans/{key}/accept")
 def accept(key: str, body: Decision, api: Api):
-    def checked(db: DB):
+    def checked(db: DB, a: Record):
         plan = get(db, key)
         expect(plan, body.version)
         require(
@@ -568,10 +581,15 @@ def accept(key: str, body: Decision, api: Api):
             "gpu_consent",
             409,
         )
+        if plan["grant"].get("allocator_test"):
+            require(not api.boundary.private, "gpu_quota", 403)
+            gpu_quota.check(
+                api.store, a, plan["project_id"], plan["revision_id"], plan["profile_id"], plan=plan
+            )
         return plan, validate(db, plan, draft=True)
 
     def prepare(db: DB, a: Record):
-        plan, ctx = checked(db)
+        plan, ctx = checked(db, a)
 
         def inspect():
             profiles.verify(api.store, ctx.project, ctx.rev)
@@ -583,7 +601,7 @@ def accept(key: str, body: Decision, api: Api):
         return inspect
 
     def commit(db: DB, a: Record):
-        plan, _ = checked(db)
+        plan, _ = checked(db, a)
         return receipt(
             db,
             change(
