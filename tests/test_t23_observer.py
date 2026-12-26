@@ -53,6 +53,68 @@ def test_observer_intersects_membership_and_masks_foreign_ids(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize(
+    ("pressure", "ram", "disk", "blocked"),
+    [
+        ({}, 8192, 1024, []),
+        ({"free_b": 5120 * MIB - 1}, 8192, 1024, ["vram"]),
+        ({"compute_only": 1}, 8192, 1024, ["external_compute"]),
+        ({"load": 21}, 8192, 1024, ["utilization"]),
+        ({"temperature": 70}, 8192, 1024, ["temperature"]),
+        ({}, 8191, 1024, ["ram"]),
+        ({}, 8192, 1023, ["disk"]),
+        (
+            {"load": 21, "compute_only": 1},
+            8191,
+            1023,
+            ["disk", "external_compute", "ram", "utilization"],
+        ),
+    ],
+)
+def test_t23_preflight_reports_only_failed_checks(
+    tmp_path, monkeypatch, capsys, pressure, ram, disk, blocked
+):
+    import json
+    from types import SimpleNamespace
+
+    base = {
+        "temperature": 69,
+        "free_b": 5120 * MIB,
+        "load": 20,
+        "compute_only": 0,
+        "unrelated": "private",
+    }
+    readings = [base, base | pressure, base, base | pressure, base]
+    sample = Mock(side_effect=readings)
+    monkeypatch.setattr(observer, "read_gpu", sample)
+    monkeypatch.setattr(observer, "time", SimpleNamespace(sleep=lambda _: None))
+    monkeypatch.setattr(
+        observer, "shutil", SimpleNamespace(disk_usage=lambda _: SimpleNamespace(free=disk * MIB))
+    )
+    monkeypatch.setattr(
+        observer,
+        "Path",
+        lambda _: SimpleNamespace(read_text=lambda: f"MemAvailable: {ram * 1024} kB"),
+    )
+    if blocked:
+        with pytest.raises(Problem, match="preflight_load") as error:
+            observer.preflight(tmp_path, "private")
+        assert error.value.status == 422
+    else:
+        assert observer.preflight(tmp_path, "private") == {
+            "ram_b": ram * MIB,
+            "disk_b": disk * MIB,
+            "samples": readings,
+        }
+    assert sample.call_count == 5 and not list(tmp_path.iterdir())
+    text = capsys.readouterr()
+    assert not text.out
+    if blocked:
+        assert json.loads(text.err) == {"preflight_load": blocked}
+    else:
+        assert not text.err
+
+
+@pytest.mark.parametrize(
     "fault", [{"temperature": 70}, {"free_b": 5120 * MIB - 1}, {"load": 21}, {"compute_only": 1}]
 )
 def test_preflight_rejects_pressure(fault):
