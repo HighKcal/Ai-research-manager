@@ -243,7 +243,9 @@ class TransformerRig(Synthetic):
         queue.Rig.__init__(self, lab, patch, policy=policy)
         self.device = DEVICE.copy()
         patch.setattr(
-            gpu_meter, "preflight", lambda path, p: {"readings": [DEVICE.copy() for _ in range(5)]}
+            gpu_meter,
+            "preflight",
+            lambda path, p: {"readings": [self.device.copy() for _ in range(5)]},
         )
 
     def artifacts(self, row, out, online, stop):
@@ -302,6 +304,47 @@ def test_t11_t12_t23_mock_selection_and_new_body(lab, monkeypatch, cpu_runs, dam
     for _ in range(2):
         scheduler.Scheduler(lab.store).tick()
     assert not rig.services and len(rig.starts) == len(rows)
+    with lab.store.tx() as db:
+        gpu_plans.check_records(db)
+        assert not jobs.slot(db)["run_id"]
+
+
+@pytest.mark.parametrize(("free_mib", "winner"), [(6800, 1), (5800, 0), (5119, None)])
+def test_t11_t23_speed_ranks_only_probes_that_still_fit_on_an_8gib_device(
+    lab, monkeypatch, cpu_runs, free_mib, winner
+):
+    # Reserve extra headroom to model pressure without consuming physical memory.
+    policy = POLICY | {"goal": "throughput", "headroom_mib": 5100}
+    rig = TransformerRig(lab, monkeypatch, cpu_runs, False, policy)
+    rig.run(until=lambda p: p["issued"] == 2 and p["attempts"][1]["processed_at"])
+    assert rig.device["total_bytes"] == 8192 * MIB
+    rig.device.update(free_bytes=free_mib * MIB)
+    if winner is None:
+        held = rig.run(until=lambda p: p["state"] == "waiting")
+        assert held["reason"] == "insufficient_memory"
+        assert len(rig.starts) == held["issued"] == 2 and not rig.services
+        with lab.store.tx() as db:
+            assert not jobs.slot(db)["run_id"]
+        return
+    plan = rig.run()
+    assert plan["state"] == "completed"
+    probes = plan["attempts"][:2]
+    assert [a["purpose"] for a in probes] == ["probe", "probe"]
+    assert [a["verdict"] for a in probes] == ["passed", "passed"]
+    assert [a["selection"]["pair"] for a in probes] == [[8, 4], [32, 1]]
+    a, b = (r["measurement"] for r in probes)
+    assert b["throughput"] > a["throughput"] / 0.95
+    assert b["peak_b"] > a["peak_b"]
+    run = plan["attempts"][2]
+    assert run["purpose"] == "train" and run["verdict"] == "completed"
+    assert run["selection"]["reason"] == "throughput"
+    assert run["selection"]["pair"] == probes[winner]["selection"]["pair"]
+    assert run["selection"]["prediction"]["probe_id"] == probes[winner]["run_id"]
+    cap = (free_mib - 5100) * MIB
+    assert run["selection"]["required_b"] <= run["selection"]["budget"]["capacity_b"] == cap
+    if winner == 0:
+        assert b["peak_b"] + 256 * MIB > cap
+    assert len(set(rig.starts)) == len(rig.starts) == 3 and not rig.services
     with lab.store.tx() as db:
         gpu_plans.check_records(db)
         assert not jobs.slot(db)["run_id"]

@@ -16,7 +16,7 @@ from tests.support import Lab
 TIMEOUT = 40
 PAIRS = [[1, 16], [16, 1]]
 SEED = 123
-TRANSFORMER = ("transformer-fixed", "transformer-auto")
+TRANSFORMER = ("transformer-fixed", "transformer-auto", "transformer-speed")
 
 
 def verify_allocator(lab: Lab, runs: list[Record]):
@@ -248,16 +248,29 @@ def verify(lab: Lab, key: str, name: str, cap: int, site: str, uuid: str, *, clo
         ),
         "trial_choice",
     )
-    if name == TRANSFORMER[1]:
+    if name in TRANSFORMER[1:]:
         left, right, training = runs
+        speed = name == "transformer-speed"
         a, b = (v["gpu_summary"]["details"]["report"] for v in (left, right))
         body = training["gpu_summary"]["details"]["report"]
         require(
             [x["actual_config"]["pair"] for x in (a, b)] == [[8, 4], [32, 1]]
             and a["initial_hash"] == b["initial_hash"] == body["initial_hash"]
             and a["input_hashes"] == b["input_hashes"] == body["input_hashes"][:4]
-            and chosen["reason"] == "headroom"
-            and plan["policy"]["goal"] == "memory",
+            and chosen["reason"] == ("throughput" if speed else "headroom")
+            and plan["policy"]["goal"] == ("throughput" if speed else "memory")
+            and chosen["required_b"] <= chosen["budget"]["capacity_b"]
+            and chosen["prediction"]["throughput"]
+            == next(
+                step["measurement"]["throughput"]
+                for step in plan["attempts"][:2]
+                if step["run_id"] == chosen["prediction"]["probe_id"]
+            )
+            and (
+                not speed
+                or chosen["prediction"]["throughput"]
+                >= 0.95 * max(a["throughput"], b["throughput"])
+            ),
             "trial_transformer",
         )
     return main["run_id"]

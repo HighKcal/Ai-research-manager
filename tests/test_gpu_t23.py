@@ -128,6 +128,64 @@ def test_t23_no_unmonitored_training(tmp_path, micro, message):
     assert not list(tmp_path.iterdir())
 
 
+def test_t23_one_staged_transfer_per_token_batch(tmp_path):
+    # Exercise the actual CPU implementation. Track the copy boundary, never touch CUDA.
+    code = """
+import runpy, sys, torch
+from unittest.mock import patch
+
+program = runpy.run_path(sys.argv[1])
+torch.set_num_threads(1)
+torch.manual_seed(179)
+model = program["model_for"](torch, "transformer")
+data = program["dataset"](torch, "transformer", 179, False)
+transfer = torch.Tensor.to
+copies = []
+def observe(value, *args, **kw):
+    if value.dtype == torch.long and args == ("cpu",):
+        copies.append((tuple(value.shape), value.is_contiguous(), kw.get("non_blocking")))
+    return transfer(value, *args, **kw)
+
+for micro in [8, 32]:
+    for start, width, count in [(0, 384, 12288), (32, 384, 7680), (64, 288, 6912), (96, 192, 5376)]:
+        ids = torch.arange(start, start + 32).flip(0)
+        copies.clear()
+        seen = []
+        def record(module, inputs):
+            seen.append(inputs)
+        hook = model.register_forward_pre_hook(record)
+        fn = torch.nn.functional
+        with patch.object(torch.Tensor, "to", observe), patch.object(
+            fn, "cross_entropy", wraps=fn.cross_entropy
+        ) as criterion:
+            x, y, units, total = program["update"](torch, model, data, "cpu", micro, ids, 0.1)
+        hook.remove()
+        assert len(seen) == criterion.call_count == 32 // micro
+        labels = [c.args[1].view(micro, width) for c in criterion.call_args_list]
+        assert torch.equal(torch.cat([v[0] for v in seen]), x)
+        assert torch.equal(torch.cat([v[1] for v in seen]), y != -100)
+        assert torch.equal(torch.cat(labels), y)
+        assert copies == [((2, 32, width), True, True)], copies
+        assert torch.equal(x, data[0][ids, :width]) and torch.equal(y, data[1][ids, :width])
+        assert units == count and torch.isfinite(total)
+    copies.clear()
+    valid = program["dataset"](torch, "transformer", 179, True)
+    with patch.object(torch.Tensor, "to", observe):
+        loss, correct, count = program["evaluate"](torch, model, valid, "cpu")
+    assert copies == [((2, 32, 384), True, True)], copies
+    assert count == 7680 and 0 < correct < count and loss > 0
+"""
+    result = subprocess.run(
+        [CPU, "-IBc", code, PROGRAM],
+        env={"HOME": str(tmp_path), "CUDA_VISIBLE_DEVICES": ""},
+        check=False,
+        capture_output=True,
+        timeout=60,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_t23_cooperative_stop(tmp_path):
     (tmp_path / "stop_requested").touch()
     result = subprocess.run(

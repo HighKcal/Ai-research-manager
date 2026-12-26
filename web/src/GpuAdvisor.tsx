@@ -475,6 +475,8 @@ export function GpuAdvisor({
   );
   const profile = profiles.find((r) => r.profile_id === id);
   const transformer = profile?.spec.adapter === "t23-transformer-8-v1";
+  const packedTokens =
+    transformer && profile.spec.shape?.bucket === "packed_tokens96_384";
   const [space, headroom] = useState("768");
   const [locked, independent] = useState<string[]>(
     prior?.policy.independent ?? [],
@@ -523,7 +525,10 @@ export function GpuAdvisor({
           Number(limits.probes) > 0 &&
           Number(limits.probes) <= allowed.length &&
           Number(limits.timeout) <= 40 &&
-          limits.goal === "memory")));
+          (limits.goal === "memory" ||
+            (packedTokens &&
+              allowed.length === 2 &&
+              Number(limits.probes) === 2)))));
   const allowedPlan =
     trialReady &&
     available &&
@@ -677,8 +682,8 @@ export function GpuAdvisor({
       {transformer ? (
         <p>
           T23 가변 길이 Transformer는 계획 전용입니다. 시드 179, 유효 배치 32로
-          원안을 재현하거나 여유 우선 자동 선택을 사용하세요. 시험은 4회, 본
-          학습은 8회 갱신합니다.
+          원안을 재현하거나 자동 선택할 수 있습니다. 시험은 4회, 본 학습은 8회
+          갱신합니다. 기본값은 여유 우선입니다.
         </p>
       ) : (
         <p>
@@ -809,7 +814,7 @@ export function GpuAdvisor({
                   선택 목표
                   <select
                     value={limits.goal}
-                    disabled={transformer}
+                    disabled={transformer && !packedTokens}
                     onChange={(e) =>
                       editLimits({
                         ...limits,
@@ -1012,9 +1017,11 @@ export function GpuAdvisor({
                 </p>
               )}
               <p>
-                {transformer
-                  ? "허용 조합 수 이내로 시험을 1~2건 지정하고 한 건당 40초 이내에서 미측정 후보 시험을 허용하세요."
-                  : "시험은 최대 32건입니다. 검증한 이력이 없으면 시험 통과가 필요합니다."}{" "}
+                {transformer && limits.goal === "throughput"
+                  ? "처리량 우선은 두 조합을 모두 허용하고 시험 상한을 2건으로 지정하세요. 한 건당 40초 이내에서 미측정 후보 시험을 허용하세요."
+                  : transformer
+                    ? "허용 조합 수 이내로 시험을 1~2건 지정하고 한 건당 40초 이내에서 미측정 후보 시험을 허용하세요."
+                    : "시험은 최대 32건입니다. 검증한 이력이 없으면 시험 통과가 필요합니다."}{" "}
                 실패하거나 시작하지 못한 시도도 발급할 때 차감됩니다.
               </p>
             </>
