@@ -64,6 +64,16 @@ def stream(model: str, case: str) -> bytes:
                 "rate_limits": {"primary": {"used_percent": 0.0}},
             },
         ]
+    if case == "foreign_delta":
+        parts.insert(
+            1,
+            {
+                "type": "response.output_text.delta",
+                "response_id": "another-response",
+                "item_id": message["id"],
+                "delta": message["content"][0]["text"],
+            },
+        )
     if case == "tool":
         parts.insert(
             1,
@@ -287,6 +297,7 @@ def test_t19_old_consent_is_read_only_after_upgrade(lab, monkeypatch, before, le
         ("untrue", "invalid", 2),
         ("reroute", "invalid", 2),
         ("reply_id", "invalid", 2),
+        ("foreign_delta", "invalid", 2),
         ("extra", "invalid", 2),
         ("tool", "invalid", 2),
         ("early_notice", "invalid", 1),

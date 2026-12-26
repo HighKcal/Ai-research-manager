@@ -453,6 +453,47 @@ def test_t19_one_streamed_assistant_message_must_match_completion(change):
         check(events)
 
 
+@pytest.mark.parametrize("foreign", ["other-response", None])
+def test_t19_explicit_response_id_must_match_on_each_frame(foreign):
+    from tests.test_gpu_peer import stream
+
+    data = summary()
+    raw = stream(data["model"], "metadata")
+    events = [decode(line[6:]) for line in raw.splitlines() if line.startswith(b"data: ")]
+    response = events[-1]["response"]
+    item = response["output"][0]
+    events[1:1] = [
+        {"type": kind, "response": events[0]["response"]}
+        for kind in ("response.queued", "response.in_progress")
+    ]
+    events[-1:-1] = [
+        {
+            "type": "response.output_item.added",
+            "item": item | {"status": "in_progress", "content": []},
+        },
+        {
+            "type": "response.output_text.delta",
+            "item_id": item["id"],
+            "delta": item["content"][0]["text"],
+        },
+        {"type": "response.output_item.done", "item": item},
+    ]
+
+    def parse(frames):
+        body = "".join("data: " + encode(event) + "\n\n" for event in frames)
+        return gpu_reply.stream(data, body.encode())
+
+    expected = gpu_reply.stream(data, raw)
+    assert parse(events) == expected
+    tagged = [event | {"response_id": response["id"]} for event in events]
+    assert parse(tagged) == expected
+    for i, event in enumerate(tagged):
+        changed = tagged.copy()
+        changed[i] = event | {"response_id": foreign}
+        with pytest.raises(Problem, match=gpu_reply.INVALID):
+            parse(changed)
+
+
 def test_t19_only_numerically_supported_closed_comparisons():
     data = summary()
     answer = {"candidate": "A", "evidence": ["A", "B"], "reason": "lower_peak"}

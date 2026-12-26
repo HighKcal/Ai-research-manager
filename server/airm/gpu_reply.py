@@ -132,16 +132,12 @@ def check_buffering(data: Record):
     )
 
 
-def check_metadata(event: Record, identity: str | None, summary: Record):
+def check_metadata(event: Record, summary: Record):
     """Accept only non-output notices between creation and completion. Keep safety notices intact."""
     common = {"type", "response_id", "sequence_number", "obfuscation"}
     seq = event.get("sequence_number", 0)
     require(
-        identity
-        and event.get("response_id", identity) == identity
-        and type(seq) is int
-        and seq >= 0
-        and isinstance(event.get("obfuscation", ""), str),
+        type(seq) is int and seq >= 0 and isinstance(event.get("obfuscation", ""), str),
         INVALID,
     )
     if event["type"] == "codex.rate_limits":
@@ -297,7 +293,7 @@ def stream(summary: Record, raw: bytes) -> Record:
         kind = event["type"]
         check_route(event, summary["model"])
         if kind in NOTIFICATIONS:
-            check_metadata(event, identity, summary)
+            check_metadata(event, summary)
         elif kind in (
             "response.created",
             "response.in_progress",
@@ -331,7 +327,9 @@ def stream(summary: Record, raw: bytes) -> Record:
             ("response.output_item.", "response.output_text.", "response.content_part.")
         ):
             reply.feed(event)
-        require(identity, INVALID)
+        # Item IDs can repeat across responses. An explicit parent must
+        # match even when the streamed text is identical to the final answer.
+        require(identity and event.get("response_id", identity) == identity, INVALID)
     require(name is None and result, INVALID)
     assert result
     return result
