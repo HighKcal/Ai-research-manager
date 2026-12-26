@@ -178,6 +178,11 @@ def test_t19_pre_lite_consent_is_read_only_after_upgrade(lab, monkeypatch, befor
     [
         ("ok", "verified", 2),
         ("bootstrap", "verified", 2),
+        ("delayed_start", "verified", 2),
+        ("duplicate_start", "invalid", 1),
+        ("wrong_folder", "invalid", 1),
+        ("wrong_thread", "invalid", 1),
+        ("missing_start", "invalid", 1),
         ("unexpected_path", "unknown", 1),
         ("account_upstream", "unknown", 1),
         ("account_refused", "unknown", 1),
@@ -235,7 +240,7 @@ def test_t19_static_summary_over_real_local_relay(lab, monkeypatch, case, expect
             assert not feed["more"] and "gpu_http_" not in encode(feed)
             assert client.get(f"/changes?after={feed['next']}")["changes"] == []
         lab.phone.get(c.path + "?mode=gpu_metrics&project_id=" + c.pid, 403)
-    if case in ("ok", "bootstrap"):
+    if expected == "verified":
         assert result["result"]["candidate"] == "B" and len(result["result"]["peer_hash"]) == 64
         assert c.preview()["advice"]["result_hash"] == result["result_hash"]
         body = decode(fake.contacts[-1][1])
@@ -255,6 +260,30 @@ def test_t19_static_summary_over_real_local_relay(lab, monkeypatch, case, expect
     c.check(1)
     c.submit(409)
     assert len(fake.contacts) == n
+
+
+def test_t19_stop_while_waiting_for_thread_never_begins_turn(lab, monkeypatch):
+    c = Comparison(lab, monkeypatch).open()
+    fake = Fake(c, monkeypatch, "delayed_start")
+    c.submit()
+    read = gpu_exchange.Stdio.event
+
+    def stop_before_delivery(peer, seconds=0):
+        frame = read(peer, seconds)
+        if frame and frame.get("method") == "thread/started":
+            assert [method for method, _ in fake.contacts] == ["GET"]
+            fake.stop.set()
+        return frame
+
+    def unexpected_begin(*args):
+        pytest.fail("A stopped comparison must not submit even the local turn")
+
+    monkeypatch.setattr(gpu_exchange.Stdio, "event", stop_before_delivery)
+    monkeypatch.setattr(gpu_exchange.Stdio, "begin", unexpected_begin)
+    row = fake.run(c)
+    assert fake.stop.is_set() and row["state"] == "stale" and "result" not in row
+    assert [method for method, _ in fake.contacts] == ["GET"]
+    c.check(1)
 
 
 @pytest.mark.parametrize("case", ["recover", "stop", "revoked", "source"])

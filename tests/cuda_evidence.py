@@ -19,6 +19,50 @@ SEED = 123
 TRANSFORMER = ("transformer-fixed", "transformer-auto", "transformer-speed")
 
 
+def verify_transformer_choice(attempts: list[Record], speed: bool):
+    """Replay the final choice against the memory available at training admission."""
+    chosen = attempts[-1]["selection"]
+    budget = chosen["budget"]
+    capacity = budget["free_b"] - budget["headroom_b"]
+    if budget["limit_b"] is not None:
+        capacity = min(capacity, budget["limit_b"])
+    require(
+        budget["admitted"]
+        and budget["free_b"] >= budget["minimum_b"]
+        and 0 < capacity == budget["capacity_b"],
+        "trial_transformer",
+    )
+    eligible = []
+    for probe in attempts[:2]:
+        base, measured = probe["selection"], probe["measurement"]
+        # The plan view reports max(process peak, framework reserve) in peak_b.
+        prior = base["prediction"]
+        peak = max(measured["peak_b"], prior.get("max_peak_b") or 0)
+        margin = max(256 * MIB, (peak + 9) // 10, prior.get("positive_error_b") or 0)
+        upper = max(peak, base["floor_b"]) + margin
+        upper = (upper + MIB - 1) // MIB * MIB
+        needed = max(upper, prior.get("observed_lower_b") or 0)
+        if needed <= capacity:
+            prediction = {
+                "probe_id": probe["run_id"],
+                "upper_b": upper,
+                "throughput": measured["throughput"],
+            }
+            eligible.append((needed, base["pair"], prediction))
+    require(eligible, "trial_transformer")
+    if speed:
+        minimum = max(p["throughput"] for _, _, p in eligible) * 0.95
+        eligible = [e for e in eligible if e[2]["throughput"] >= minimum]
+    # Equal memory costs prefer the original 32 × 1 shape.
+    required, pair, prediction = min(eligible, key=lambda e: (e[0], -e[1][0]))
+    require(
+        chosen["required_b"] == required
+        and chosen["pair"] == pair
+        and prediction.items() <= chosen["prediction"].items(),
+        "trial_transformer",
+    )
+
+
 def verify_allocator(lab: Lab, runs: list[Record]):
     first, large, failed, retry = runs
     reports = [r["gpu_summary"]["details"]["report"] for r in runs]
@@ -138,6 +182,8 @@ def verify(lab: Lab, key: str, name: str, cap: int, site: str, uuid: str, *, clo
             transformer_export(folder / "out", report, updates)
             require(
                 tag["adapter"] == "t23-transformer-8-v1"
+                and a["measurement"]["peak_b"] == max(g["run_peak_b"], report["reserved_b"])
+                and a["measurement"]["throughput"] == report["throughput"]
                 and report["samples"] == 32 * updates
                 and report["tokens"] == 32256 * (updates // 4)
                 and report["timed_units"] == report["tokens"] - 12288
@@ -258,21 +304,10 @@ def verify(lab: Lab, key: str, name: str, cap: int, site: str, uuid: str, *, clo
             and a["initial_hash"] == b["initial_hash"] == body["initial_hash"]
             and a["input_hashes"] == b["input_hashes"] == body["input_hashes"][:4]
             and chosen["reason"] == ("throughput" if speed else "headroom")
-            and plan["policy"]["goal"] == ("throughput" if speed else "memory")
-            and chosen["required_b"] <= chosen["budget"]["capacity_b"]
-            and chosen["prediction"]["throughput"]
-            == next(
-                step["measurement"]["throughput"]
-                for step in plan["attempts"][:2]
-                if step["run_id"] == chosen["prediction"]["probe_id"]
-            )
-            and (
-                not speed
-                or chosen["prediction"]["throughput"]
-                >= 0.95 * max(a["throughput"], b["throughput"])
-            ),
+            and plan["policy"]["goal"] == ("throughput" if speed else "memory"),
             "trial_transformer",
         )
+        verify_transformer_choice(plan["attempts"], speed)
     return main["run_id"]
 
 

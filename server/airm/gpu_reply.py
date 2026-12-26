@@ -1,5 +1,6 @@
 """Verify both the bounded Responses stream and the isolated App Server's final message."""
 
+import time
 from collections.abc import Callable
 
 from . import gpu_metrics as metrics
@@ -161,16 +162,27 @@ def notice(method: str, p: Record, thread: str, turn: str | None) -> bool:
 
 
 def before_turn(peer: Stdio, thread: str):
-    """Process queued initialization notices before giving the peer even the local prompt."""
+    """Match one thread/started, which may arrive after the thread/start RPC response."""
+    deadline = time.monotonic() + 2
+    started = False
     for _ in range(256):
-        frame = peer.event()
+        # A partially read notification must also be checked before starting a turn.
+        waiting = not started or bool(peer.frames.buffer)
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, INVALID)
+        frame = peer.event(remaining if waiting else 0)
         if frame is None:
-            require(not peer.frames.buffer, INVALID)
-            return
+            if not waiting and not peer.frames.buffer:
+                return
+            continue
+        method = frame["method"]
         require(
-            "id" not in frame and notice(frame["method"], frame.get("params", {}), thread, None),
+            "id" not in frame and notice(method, frame.get("params", {}), thread, None),
             INVALID,
         )
+        if method == "thread/started":
+            require(not started, INVALID)
+            started = True
     require(False, INVALID)
 
 

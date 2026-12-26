@@ -6,6 +6,7 @@ import os
 import socket
 import ssl
 import sys
+import time
 from pathlib import Path
 
 
@@ -101,7 +102,15 @@ def main():
                 }
             )
         elif method == "thread/start":
-            emit(method="thread/started", params={"thread": thread})
+            if case not in ("delayed_start", "missing_start"):
+                reported = thread
+                if case == "wrong_thread":
+                    reported = thread | {"id": "other"}
+                if case == "wrong_folder":
+                    reported = thread | {"cwd": "/other"}
+                emit(method="thread/started", params={"thread": reported})
+            if case == "duplicate_start":
+                emit(method="thread/started", params={"thread": thread})
             if case == "early_notice":
                 emit(method="account/updated", params={})
             answer(
@@ -113,6 +122,9 @@ def main():
                 approvalsReviewer="user",
                 sandbox={"type": "readOnly", "networkAccess": False},
             )
+            if case == "delayed_start":
+                time.sleep(0.08)
+                emit(method="thread/started", params={"thread": thread})
         elif method == "turn/start":
             text = req["params"]["input"][0]["text"]
             turn = {"id": "test-turn", "status": "inProgress"}
