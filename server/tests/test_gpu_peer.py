@@ -82,6 +82,23 @@ def stream(model: str, case: str) -> bytes:
                 "item": {"type": "function_call", "name": "apply_patch"},
             },
         )
+    if case in ("moderation", "moderation_control"):
+        check = {
+            "flagged": False,
+            "presentation": {"text": "private-moderation"},
+            "details": [{"type": 1}],
+        }
+        if case == "moderation_control":
+            check["details"] = [{"item": {"type": "function_call"}}]
+        parts.insert(
+            1,
+            {
+                "type": "response.metadata",
+                "sequence_number": 1,
+                "response_id": "r",
+                "metadata": {"openai_chatgpt_moderation_metadata": {"checks": [check]}},
+            },
+        )
     if case == "short":
         parts.pop()
     return b"".join(
@@ -281,6 +298,8 @@ def test_t19_old_consent_is_read_only_after_upgrade(lab, monkeypatch, before, le
         ("account_upstream", "unknown", 1),
         ("account_refused", "unknown", 1),
         ("model_refused", "unknown", 2),
+        ("moderation", "verified", 2),
+        ("moderation_control", "invalid", 2),
         ("model_upstream", "unknown", 2),
         ("account_limit", "limited", 1),
         ("model_limit", "limited", 2),
@@ -345,6 +364,8 @@ def test_t19_static_summary_over_real_local_relay(lab, monkeypatch, case, expect
         assert [item["role"] for item in body["input"]] == ["developer", "user"]
         assert all(item["type"] == "message" for item in body["input"])
         with c.store.tx(True) as db:
+            if case == "moderation":
+                assert "private-moderation" not in encode(gpu_consult.get(db, c.key))
             db.execute("SAVEPOINT before_damage")
             db.execute("DELETE FROM changes WHERE kind='gpu_metrics_model.changed'")
             with pytest.raises(Problem):

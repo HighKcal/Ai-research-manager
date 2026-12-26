@@ -121,6 +121,53 @@ def check_limits(event: Record, plan_type: str):
         )
 
 
+# The installed App Server carries moderation as a JSON value, without
+# requiring a particular UI presentation. The relay passes that value through
+# unchanged. It must never become a second reply, a tool or a routing decision.
+_RESERVED_KEYS = {
+    "command",
+    "delta",
+    "functioncall",
+    "headers",
+    "instructions",
+    "item",
+    "model",
+    "output",
+    "outputtext",
+    "response",
+    "responseid",
+    "retrymodel",
+    "safetybuffering",
+    "servicetier",
+    "tool",
+    "toolcalls",
+    "toolchoice",
+    "tools",
+}
+
+
+def check_moderation(value: object, depth: int = 0) -> None:
+    # The entire stream is byte-limited by the relay. Bound nested work as well.
+    require(depth <= 16, INVALID)
+    if isinstance(value, list):
+        for element in value:
+            check_moderation(element, depth + 1)
+    elif isinstance(value, dict):
+        require(not {"candidate", "reason", "evidence"} <= value.keys(), INVALID)
+        for key, child in value.items():
+            field = key.lower().replace("-", "").replace("_", "")
+            require(field not in _RESERVED_KEYS, INVALID)
+            if field == "type" and isinstance(child, str):
+                require(
+                    child not in ("message", "reasoning", "output_text")
+                    and not child.startswith(
+                        ("response.", "codex.", "function_", "tool_", "custom_tool_")
+                    ),
+                    INVALID,
+                )
+            check_moderation(child, depth + 1)
+
+
 def check_buffering(data: Record):
     require(
         data.keys() <= {"type", "use_cases", "reasons", "retry_model"}
@@ -163,16 +210,13 @@ def check_metadata(event: Record, summary: Record):
     elif data.get("type") == "safety_buffering_released":
         require(len(data) == 1, INVALID)
     else:
-        moderation = data.get("openai_chatgpt_moderation_metadata", {})
         require(
             data.keys()
             <= {"openai_verification_recommendation", "openai_chatgpt_moderation_metadata"}
-            and text_list(data.get("openai_verification_recommendation", []))
-            and isinstance(moderation, dict)
-            and moderation.keys() <= {"presentation"}
-            and isinstance(moderation.get("presentation", ""), str),
+            and text_list(data.get("openai_verification_recommendation", [])),
             INVALID,
         )
+        check_moderation(data.get("openai_chatgpt_moderation_metadata"))
 
 
 class StreamedMessage:
