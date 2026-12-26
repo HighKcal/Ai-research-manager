@@ -1,7 +1,7 @@
-"""Local, single-use advice through the existing conversation and task routes.
+"""Single-use, non-executable GPU advice through conversations and tasks.
 
-A GPU conversation never opens an actor, copies a worktree or accepts instructions.
-Only an explicit task consumes the reserved mock request. A lost response is read back.
+Simulation stays local. Only a separate admin task may request the closed
+comparison via the authorized worker. A lost result is read back, never retried.
 """
 
 import time
@@ -11,6 +11,7 @@ from pydantic import Field
 from starlette.background import BackgroundTask
 
 from . import gpu_advice as advice
+from . import gpu_metrics as metrics
 from . import gpu_profile, gpu_profiles, jobs
 from .access import Api, Id, Write, check_session
 from .catalog import Input, project
@@ -51,12 +52,22 @@ class Open(Write):
     limits: Limits
 
 
-class Task(Write):
-    mode: Literal["gpu_simulation"]
+class BaseTask(Write):
     project_id: Id
     epoch: Id
     input_hash: Hash
     consent_hash: Hash
+
+
+class Task(BaseTask):
+    mode: Literal["gpu_simulation"]
+
+
+class MetricsTask(BaseTask):
+    mode: Literal["gpu_metrics"]
+    agree_account_check: bool
+    agree_model: bool
+    agree_existing_plan: bool
 
 
 def bound(row: Record) -> Record:
@@ -66,7 +77,7 @@ def bound(row: Record) -> Record:
 def consent(row: Record) -> str:
     return fingerprint(
         [
-            LIMITS,
+            metrics.LIMITS if metrics.external(row) else LIMITS,
             {
                 k: row[k]
                 for k in (
@@ -102,17 +113,20 @@ def last_event(r: Record) -> int:
 
 
 def valid_time(r: Record, stamp: int) -> bool:
+    deadline = r["expires_at"]
+    if metrics.external(r):
+        deadline = min(deadline, r["summary"]["permit_expires_at"])
     return (
         r["boot"] == boot_id()
-        and last_event(r) <= stamp < r["expires_at"]
-        and 0 <= time.monotonic_ns() - r["created_ns"] < LIMITS["valid_for_s"] * 10**9
+        and last_event(r) <= stamp < deadline
+        and 0 <= time.monotonic_ns() - r["created_ns"] < (deadline - r["created_at"]) * 10**6
     )
 
 
 def current(db: DB, r: Record) -> Record:
     p = project(db, r["project_id"], inspect=False)
     require(
-        p["spec"]["simulation"]
+        (metrics.external(r) or p["spec"]["simulation"])
         and p["version"] == r["project_version"]
         and p["scope_hash"] == r["scope_hash"],
         STALE,
@@ -139,7 +153,9 @@ def decision(db: DB, r: Record) -> tuple[str, int]:
         try:
             actor = check_session(db, r["session_id"], True)
             require(
-                r["device_id"] == actor["device_id"] and control(db)["boot"] == r["boot"],
+                r["device_id"] == actor["device_id"]
+                and control(db)["boot"] == r["boot"]
+                and (not metrics.external(r) or actor["role"] == "admin"),
                 STALE,
                 409,
             )
@@ -160,6 +176,8 @@ def check_input(r: Record) -> bytes:
     require(
         fingerprint(data) == r["input_hash"] and consent(r) == r["consent_hash"], INTEGRITY, 409
     )
+    if metrics.external(r):
+        return metrics.wire(data)
     wire = encode(data).encode()
     data = advice.checked_input(wire)
     require(data["revision_id"] == r["revision_id"], INTEGRITY, 409)
@@ -168,7 +186,10 @@ def check_input(r: Record) -> bytes:
 
 def verified(r: Record) -> Record:
     check_input(r)
-    result = advice.validate(r["summary"], encode(r["result"]).encode())
+    if metrics.external(r):
+        result = metrics.checked_result(r["summary"], r["result"])
+    else:
+        result = advice.validate(r["summary"], encode(r["result"]).encode())
     require(
         r["state"] == "verified" and r["result_hash"] == fingerprint([bound(r), result]),
         INTEGRITY,
@@ -183,6 +204,7 @@ def snapshot(r: Record, state: str, version: int) -> Record:
         | {k: r[k] for k in ("project_id", "created_at", "expires_at", "consent_hash")}
         | {
             "kind": "gpu_advice",
+            **({"gpu_metrics": metrics.binding(r)} if metrics.external(r) else {}),
             "version": version,
             "state": state,
             "requests_left": int(state == "ready"),
@@ -205,7 +227,7 @@ def check_record(db: DB, r: Record, *, archive: bool = False) -> Record | None:
         pid = r["project_id"]
         p = project(db, pid, history=True, inspect=False)
         require(
-            p["spec"]["simulation"]
+            (metrics.external(r) or p["spec"]["simulation"])
             and p["scope_hash"] == r["scope_hash"]
             and r["project_version"] <= p["version"]
             and db.execute(
@@ -235,11 +257,14 @@ def check_record(db: DB, r: Record, *, archive: bool = False) -> Record | None:
                 pid,
                 r["revision_id"],
             )
-        require(
-            advice.previous(source_observation(db, key)) == r["summary"]["observation"],
-            INTEGRITY,
-            409,
-        )
+        if metrics.external(r):
+            metrics.check_source(db, r)
+        else:
+            require(
+                advice.previous(source_observation(db, key)) == r["summary"]["observation"],
+                INTEGRITY,
+                409,
+            )
         state = r["state"]
         require(
             (control(db)["host"] != "archive" or state not in ("ready", "requested"))
@@ -353,7 +378,7 @@ def check_links(db: DB, *, scope: tuple[str, str] | None = None, op_id: str | No
         where = " AND o.op_id=?"
     rows = db.execute(
         "SELECT a.conversation_id,a.epoch,a.thread_id,a.task_id,a.turn_id,a.item_id,a.input_hash,"
-        "a.created_at,a.expires_at,a.project_id,a.consent_hash,a.device_id,a.state,"
+        "a.created_at,a.expires_at,a.project_id,a.consent_hash,a.device_id,a.state,a.summary_json,"
         "o.project_id AS pid,o.device_id AS owner_device,o.result_json AS receipt_json,o.state AS recorded "
         "FROM operations o LEFT JOIN gpu_advice a ON a.conversation_id=json_extract(o.result_json,'$.conversation_id') "
         "WHERE json_extract(o.result_json,'$.kind')='gpu_advice'" + where,
@@ -417,21 +442,26 @@ def public(db: DB, r: Record, a: Record) -> Record:
         info.update(result=result, result_hash=r["result_hash"])
     return info | {
         "summary": r["summary"],
-        "limits": LIMITS,
+        "limits": metrics.LIMITS if metrics.external(r) else LIMITS,
         "source_run_id": r["source_run_id"],
-        "bytes": len(encode(r["summary"]).encode()),
+        "bytes": len(check_input(r)),
+        **(
+            {"wire": metrics.wire(r["summary"]).decode(), "contacts": metrics.stages(db, r)}
+            if metrics.external(r)
+            else {}
+        ),
         "requested_at": r["requested_at"],
     }
 
 
-def detail(api: Api, key: str, pid: str | None):
+def detail(api: Api, key: str, pid: str | None, *, external: bool = False):
     def read(db: DB, a: Record):
         row = get(db, key)
-        require(pid == row["project_id"], "not_found", 404)
+        require(pid == row["project_id"] and external == metrics.external(row), "not_found", 404)
         project(db, row["project_id"])
         return public(db, row, a)
 
-    return api.read(read)
+    return api.read(read, admin=external)
 
 
 def latest(db: DB, pid: str, rid: str) -> str | None:
@@ -515,6 +545,7 @@ def reference(db: DB, view: Record, profile_id: str, result_hash: str) -> Record
 
 
 def evidence(db: DB, r: Record, basis: Record, profile_id: str) -> Record:
+    require(not metrics.external(r), STALE, 409)
     result = check_record(db, r)
     require(
         result
@@ -582,6 +613,126 @@ def check_reference(db: DB, record: Record, basis: Record, *, receipt: Record | 
     )
 
 
+def metrics_preview(key: str, api: Api):
+    from . import gpu_exchange, gpu_plans
+
+    def view(db: DB, a: Record):
+        plan = gpu_plans.get(db, key)
+        pid, rid = plan["project_id"], plan["revision_id"]
+        p = project(db, pid)
+        data = metrics.source(db, plan)
+        info: Record = {
+            "gpu_plan_id": key,
+            "project_id": pid,
+            "revision_id": rid,
+            "limits": metrics.LIMITS,
+            "candidates": data["candidates"],
+            "scope_hash": p["scope_hash"],
+            "project_version": p["version"],
+        }
+        if spent := metrics.prior(db, pid, key):
+            return info | {"advice": public(db, spent, a), "reason": "gpu_advice_spent"}
+        try:
+            require(latest(db, pid, rid) == metrics.final_run(db, plan), STALE, 409)
+            gpu_profiles.active(db, p, rid, plan["profile_id"])
+            summary = gpu_exchange.proposal(db, api.store, plan, data)
+        except Problem as exc:
+            return info | {"reason": exc.code}
+        sig = fingerprint(summary)
+        existing = find(db, pid, sig, a)
+        return info | {
+            "input_hash": sig,
+            "summary": summary,
+            "wire": metrics.wire(summary).decode(),
+            "advice": public(db, existing, a) if existing else None,
+            "reason": None,
+        }
+
+    return api.read(view, admin=True)
+
+
+def open_metrics(key: str, body: metrics.Open, api: Api):
+    from . import gpu_exchange, gpu_plans
+
+    def commit(db: DB, a: Record):
+        p = project(db, key)
+        expect(p, body.version)
+        plan = gpu_plans.get(db, body.gpu_plan_id)
+        require(
+            plan["project_id"] == key and body.scope_hash == p["scope_hash"] == plan["scope_hash"],
+            STALE,
+            409,
+        )
+        rid = plan["revision_id"]
+        profile = plan["profile_id"]
+        gpu_profiles.active(db, p, rid, profile)
+        summary = gpu_exchange.proposal(db, api.store, plan, metrics.source(db, plan))
+        source_id = metrics.final_run(db, plan)
+        require(
+            source_id == latest(db, key, rid) and fingerprint(summary) == body.input_hash,
+            STALE,
+            409,
+        )
+        require(not metrics.prior(db, key, body.gpu_plan_id), "gpu_advice_spent", 409)
+        if existing := find(db, key, body.input_hash, a):
+            check_record(db, existing)
+            require(
+                existing["state"] == "ready" and existing["project_version"] == body.version,
+                STALE,
+                409,
+            )
+            return receipt(db, existing, a)
+        return register(db, key, body, a, rid, profile, source_id, summary)
+
+    return api.write(body, commit, status=201, admin=True)
+
+
+def register(
+    db: DB,
+    key: str,
+    body: Open | metrics.Open,
+    a: Record,
+    rid: str,
+    profile_id: str | None,
+    source: str | None,
+    summary: Record,
+):
+    stamp = now()
+    r = {
+        "conversation_id": uid(),
+        "project_id": key,
+        "project_version": body.version,
+        "revision_id": rid,
+        "profile_id": profile_id,
+        "scope_hash": body.scope_hash,
+        "device_id": a["device_id"],
+        "session_id": a["session_id"],
+        "epoch": uid(),
+        "thread_id": uid(),
+        "open_op": body.op_id,
+        "boot": boot_id(),
+        "created_at": stamp,
+        "created_ns": time.monotonic_ns(),
+        "expires_at": stamp + LIMITS["valid_for_s"] * 1000,
+        "input_hash": body.input_hash,
+        "source_run_id": source,
+        "summary_json": encode(summary),
+        "state": "ready",
+    }
+    r["consent_hash"] = consent(r | {"summary": summary})
+    row = one(
+        db,
+        "INSERT INTO gpu_advice("
+        + ",".join(r)
+        + ") VALUES("
+        + ",".join("?" for _ in r)
+        + ") RETURNING *",
+        *r.values(),
+    )
+    event(db, "gpu_advice", row["conversation_id"], 1, key)
+    return snapshot(row, "ready", 1)
+
+
 def create(key: str, body: Open, api: Api):
     view: Record = {}
 
@@ -621,40 +772,7 @@ def create(key: str, body: Open, api: Api):
             require(existing["task_id"] or info["state"] == "ready", STALE, 409)
             return info
         require(source == body.source_run_id, STALE, 409)
-        stamp = now()
-        r = {
-            "conversation_id": uid(),
-            "project_id": key,
-            "project_version": body.version,
-            "revision_id": rid,
-            "profile_id": body.profile_id,
-            "scope_hash": body.scope_hash,
-            "device_id": a["device_id"],
-            "session_id": a["session_id"],
-            "epoch": uid(),
-            "thread_id": uid(),
-            "open_op": body.op_id,
-            "boot": boot_id(),
-            "created_at": stamp,
-            "created_ns": time.monotonic_ns(),
-            "expires_at": stamp + LIMITS["valid_for_s"] * 1000,
-            "input_hash": body.input_hash,
-            "source_run_id": source,
-            "summary_json": encode(summary),
-            "state": "ready",
-        }
-        r["consent_hash"] = consent(r)
-        row = one(
-            db,
-            "INSERT INTO gpu_advice("
-            + ",".join(r)
-            + ") VALUES("
-            + ",".join("?" for _ in r)
-            + ") RETURNING *",
-            *r.values(),
-        )
-        event(db, "gpu_advice", row["conversation_id"], 1, key)
-        return snapshot(row, "ready", 1)
+        return register(db, key, body, a, rid, body.profile_id, source, summary)
 
     return api.write(body, commit, status=201, prepare=prepare)
 
@@ -665,13 +783,21 @@ def provision(db: DB, r: Record):
     return p, gpu_profiles.revision(db, p, r["revision_id"])
 
 
-def submit(key: str, body: Task, api: Api):
+def submit(key: str, body: Task | MetricsTask, api: Api):
     ticket: Record = {}
+    external = isinstance(body, MetricsTask)
+    if isinstance(body, MetricsTask):
+        require(
+            body.agree_account_check and body.agree_model and body.agree_existing_plan,
+            "gpu_metrics_consent",
+            403,
+        )
 
     def check(db: DB, a: Record):
         r = get(db, key)
         require(
             r["project_id"] == body.project_id
+            and metrics.external(r) == external
             and r["session_id"] == a["session_id"]
             and r["device_id"] == a["device_id"],
             "not_found",
@@ -699,6 +825,15 @@ def submit(key: str, body: Task, api: Api):
     def commit(db: DB, a: Record):
         r = check(db, a)
         check_record(db, r)
+        if external:
+            from . import gpu_exchange
+
+            require(
+                not metrics.prior(db, body.project_id, r["summary"]["gpu_plan_id"]),
+                "gpu_advice_spent",
+                409,
+            )
+            gpu_exchange.authorized(db, api.store, r)
         require(
             not db.execute(
                 "SELECT 1 FROM gpu_advice WHERE project_id=? AND input_hash=? AND task_id IS NOT NULL",
@@ -734,9 +869,9 @@ def submit(key: str, body: Task, api: Api):
         event(db, "gpu_advice", key, row["version"], body.project_id)
         return snapshot(row, "requested", 2)
 
-    result = api.write(body, commit, status=202, prepare=prepare)
+    result = api.write(body, commit, status=202, prepare=prepare, admin=external)
     # Only the winning commit sets ticket. Neither polling nor receipt replay enqueues work.
-    if ticket:
+    if ticket and not external:
         result.background = BackgroundTask(deliver, api.store, ticket)
     return result
 
@@ -751,6 +886,10 @@ def finish(db: DB, row: Record, state: str, answer: Record | None = None):
         state = action
         out = seal = None
     require(state in ("verified", "invalid", "limited", "unknown", "stale"), STALE, 409)
+    if metrics.external(row):
+        last = metrics.last_contact(db, row)
+        if last > stamp:
+            state, out, seal, stamp = "unknown", None, None, last
     saved = one(
         db,
         "UPDATE gpu_advice SET version=version+1,state=?,result_json=?,result_hash=?,"
@@ -771,7 +910,12 @@ def settle(store: Store, ticket: Record, raw: bytes | None, state: str = "unknow
     """Match the conversation, epoch and all remote IDs before committing one reply."""
     with store.tx(True) as db:
         row = get(db, ticket["conversation_id"])
-        if bound(row) != ticket or row["state"] != "requested" or row["attempted_at"] is None:
+        if (
+            metrics.external(row)
+            or bound(row) != ticket
+            or row["state"] != "requested"
+            or row["attempted_at"] is None
+        ):
             return
         answer = None
         if raw is not None:
@@ -785,7 +929,12 @@ def settle(store: Store, ticket: Record, raw: bytes | None, state: str = "unknow
 
 
 def pending(row: Record, ticket: Record) -> bool:
-    return bound(row) == ticket and row["state"] == "requested" and row["attempted_at"] is None
+    return (
+        not metrics.external(row)
+        and bound(row) == ticket
+        and row["state"] == "requested"
+        and row["attempted_at"] is None
+    )
 
 
 def request_summary(wire: bytes) -> bytes:

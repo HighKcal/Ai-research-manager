@@ -654,6 +654,11 @@ def display(db: DB, plan: Record, *, full: bool = False) -> Record:
     return data
 
 
+@router.get("/gpu-plans/{key}/advice")
+def advice_preview(key: str, api: Api):
+    return gpu_consult.metrics_preview(key, api)
+
+
 @router.get("/gpu-plans/{key}")
 def single(key: str, api: Api):
     def view(db: DB, a: Record):

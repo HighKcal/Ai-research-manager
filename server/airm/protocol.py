@@ -74,6 +74,7 @@ class Scope:
     instructions: tuple[str, ...] = ()
     provider: str = "openai"
     workspace_id: str | None = None
+    plan_type: str | None = None
 
 
 def managed_requirements(result: object) -> bool:
@@ -177,7 +178,8 @@ class Stdio:
             and scope.user
             and (scope.workspace or (scope.workspace is None and scope.workspace_id))
             and account.get("type") == "chatgpt"
-            and account.get("workspaceName") == scope.workspace,
+            and account.get("workspaceName") == scope.workspace
+            and (scope.plan_type is None or account.get("planType") == scope.plan_type),
             "account_mismatch",
         )
         if initial and scope.workspace_id:

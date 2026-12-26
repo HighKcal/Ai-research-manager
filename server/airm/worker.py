@@ -8,6 +8,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 
+from . import gpu_exchange
 from .actor import Actor
 from .codex_isolation import authorize
 from .common import Problem
@@ -88,6 +89,8 @@ def run(
             grant_pair(store, cuda_batch)
         actor = Actor(store, live=active)
         actor.recover()
+        gpu_exchange.recover(store)
+        advice = None
         # A stale record after SIGKILL is insufficient. The referenced descriptor
         # must still be open on this very inode. No persistent heartbeat required.
         jobs = None
@@ -104,6 +107,11 @@ def run(
             os.ftruncate(lock, 0)
             mode = " " + active.permit.key if active else ""
             os.write(lock, f"{os.getpid()} {lock}{mode}\n".encode())
+            if active and not active.permit.trial:
+                advice = threading.Thread(
+                    target=gpu_exchange.process, args=(active, stopped), name="gpu-advice"
+                )
+                advice.start()
             while not stopped.is_set():
                 if (jobs and not jobs.is_alive()) or (service and not service.is_alive()):
                     raise Problem(503, "queue_stopped")
@@ -117,5 +125,7 @@ def run(
             stopped.set()
             if jobs and jobs.ident is not None:
                 jobs.join()
+            if advice and advice.ident is not None:
+                advice.join()
             if actor.peer:
                 actor.block("worker_stopped")

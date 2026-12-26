@@ -155,12 +155,22 @@ def validate(payload: bytes, model: str):
             )
 
 
+@dataclass(frozen=True)
+class Projection:
+    """A narrower request and bounded, verified event stream for an advice-only peer."""
+
+    request: Callable[[bytes], bytes]
+    check_stream: Callable[[bytes], None]
+    before_contact: Callable[[bool], None]
+
+
 @dataclass
 class Routing:
     check: Callable[[str], object]
     reserve: Callable[[], None]
     cached: bytes | None = None
     attempted: bool = False
+    projection: Projection | None = None
 
 
 def handler(grant: Record, reserve: Reserve, connect: Open, routing: Routing | None):
@@ -226,6 +236,9 @@ def handler(grant: Record, reserve: Reserve, connect: Open, routing: Routing | N
                     try:
                         client.timeout = 12
                         require(not relay.stopping.is_set(), "relay_closed", 403)
+                        if routing.projection:
+                            routing.check(auth)
+                            routing.projection.before_contact(False)
                         client.request(
                             "GET",
                             ACCOUNT_ROUTE,
@@ -303,6 +316,12 @@ def handler(grant: Record, reserve: Reserve, connect: Open, routing: Routing | N
                 data = limit_offers(data)
                 require(len(data) <= LIMIT, "model_size")
                 validate(data, grant["model"])
+                projection = routing.projection if routing else None
+                if projection:
+                    require(grant.get("trial") is False and not relay.failure, "model_scope", 403)
+                    data = projection.request(data)
+                    require(0 < len(data) <= 16384, "model_size")
+                    validate(data, grant["model"])
                 outgoing = {
                     "Authorization": auth,
                     "ChatGPT-Account-Id": grant["workspace_id"],
@@ -316,6 +335,9 @@ def handler(grant: Record, reserve: Reserve, connect: Open, routing: Routing | N
                 client = connect()
                 try:
                     require(not relay.stopping.is_set(), "relay_closed", 403)
+                    if routing and projection:
+                        routing.check(auth)
+                        projection.before_contact(True)
                     client.request("POST", ROUTE, body=data, headers=outgoing)
                     relay.stream = getattr(client, "sock", None)
                     require(not relay.stopping.is_set(), "relay_closed", 403)
@@ -332,11 +354,24 @@ def handler(grant: Record, reserve: Reserve, connect: Open, routing: Routing | N
                         )
                         self.send_error(reply.status if reply.status in (401, 403, 429) else 502)
                         return
+                    # A tool call must never reach the advice-only CLI, even as a delta.
+                    filtered = None
+                    if projection:
+                        filtered = reply.read(256 * 1024 + 1)
+                        require(
+                            0 < len(filtered) <= 256 * 1024 and not relay.stopping.is_set(),
+                            "model_overflow",
+                            403,
+                        )
+                        projection.check_stream(filtered)
                     response_started = True
                     self.send_response_only(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Connection", "close")
                     self.end_headers()
+                    if filtered is not None:
+                        self.wfile.write(filtered)
+                        return
                     total = 0
                     end = time.monotonic() + 180
                     while chunk := reply.read1(65536):

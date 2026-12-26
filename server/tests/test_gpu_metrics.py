@@ -24,6 +24,7 @@ def summary():
         "gpt-test",
         "f" * 64,
         10000,
+        "plus",
     )
 
 
