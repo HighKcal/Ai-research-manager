@@ -1,4 +1,4 @@
-"""Compare two prepared GPU copies using fresh simulated histories. Run explicitly."""
+"""Compare fresh GPU histories from schema 015 with a 015 or 016 copy. Run explicitly."""
 
 import json
 import os
@@ -13,14 +13,22 @@ from pathlib import Path
 import pytest
 
 
-def inventory(root: Path, *, backup: bool = False):
+def inventory(root: Path, *, backup: bool = False, schema: int = 15):
     from airm.common import digest, fingerprint
 
     db = root / "airm.sqlite3"
     wal = root / "airm.sqlite3-wal"
     assert not wal.exists() or wal.stat().st_size == 0
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as con:
-        assert con.execute("PRAGMA user_version").fetchone() == (15,)
+        assert con.execute("PRAGMA user_version").fetchone() == (schema,)
+        if schema == 16:
+            from airm.archive import REMOTE_CREDENTIALS
+
+            names = con.execute("SELECT name FROM sqlite_schema WHERE type='table'")
+            remote = {*REMOTE_CREDENTIALS, "remote_receipts"}
+            assert {name for (name,) in names if name.startswith("remote_")} == remote
+            for name in remote:
+                assert not con.execute("SELECT 1 FROM " + name).fetchone()
         assert con.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert not con.execute("PRAGMA foreign_key_check").fetchall()
         assert con.execute("SELECT run_id FROM slot").fetchone() == (None,)
@@ -156,19 +164,36 @@ def compare():
     from manual_gpu_migration import command
 
     from airm.api import Boundary, build
-    from airm.db import Store
+    from airm.db import MIGRATIONS, Store
     from tests.support import ORIGIN, Client
 
     path, key, pc, phone, expected, original, receipt = json.load(sys.stdin)
     store = Store(Path(path) / "copy")
     assert inventory(store.root) == tuple(original)
     assert command(store, "verify-backup", Path(path) / "prior") == receipt
+    schema = len(MIGRATIONS)
+    assert receipt["schema"] == 15 and schema in (15, 16)
+    if schema == 16:
+        # The previous archive is not permission to upgrade a live home in place.
+        command(store, "migrate", failure="provide_backup_destination")
+        assert inventory(store.root) == tuple(original)
+        prior = Path(path) / "before-016"
+        assert command(store, "migrate", "--backup-to", prior) == {
+            "schema": schema,
+            "backup": receipt,
+        }
+        assert command(store, "verify-backup", prior) == receipt
+        assert inventory(prior, backup=True) == tuple(original)
+        assert command(store, "migrate") == {"schema": schema}
+        assert inventory(store.root, schema=schema) == tuple(original)
     for secret in (pc, phone):
         assert view(Client(build(Boundary(store, ORIGIN)), secret), key) == expected
     archive = Path(path) / "current"
-    assert command(store, "backup", archive) == receipt
-    assert command(store, "verify-backup", archive) == receipt
-    assert inventory(store.root) == inventory(archive, backup=True) == tuple(original)
+    current = {**receipt, "schema": schema}
+    assert command(store, "backup", archive) == current
+    assert command(store, "verify-backup", archive) == current
+    assert inventory(store.root, schema=schema) == tuple(original)
+    assert inventory(archive, backup=True, schema=schema) == tuple(original)
 
 
 if __name__ == "__main__":

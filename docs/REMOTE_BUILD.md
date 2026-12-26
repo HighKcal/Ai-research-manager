@@ -83,7 +83,7 @@ export AIRM_CHECK="$(mktemp -d /tmp/airm.XXXXXXXX)"
 
 ### GPU 담당자 변경과 함께 검사할 때
 
-원격 전용 사본에서는 `tests/test_remote_plans.py`가 GPU 프로필이 남은 DB를 읽되 GPU 검사 코드가 없을 때 모바일 제출을 거절하는지 확인한다. GPU 실행 허용은 이 경로에서 만들지 않는다. 별도의 통합 사본에 GPU의 `test_gpu_transformer.py`가 있으면 아래 검사도 실행한다. 실제 GPU·작업자 대신 해당 프로젝트의 합성 등록과 모의 장치 상태를 사용한다.
+[원격 실험 검사](../server/tests/test_remote_plans.py)는 등록한 조건과 범위에 맞는지 확인한다. [통합 검사](../server/tests/manual_remote_gpu.py)에서는 PC 전용 Transformer 학습·사전 시험을 원격에서 요청했을 때 확인 절차가 시작되지 않는지 대조한다. 정상 응답·모델 거절·응답 유실 때마다 원격에 실험·대화 권한이 있는 경우와 읽기만 가능한 경우를 나눠, 상담과 자동 실행이 받은함·프로젝트·상세·처리 내역에 나타나지 않는지 확인한다. 기기별 철회·전체 철회·원격 차단·프로젝트 권한 변경 때 이미 예약한 GPU 실행의 시작권을 확인한다. 백업에서는 원격 인증 정보와 자동 실행 허용이 사라지고 원본에만 남는지 대조한다. GPU·계정·모델은 모의로 동작한다. 통합본을 설치한 뒤 저장소 루트에서 실행한다.
 
 ```sh
 (cd server && uv run --locked pytest -p no:cacheprovider tests/manual_remote_gpu.py tests/test_remote_plans.py tests/test_gpu_transformer.py -q)
@@ -172,7 +172,7 @@ export AIRM_PREVIEW="$(mktemp -d /tmp/airm-preview.XXXXXXXX)/demo"
 
 ### 빌드와 무결성
 
-이 브랜치의 검증된 소스 사본에서 위의 PC 웹과 Noise를 먼저 빌드한다. 잠금 파일로 `uv sync`를 끝낸 같은 사용자의 캐시에서 개발 의존성을 제외하고 설치 파일을 만든다. 경로와 SHA-256을 대조한 파일만 연다. ZIP 내부 목록은 손상 검사용이고 별도 경로에서 확인한 발행자 검증을 대체하지 못한다.
+검증된 통합 소스에서 위의 PC 웹과 Noise를 먼저 빌드한다. 잠금 파일로 `uv sync`를 끝낸 같은 사용자의 캐시에서 개발 의존성을 제외하고 설치 파일을 만든다. 경로와 SHA-256을 대조한 파일만 연다. ZIP 내부 목록은 손상 검사용이고 별도 경로에서 확인한 발행자 검증을 대체하지 못한다.
 
 ```sh
 export AIRM_PACKAGE="$(mktemp -d /tmp/airm-package.XXXXXXXX)/AIRM-PC.pyz"
@@ -193,6 +193,8 @@ unshare --user --map-root-user --net -- /bin/sh -eu -c '
 ```
 
 기존 설치본에서 교체와 원복까지 검사하려면 마지막 줄 끝에 `--previous "$AIRM_OLD_PACKAGE" "$AIRM_OLD_SHA256"`을 덧붙인다. 이전 파일과 그 파일의 독립적으로 확인한 SHA-256을 사용한다. 두 설치본을 확인한 뒤 임시 PC에 이전 판본을 설치하고 새 판본, 직전 판본, 새 판본 순서로 전환한다. 각 단계에서 같은 관리자 로그인과 정지된 DB 보존을 확인한다.
+
+설치 파일에는 고정된 합성 학습 양식과 검사용 파일이 들어 있다. 학습용 Python 환경이나 드라이버는 별도로 준비한다. [설치본 검사](../server/tests/test_remote_installer.py)는 잘못된 예제에 `training_form`, 예제는 맞지만 학습 환경이 없을 때 `training_not_installed`가 표시되고 두 경우 모두 실행 권한이 생기지 않는지 확인한다. 자신의 프로젝트에는 [일반 연구 설정](../README.md#자신의-모델과-자료-사용하기)을 사용한다.
 
 ### 가상 네트워크 전환과 탭 정지 검사
 
