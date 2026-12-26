@@ -9,7 +9,7 @@ from airm.common import Problem, Record, decode, encode, fingerprint, now, uid
 from tests.test_experiments import props
 from tests.test_gpu_planner import MIB
 from tests.test_gpu_plans import AUTO, decision, draft, enable, example
-from tests.test_gpu_profile import TICK, trace_row
+from tests.test_gpu_profile import TICK, assert_archived_run, prepare_streams, trace_row
 from tests.test_gpu_reports import simulated_report
 from tests.test_training import IDLE
 
@@ -82,6 +82,7 @@ class Rig:
     def payload(self, store, r, properties, folder, actual, trial):
         key = r["run_id"]
         assert key not in self.starts and len(self.services) == 1
+        prepare_streams(folder)
         if self.hook:
             self.hook("before", r, actual)
         with store.tx(True) as db:
@@ -639,7 +640,10 @@ def test_t21_snapshot_records_every_attempt_and_rejects_modified_basis(lab, monk
     assert archive.offline(lab.store, dest)["read_only"]
     with archive.readonly(dest) as db:
         assert len(gpu_plans.attempts(db, rig.key)) == 4
+        saved = [jobs.run_row(db, a["run_id"]) for a in p["attempts"]]
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    for row in saved:
+        assert_archived_run(dest, row)
     with lab.store.tx(True) as db:
         a = p["attempts"][0]
         if item.endswith("_hash"):

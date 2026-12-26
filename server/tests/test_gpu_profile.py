@@ -1,6 +1,8 @@
 """Full-run resource accounting uses synthetic, attributed PID readings only."""
 
-from airm.common import Record, encode
+from pathlib import Path
+
+from airm.common import Record, encode, fingerprint
 from airm.experiments import recent_samples
 from airm.files import root_handle
 from tests.test_training import UUID
@@ -148,6 +150,23 @@ def test_t03_stream_rejects_contamination_without_publishing_a_peak():
     assert summarize(io.BytesIO(), KEY, 1, 6 * TICK, UUID)["quality"] == "missing"
 
 
+def prepare_streams(folder: Path):
+    """Match supervisor.enter before the right to start is consumed."""
+    (folder / "stdout").touch(exist_ok=False)
+    (folder / "stderr").touch(exist_ok=False)
+
+
+def assert_archived_run(backup: Path, row: Record):
+    folder = backup / "runs" / row["run_id"]
+    assert row["consumed_at"] and row["started_at"] and row["ended_at"]
+    assert fingerprint(row["plan"]) == row["plan_hash"]
+    plan = {"run_id": row["run_id"], "plan": row["plan"], "hash": row["plan_hash"]}
+    assert (folder / "plan.json").read_bytes() == encode(plan).encode()
+    assert (folder / "actual.json").read_bytes() == encode(row["actual"]).encode()
+    # A silent payload has two zero-length streams. A missing stream is different.
+    assert (folder / "stdout").read_bytes() == (folder / "stderr").read_bytes() == b""
+
+
 def pending(lab, monkeypatch, *, code=0):
     from airm import devices, occupancy, supervisor, units
     from airm.common import now
@@ -175,6 +194,7 @@ def pending(lab, monkeypatch, *, code=0):
     out = root / "out"
     out.mkdir(parents=True)
     plan = r["plan"]
+    supervisor.save(root, "plan.json", {"run_id": key, "plan": plan, "hash": r["plan_hash"]})
     claim = occupancy.Admission(plan)
     actual = ids | {
         "device": devices.desktop_reading(plan, claim),
@@ -184,6 +204,7 @@ def pending(lab, monkeypatch, *, code=0):
         "environment": plan["environment"],
         "revision": verify_inputs(lab.store, r),
     }
+    prepare_streams(root)
     with lab.store.tx(True) as db:
         accepted = supervisor.consume(db, key, r["token"], prop, actual, claim)
         start: Record = {
@@ -267,6 +288,9 @@ def test_t04_commit_failure_and_recovery_are_atomic(lab, monkeypatch):
         assert len(db.execute("SELECT * FROM run_history WHERE state='succeeded'").fetchall()) == 1
     backup = lab.path / "archive"
     assert archive.offline(lab.store, backup)["read_only"]
+    with archive.readonly(backup) as db:
+        saved = run_row(db, key)
+    assert_archived_run(backup, saved)
     (root / "resources.jsonl").write_bytes(b"{}\n")
     with pytest.raises(Problem, match="archive_content_changed"):
         archive.offline(lab.store, lab.path / "tampered")
