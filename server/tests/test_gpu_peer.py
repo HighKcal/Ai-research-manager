@@ -43,6 +43,27 @@ def stream(model: str, case: str) -> bytes:
     if case == "reply_id":
         complete["response"]["id"] = "other"
     parts = [start, complete]
+    if case in ("metadata", "metadata_tool", "metadata_reroute"):
+        info = {
+            "type": "response.metadata",
+            "response_id": "r",
+            "sequence_number": 1,
+            "headers": {"openai-model": model},
+            "metadata": {"openai_chatgpt_moderation_metadata": {"presentation": "inline"}},
+        }
+        if case == "metadata_tool":
+            info["item"] = {"type": "function_call", "name": "apply_patch"}
+        if case == "metadata_reroute":
+            info["headers"] = {"OPENAI-MODEL": "other"}
+        parts[1:1] = [
+            info,
+            {"type": "codex.response.metadata", "metadata": {}},
+            {
+                "type": "codex.rate_limits",
+                "plan_type": "plus",
+                "rate_limits": {"primary": {"used_percent": 0.0}},
+            },
+        ]
     if case == "tool":
         parts.insert(
             1,
@@ -201,6 +222,9 @@ def test_t19_old_consent_is_read_only_after_upgrade(lab, monkeypatch, before, le
         ("bootstrap", "verified", 2),
         ("delayed_start", "verified", 2),
         ("tier_auto", "verified", 2),
+        ("metadata", "verified", 2),
+        ("metadata_tool", "invalid", 2),
+        ("metadata_reroute", "invalid", 2),
         ("tier_default", "verified", 2),
         ("tier_changed", "invalid", 2),
         ("duplicate_start", "invalid", 1),
