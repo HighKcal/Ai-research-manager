@@ -12,8 +12,11 @@ if TYPE_CHECKING:
 
 NAME = "t23-transformer-8-v1"
 ENTRY_HASH = "675de5088e40415a7065db465c2b558cf4195b9f458f36ae7bdeb220cfe829b3"
-SOURCE_HASH = "06ba68fb2dbc8d12c323df9a02e598f0789dd551e2816c936c3f491defa12bef"
-PROFILE_HASH = "2b7b13a402b8b4f443f5fec8ff2af042d7de39e7b1df67bb2540e6f3a200a714"
+SOURCE_HASH = "10e12c407d5ba0365aaf74074d0f0b303cb97bc3af025a30bc30a1eb61e8f772"
+PROFILE_HASH = "f15629d279049c65e9666ad930c9aa929f0f02047faddfef2da068e53e06719f"
+# Previously sealed plans still bind the exact per-micro transfer implementation.
+LEGACY_SOURCE = "06ba68fb2dbc8d12c323df9a02e598f0789dd551e2816c936c3f491defa12bef"
+LEGACY_PROFILE = "2b7b13a402b8b4f443f5fec8ff2af042d7de39e7b1df67bb2540e6f3a200a714"
 # Independently frozen from seed 179 on the CPU generator used by both backends.
 INITIAL = "0e6fa456cd7dc5ef17161f33e18717a3eb4b6c1df6998419b4a9175b39bdd126"
 RAW_INITIAL = "8ae81bacb602b444e9fedc1c2395248e543c366c1e073790db2937b2cc54eb3f"
@@ -73,13 +76,14 @@ ERR = "gpu_transformer"
 def validate(ctx: Context, profile: Profile, journal_hash: str):
     spec = ctx.project["spec"]
     policy = ctx.policy
+    profile_hash = fingerprint(profile.model_dump(by_alias=True))
     require(
-        fingerprint(profile.model_dump(by_alias=True)) == PROFILE_HASH
+        profile_hash in (PROFILE_HASH, LEGACY_PROFILE)
         and ctx.rev["manifest"]["files"]
         == {
             "code/transformer.py": ENTRY_HASH,
             "code/adapter.py": journal_hash,
-            "code/t23.py": SOURCE_HASH,
+            "code/t23.py": SOURCE_HASH if profile_hash == PROFILE_HASH else LEGACY_SOURCE,
         }
         and spec["entry"] == "transformer.py"
         and sorted(spec["files"]) == ["adapter.py", "t23.py", "transformer.py"]

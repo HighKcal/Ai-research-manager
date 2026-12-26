@@ -106,22 +106,38 @@ def dataset(torch, kind, seed, validation):
     return x, y
 
 
+def partitions(torch, x, y, backend, micro):
+    if y.ndim == 1:
+        # Keep the large image tensors on the host until their own micro-batch.
+        for a, b in zip(x.split(micro), y.split(micro), strict=True):
+            yield (a.to(backend),), b.to(backend)
+        return
+    # At most 192 KiB for these paired token IDs and targets. Pack strided
+    # slices once, then partition on the device without a host wait per copy.
+    xs, ys = torch.stack((x, y)).to(backend, non_blocking=True).unbind()
+    mask = ys != -100
+    for a, b, valid in zip(xs.split(micro), ys.split(micro), mask.split(micro), strict=True):
+        yield (a, valid), b
+
+
 def evaluate(torch, model, valid, backend):
     model.eval()
-    losses = []
-    correct = count = 0
+    losses, correct = [], []
+    count = int((valid[1] != -100).sum())
     with torch.no_grad():
-        for x, y in zip(*(v.split(8) for v in valid), strict=True):
-            y = y.to(backend)
-            logits = model(x.to(backend)) if y.ndim == 1 else model(x.to(backend), y != -100)
+        for inputs, y in partitions(torch, *valid, backend, 8):
+            logits = model(*inputs)
             losses.append(
                 torch.nn.functional.cross_entropy(
                     logits.flatten(0, -2), y.flatten(), reduction="sum"
-                ).item()
+                )
             )
-            correct += int((logits.argmax(dim=-1) == y).sum().item())
-            count += int((y != -100).sum().item())
-    return math.fsum(losses) / count, correct, count
+            correct.append((logits.argmax(dim=-1) == y).sum())
+    return (
+        math.fsum(torch.stack(losses).tolist()) / count,
+        int(torch.stack(correct).sum()),
+        count,
+    )
 
 
 class Meter:
@@ -178,9 +194,8 @@ def update(torch, model, training, backend, micro, ids, lr):
     denominator = int((y != -100).sum())
     model.zero_grad(set_to_none=True)
     loss_sum = torch.zeros((), device=backend)
-    for a, b in zip(x.split(micro), y.split(micro), strict=True):
-        b = b.to(backend)
-        logits = model(a.to(backend)) if b.ndim == 1 else model(a.to(backend), b != -100)
+    for inputs, b in partitions(torch, x, y, backend, micro):
+        logits = model(*inputs)
         loss = torch.nn.functional.cross_entropy(
             logits.flatten(0, -2), b.flatten(), reduction="sum"
         )

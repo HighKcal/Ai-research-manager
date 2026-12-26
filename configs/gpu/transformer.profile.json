@@ -8,7 +8,7 @@
   },
   "shape": {
     "unit": "tokens", "tokens_max": 384, "vocab": 16, "logit_dtype": "fp32",
-    "fixed_groups": true, "valid_tokens": "padding_mask", "bucket": "tokens96_384",
+    "fixed_groups": true, "valid_tokens": "padding_mask", "bucket": "packed_tokens96_384",
     "tensors": [{"start": 0, "end": 1, "elements": 589824, "dtype": "fp32"}]
   },
   "bindings": {"micro": "mb", "accum": "ga", "purpose": "phase"},

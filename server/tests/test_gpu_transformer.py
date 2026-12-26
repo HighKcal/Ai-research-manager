@@ -4,9 +4,9 @@ import shutil
 
 import pytest
 
-from airm import devices, research, units
+from airm import devices, gpu_planner, gpu_plans, gpu_reports, gpu_transformer, research, units
 from airm.catalog import Specification, register_root
-from airm.common import decode
+from airm.common import Problem, decode
 from tests.test_gpu_planner import MIB, register_profile
 from tests.test_gpu_plans import AUTO, ROOT, decision, draft, enable
 from tests.test_training import IDLE, UUID
@@ -149,6 +149,33 @@ def test_t13_transformer_entry_does_not_start_as_an_ordinary_batch(lab, monkeypa
     assert reply["code"] == ("gpu_probe_reserved" if purpose == "probe" else "gpu_transformer")
     with lab.store.tx() as db:
         assert not db.execute("select 1 from runs").fetchone()
+
+
+def test_t23_check_original_and_staged_manifest_pairs_in_both_directions(lab, monkeypatch):
+    p, c, key = example(lab, monkeypatch)
+    enable(lab)
+    d = draft(lab, p, c, key, POLICY)
+    with lab.store.tx() as db:
+        ctx = gpu_plans.validate(db, gpu_plans.get(db, d["gpu_plan_id"]), draft=True)
+    assert ctx.profile
+    current = gpu_planner.Profile.model_validate(ctx.profile["spec"])
+    old = current.model_copy(deep=True)
+    old.shape.bucket = "tokens96_384"
+    # The historical source is identified by its frozen digest, never imported.
+    ctx.rev["manifest"]["files"]["code/t23.py"] = gpu_transformer.LEGACY_SOURCE
+    gpu_transformer.validate(ctx, old, gpu_reports.ENTRY_HASH)
+    with pytest.raises(Problem, match="gpu_transformer"):
+        gpu_transformer.validate(ctx, current, gpu_reports.ENTRY_HASH)
+
+
+def test_t23_original_profile_must_not_authorize_a_different_transfer_path(lab, monkeypatch):
+    profile = decode((ROOT / "transformer.profile.json").read_bytes())
+    shape = profile["shape"] | {"bucket": "tokens96_384"}
+    p, c, key = example(lab, monkeypatch, props={"shape": shape})
+    enable(lab)
+    assert draft(lab, p, c, key, POLICY, code=422)["code"] == "gpu_transformer"
+    with lab.store.tx() as db:
+        assert not db.execute("SELECT 1 FROM gpu_plans").fetchone()
 
 
 def test_t13_transformer_entry_does_not_authorize_l1_reproduction(lab, monkeypatch):
