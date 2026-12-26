@@ -1217,8 +1217,7 @@ def test_t10_stopped_child_cost_notifies_both_views(lab, monkeypatch, paused):
     assert not rig.starts
 
 
-@pytest.mark.parametrize("cap,external", [(810, False), (480, False), (810, True)])
-def test_t07_t11_t16_constrained_8gb_search_keeps_one_pair_or_none(lab, monkeypatch, cap, external):
+def _capacity_rig(lab, monkeypatch, cap):
     """Lower per-run caps against a synthetic 8-GiB device. No real allocations."""
     from tests.test_gpu_plans import ROOT
 
@@ -1227,18 +1226,43 @@ def test_t07_t11_t16_constrained_8gb_search_keeps_one_pair_or_none(lab, monkeypa
 
     rig = Rig(lab, monkeypatch, profile={"shape": shape}, vram_limit_mib=cap)
     assert rig.device["total_bytes"] == 8192 * MIB
+    return rig
+
+
+def _restart_after_pressure(rig, monkeypatch, *, action=None):
+    from tests.test_gpu_recovery import advance_clock
+
+    rig.run(until=lambda p: p["issued"] == 1)
+    rig.device.update(state="busy", compute={"123": 5120 * MIB}, free_bytes=1500 * MIB)
+    plan = rig.run(until=lambda p: p["state"] == "waiting")
+    assert plan["issued"] == len(rig.starts) == 1 and plan["reason"] == "insufficient_memory"
+    assert plan["attempts"][0]["verdict"] == "passed"
+    if action == "stop":
+        decision(rig.lab.pc, plan, "stop", code=200)
+
+    # Lose the in-memory admission samples as well as the competing load.
+    rig.s = scheduler.Scheduler(rig.store)
+    rig.device.update(state="idle", compute={}, free_bytes=7000 * MIB)
+    advance_clock(monkeypatch, 2)
+    if action == "expired":
+        advance_clock(monkeypatch, plan["policy"]["valid_for_s"] + 1, wall=False)
+    return plan
+
+
+@pytest.mark.parametrize("cap,external", [(810, False), (480, False), (810, True)])
+def test_t07_t11_t16_constrained_8gb_search_keeps_one_pair_or_none(lab, monkeypatch, cap, external):
+    rig = _capacity_rig(lab, monkeypatch, cap)
     if cap == 480:
         plan = rig.run()
         assert plan["state"] == "review" and plan["reason"] == "gpu_limit"
         assert not plan["attempts"] and not rig.starts
         return
     if external:
-        rig.run(until=lambda p: p["issued"] == 1)
-        rig.device.update(state="busy", compute={"123": 5120 * MIB}, free_bytes=1500 * MIB)
-        plan = rig.run(until=lambda p: p["state"] == "waiting")
-        assert plan["issued"] == len(rig.starts) == 1 and plan["reason"] == "insufficient_memory"
-        assert plan["attempts"][0]["verdict"] == "passed"
-        return
+        plan = _restart_after_pressure(rig, monkeypatch)
+        before = rig.probes
+        resumed = rig.run(until=lambda current: current["issued"] == 2)
+        assert resumed["gpu_plan_id"] == plan["gpu_plan_id"] and rig.probes >= before + 3
+        assert resumed["attempts"][0]["run_id"] == plan["attempts"][0]["run_id"]
     plan = rig.run()
     entries = plan["attempts"]
     assert plan["requested"]["parameters"]["mb"] == 4
@@ -1250,3 +1274,25 @@ def test_t07_t11_t16_constrained_8gb_search_keeps_one_pair_or_none(lab, monkeypa
         assert selection["budget"]["capacity_b"] == cap * MIB
         assert selection["budget"]["source"] == "simulated"
     assert entries[1]["selection"]["prediction"]["upper_b"] == 768 * MIB
+    assert entries[1]["selection"]["prediction"]["probe_id"] == entries[0]["run_id"]
+    assert [a["run_id"] for a in entries] == rig.starts and len(set(rig.starts)) == 2
+    with lab.store.tx() as db:
+        gpu_plans.check_records(db)
+        assert not jobs.slot(db)["run_id"]
+
+
+@pytest.mark.parametrize("action,reason", [("expired", "gpu_expired"), ("stop", "gpu_user_stop")])
+def test_t10_t16_release_cannot_reactivate_authority(lab, monkeypatch, action, reason):
+    rig = _capacity_rig(lab, monkeypatch, 810)
+    waiting = _restart_after_pressure(rig, monkeypatch, action=action)
+    for _ in range(5):
+        rig.s.tick()
+    plan = rig.view()
+    assert plan["state"] == "stopped" and plan["reason"] == reason
+    assert plan["gpu_plan_id"] == waiting["gpu_plan_id"] and plan["issued"] == 1
+    assert (
+        [a["run_id"] for a in plan["attempts"]] == rig.starts == [waiting["attempts"][0]["run_id"]]
+    )
+    with lab.store.tx() as db:
+        gpu_plans.check_records(db)
+        assert not jobs.slot(db)["run_id"]
