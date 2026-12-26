@@ -71,7 +71,7 @@ def test_t19_project_only_displayed_bytes_not_cli_context():
         "store": False,
         "tool_choice": "none",
         "parallel_tool_calls": False,
-        "reasoning": {},
+        "reasoning": {"context": "all_turns"},
         "include": [],
         "input": [
             {
@@ -131,6 +131,7 @@ def test_t19_project_native_messages_drops_context_offers_and_session_ids():
             "stream": True,
             "store": False,
             "tool_choice": "auto",
+            "reasoning": {"context": "all_turns", "effort": "low"},
             "include": ["reasoning.encrypted_content"],
             "input": [
                 {
@@ -158,15 +159,27 @@ def test_t19_project_native_messages_drops_context_offers_and_session_ids():
     approved = metrics.project_request(data, raw)
     assert approved == metrics.wire(data)
     assert b"private" not in approved and b"apply_patch" not in approved
-    assert "tools" not in decode(approved) and "instructions" not in decode(approved)
+    body = decode(approved)
+    assert body["reasoning"] == {"context": "all_turns"} and body["include"] == []
+    assert body["tool_choice"] == "none" and body["parallel_tool_calls"] is False
+    assert "tools" not in body and "instructions" not in body
+    assert "previous_response_id" not in body and "prompt_cache_key" not in body
+    assert [item["role"] for item in body["input"]] == ["developer", "user"]
 
 
-def test_t19_exact_legacy_bytes_cannot_authorize_a_new_request():
+@pytest.mark.parametrize(
+    "size,wire_hash",
+    [
+        (805, "17116ec1d4502e8ed410f10cb3fc00e49a2fe373b6f66080429d950aba7deb23"),
+        (886, "fac71f3819b8f81483a3900438f73cbad66e85ed7f5b72021a04f15939d0eb5e"),
+    ],
+)
+def test_t19_exact_legacy_bytes_cannot_authorize_a_new_request(size, wire_hash):
     data = summary()
     data["model"] = "gpt-fake-v1"
-    data["wire_hash"] = "17116ec1d4502e8ed410f10cb3fc00e49a2fe373b6f66080429d950aba7deb23"
+    data["wire_hash"] = wire_hash
     original = metrics.wire(data, archive=True)
-    assert len(original) == 805 and fingerprint(decode(original)) == data["wire_hash"]
+    assert len(original) == size and fingerprint(decode(original)) == wire_hash
     with pytest.raises(Problem):
         metrics.wire(data)
     with pytest.raises(Problem):
