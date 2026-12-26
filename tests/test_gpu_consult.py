@@ -1,13 +1,11 @@
 """Opt-in synthetic advice through the real editor, isolated receipts and a local mock."""
 
 import pytest
-from fastapi.testclient import TestClient
 from playwright.sync_api import expect
 from test_gpu_plans import visible_center, within_viewport
 from test_gpu_recommend import enter, intercept_gpu
 
 from airm import gpu_advice, gpu_consult
-from airm.api import Boundary, build
 from tests.test_gpu_plans import enable, example
 
 OPT = "모의 조언 검토"
@@ -36,7 +34,9 @@ def open_editor(page, *, auto=False):
 
 
 @pytest.mark.parametrize("width", [1280, 390, 375, 320])
-def test_t19_t22_local_advice_and_separate_decision(lab, services, browser, monkeypatch, width):
+def test_t19_t22_local_advice_and_separate_decision(
+    lab, simulated_api, browser, monkeypatch, width
+):
     auto = width in (1280, 375)
     p, _, _ = example(lab, monkeypatch, simulation=True)
     pid = p["project_id"]
@@ -50,7 +50,6 @@ def test_t19_t22_local_advice_and_separate_decision(lab, services, browser, monk
 
     monkeypatch.setattr(gpu_advice, "simulate", consult)
     with (
-        TestClient(build(Boundary(lab.store, services.origin)), base_url=services.origin) as api,
         browser.new_context(
             viewport={"width": width, "height": 800},
             has_touch=width < 600,
@@ -62,8 +61,8 @@ def test_t19_t22_local_advice_and_separate_decision(lab, services, browser, monk
         errors = []
         requests = []
         page.on("pageerror", lambda e: errors.append(str(e)))
-        intercept_gpu(page, services.origin, api, pid, requests, consult=True)
-        enter(page, services, lab.admin_secret if width > 600 else lab.mobile_secret, pid)
+        intercept_gpu(page, simulated_api.origin, pid, requests, consult=True)
+        enter(page, simulated_api, lab.admin_secret if width > 600 else lab.mobile_secret, pid)
         preview = open_editor(page, auto=auto)
         opt = page.get_by_label(OPT, exact=True)
         expect(opt).not_to_be_checked(timeout=3000)
@@ -157,7 +156,7 @@ def test_t19_t22_local_advice_and_separate_decision(lab, services, browser, monk
         "renew_quality",
     ],
 )
-def test_t19_t22_reconnect_and_manual_fallback(lab, services, browser, monkeypatch, case):
+def test_t19_t22_reconnect_and_manual_fallback(lab, simulated_api, browser, monkeypatch, case):
     from airm.common import Problem, now
 
     p, _, _ = example(lab, monkeypatch, simulation=True)
@@ -180,7 +179,6 @@ def test_t19_t22_reconnect_and_manual_fallback(lab, services, browser, monkeypat
         monkeypatch.setattr(gpu_consult, "now", lambda: now() - 61_000)
         monkeypatch.setattr(gpu_consult, "deliver", lambda *args: None)
     with (
-        TestClient(build(Boundary(lab.store, services.origin)), base_url=services.origin) as api,
         browser.new_context(
             viewport={"width": 320, "height": 770},
             has_touch=True,
@@ -193,9 +191,9 @@ def test_t19_t22_reconnect_and_manual_fallback(lab, services, browser, monkeypat
         errors = []
         page.on("pageerror", lambda e: errors.append(str(e)))
         intercept_gpu(
-            page, services.origin, api, pid, requests, consult=True, lose_task=case == "lost"
+            page, simulated_api.origin, pid, requests, consult=True, lose_task=case == "lost"
         )
-        enter(page, services, lab.mobile_secret, pid)
+        enter(page, simulated_api, lab.mobile_secret, pid)
         preview = open_editor(page)
         opt = page.get_by_label(OPT, exact=True)
         opt.check()
@@ -319,11 +317,10 @@ def test_t19_t22_reconnect_and_manual_fallback(lab, services, browser, monkeypat
 
 
 @pytest.mark.parametrize("gap", ["unrecorded", "newer", "late", "closing"])
-def test_t19_t22_reconcile_before_reenabling_editor(lab, services, browser, monkeypatch, gap):
+def test_t19_t22_reconcile_before_reenabling_editor(lab, simulated_api, browser, monkeypatch, gap):
     p, _, _ = example(lab, monkeypatch, simulation=True)
     pid = p["project_id"]
     with (
-        TestClient(build(Boundary(lab.store, services.origin)), base_url=services.origin) as api,
         browser.new_context(
             viewport={"width": 375, "height": 812},
             has_touch=True,
@@ -333,8 +330,8 @@ def test_t19_t22_reconcile_before_reenabling_editor(lab, services, browser, monk
     ):
         page = ctx.new_page()
         requests = []
-        intercept_gpu(page, services.origin, api, pid, requests, consult=True)
-        enter(page, services, lab.mobile_secret, pid)
+        intercept_gpu(page, simulated_api.origin, pid, requests, consult=True)
+        enter(page, simulated_api, lab.mobile_secret, pid)
         preview = open_editor(page)
         page.get_by_label(OPT, exact=True).check()
         preview.click()
@@ -347,13 +344,8 @@ def test_t19_t22_reconcile_before_reenabling_editor(lab, services, browser, monk
         committed = []
 
         def drop(route):
-            r = route.request
-            headers = {
-                k: v
-                for k, v in r.all_headers().items()
-                if k in ("origin", "cookie", "x-csrf-token", "content-type")
-            }
-            attempts.append((r.url.removeprefix(services.origin), r.post_data_buffer, headers))
+            assert route.request.method == "POST"
+            attempts.append(route.request)
             route.abort()
 
         retry = []
@@ -367,9 +359,7 @@ def test_t19_t22_reconcile_before_reenabling_editor(lab, services, browser, monk
                 held.append(route)
                 return
             if (gap == "newer" or (gap == "late" and retry)) and not committed:
-                path, payload, headers = attempts[0]
-                resp = api.post(path, content=payload, headers=headers)
-                assert resp.status_code == 202
+                assert page.request.fetch(attempts[0], max_retries=0).status == 202
                 committed.append(True)
             route.continue_()
 

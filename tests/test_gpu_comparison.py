@@ -1,13 +1,11 @@
 """T19/T22. The extension uses the real ledger and a local model protocol double."""
 
 import pytest
-from fastapi.testclient import TestClient
 from playwright.sync_api import expect
 from test_gpu_plans import visible_center, within_viewport
-from test_gpu_recommend import enter, intercept_gpu
+from test_gpu_recommend import enter
 
 from airm import gpu_exchange
-from airm.api import Boundary, build
 from tests.support import API
 from tests.test_gpu_exchange import Comparison
 from tests.test_gpu_peer import Fake
@@ -22,37 +20,44 @@ def button(page, text):
 
 
 @pytest.mark.parametrize("width", [1280, 390, 375, 320])
-def test_t19_t22_pc_consent_rejection_and_lost_response(lab, services, browser, monkeypatch, width):
+def test_t19_t22_pc_consent_rejection_and_lost_response(
+    lab, simulated_api, browser, monkeypatch, width
+):
     c = Comparison(lab, monkeypatch)
     fake = Fake(c, monkeypatch)
     posts = []
     errors = []
     c.pre = c.preview()
-    origin = services.origin
-    with (
-        TestClient(build(Boundary(lab.store, origin)), base_url=origin) as api,
-        browser.new_context(
-            viewport={"width": width, "height": 850},
-            has_touch=width < 600,
-            is_mobile=width < 600,
-            service_workers="block",
-        ) as ctx,
-    ):
+    origin = simulated_api.origin
+    with browser.new_context(
+        viewport={"width": width, "height": 850},
+        has_touch=width < 600,
+        is_mobile=width < 600,
+        service_workers="block",
+    ) as ctx:
         page = ctx.new_page()
         page.on("pageerror", lambda e: errors.append(str(e)))
-        intercept_gpu(page, origin, api, c.pid, posts, consult=True, lose_task=width == 375)
+        enter(page, simulated_api, lab.admin_secret, c.pid)
+        previews = []
+        dropped = []
 
-        def preview(route):
-            r = route.request
-            assert r.method == "GET"
-            reply = api.get(
-                API + c.url,
-                headers={k: v for k, v in r.all_headers().items() if k in ("origin", "cookie")},
-            )
-            route.fulfill(json=reply.json(), status=reply.status_code)
+        def observe(request):
+            if request.url == origin + API + c.url:
+                previews.append(request.method)
+            if request.method == "POST" and request.url.startswith(origin + API + "/"):
+                posts.append(request.url.removeprefix(origin + API))
 
-        page.route(origin + API + c.url, preview)
-        enter(page, services, lab.admin_secret, c.pid)
+        page.on("request", observe)
+        if width == 375:
+
+            def lose_receipt(route):
+                assert route.request.method == "POST"
+                assert route.fetch(max_retries=0).status == 202
+                dropped.append(route.request.url)
+                route.abort("failed")
+
+            page.route(origin + API + "/conversations/*/tasks", lose_receipt)
+
         plan = page.locator(".gpu-plan")
         plan.locator("> summary").click()
         panel = page.get_by_label("Codex 시험 비교")
@@ -62,6 +67,7 @@ def test_t19_t22_pc_consent_rejection_and_lost_response(lab, services, browser, 
         panel.get_by_text("모델에 보낼 본문과 전송 대상").click()
         assert panel.locator("pre").inner_text() == c.pre["wire"]
         within_viewport(page)
+        assert previews == ["GET"]
         assert posts == [] and not fake.contacts
         button(panel, REVIEW).click()
         send = button(panel, SEND)
@@ -91,6 +97,8 @@ def test_t19_t22_pc_consent_rejection_and_lost_response(lab, services, browser, 
             c.key = db.execute(
                 "SELECT conversation_id FROM gpu_advice WHERE state='requested'"
             ).fetchone()["conversation_id"]
+        assert posts == [c.start, f"/conversations/{c.key}/tasks"]
+        assert len(dropped) == int(width == 375)
         gpu_exchange.once(c.fixture, fake.stop)
         button(panel, "기록만 다시 조회").click()
         expect(panel).to_contain_text("수치 근거 검증 완료")
@@ -106,12 +114,13 @@ def test_t19_t22_pc_consent_rejection_and_lost_response(lab, services, browser, 
         button(plan, OPEN).click()
         expect(panel).to_contain_text("수치 근거 검증 완료")
         assert len(posts) == 2 and len(fake.contacts) == 2 and not errors
+        assert set(previews) == {"GET"}
         c.check(1)
     with browser.new_context(
         viewport={"width": width, "height": 850}, service_workers="block"
     ) as ctx:
         page = ctx.new_page()
-        enter(page, services, lab.mobile_secret, c.pid)
+        enter(page, simulated_api, lab.mobile_secret, c.pid)
         page.locator(".gpu-plan > summary").click()
         expect(button(page, OPEN)).to_have_count(0)
         expect(page.get_by_text(c.pre["summary"]["account_tag"], exact=False)).to_have_count(0)

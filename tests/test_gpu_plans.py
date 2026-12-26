@@ -1,11 +1,9 @@
-"""Chrome exercises the real receipts with synthetic hardware and no worker service."""
+"""Exercise the real receipts with synthetic hardware and no worker service."""
 
 import pytest
-from fastapi.testclient import TestClient
 from playwright.sync_api import expect
 from test_gpu_recommend import enter, intercept_gpu
 
-from airm.api import Boundary, build
 from tests.test_gpu_plans import example
 from tests.test_gpu_queue import Rig
 
@@ -23,11 +21,10 @@ def within_viewport(page):
     assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
 
 
-def test_t09_t10_t22_review_accept_lost_response_and_stop(lab, services, browser, monkeypatch):
+def test_t09_t10_t22_review_accept_lost_response_and_stop(lab, simulated_api, browser, monkeypatch):
     p, _, _ = example(lab, monkeypatch)
     pid = p["project_id"]
     with (
-        TestClient(build(Boundary(lab.store, services.origin)), base_url=services.origin) as api,
         browser.new_context(
             viewport={"width": 1280, "height": 850}, service_workers="block"
         ) as desktop,
@@ -44,8 +41,8 @@ def test_t09_t10_t22_review_accept_lost_response_and_stop(lab, services, browser
         requests = []
         for page in pc, phone:
             page.on("pageerror", lambda e: errors.append(str(e)))
-            intercept_gpu(page, services.origin, api, pid, requests, lose_accept=page == phone)
-        enter(pc, services, lab.admin_secret, pid)
+            intercept_gpu(page, simulated_api.origin, pid, requests, lose_accept=page == phone)
+        enter(pc, simulated_api, lab.admin_secret, pid)
         pc.get_by_text("GPU 학습 프로필", exact=False).first.click()
         pc.get_by_role("button", name="GPU 계획 켜기", exact=True).click()
         expect(pc.locator("body")).to_contain_text("이 서버의 GPU 계획 · 켜짐")
@@ -90,7 +87,7 @@ def test_t09_t10_t22_review_accept_lost_response_and_stop(lab, services, browser
         with lab.store.tx() as db:
             assert db.execute("SELECT state FROM gpu_plans").fetchone()["state"] == "draft"
             assert not db.execute("SELECT 1 FROM runs").fetchone()
-        enter(phone, services, lab.mobile_secret, pid)
+        enter(phone, simulated_api, lab.mobile_secret, pid)
         for page, width in ((pc, 1280), (phone, 375)):
             expect(page.locator(".gpu-plan")).to_contain_text("수락 대기")
             page.locator(".gpu-plan > summary").click()
@@ -259,14 +256,13 @@ def test_t22_offline_and_hidden_drafts_are_read_again(lab, services, browser, mo
         assert not db.execute("SELECT 1 FROM runs").fetchone()
 
 
-def test_t22_late_preview_cannot_change_edited_condition(lab, services, browser, monkeypatch):
+def test_t22_late_preview_cannot_change_edited_condition(lab, simulated_api, browser, monkeypatch):
     from tests.test_gpu_plans import enable
 
     p, _, _ = example(lab, monkeypatch)
     pid = p["project_id"]
     enable(lab)
     with (
-        TestClient(build(Boundary(lab.store, services.origin)), base_url=services.origin) as api,
         browser.new_context(
             viewport={"width": 390, "height": 780},
             has_touch=True,
@@ -276,8 +272,8 @@ def test_t22_late_preview_cannot_change_edited_condition(lab, services, browser,
     ):
         page = context.new_page()
         requests = []
-        intercept_gpu(page, services.origin, api, pid, requests)
-        enter(page, services, lab.mobile_secret, pid)
+        intercept_gpu(page, simulated_api.origin, pid, requests)
+        enter(page, simulated_api, lab.mobile_secret, pid)
         page.get_by_role("button", name="새 묶음").click()
         page.get_by_label("mb", exact=True).select_option("4")
         page.get_by_label("ga", exact=True).select_option("4")
@@ -343,7 +339,7 @@ def test_t10_cancel_queued_attempt_stops_parent(lab, services, browser, monkeypa
     assert p["state"] == "stopped" and p["attempts"][0]["state"] == "cancelled" and not rig.starts
 
 
-def test_t09_receipt_commits_after_first_snapshot(lab, services, browser, monkeypatch):
+def test_t09_receipt_commits_after_first_snapshot(lab, simulated_api, browser, monkeypatch):
     from tests.support import API
     from tests.test_gpu_plans import draft, enable
 
@@ -354,7 +350,6 @@ def test_t09_receipt_commits_after_first_snapshot(lab, services, browser, monkey
     pending = []
     order = []
     with (
-        TestClient(build(Boundary(lab.store, services.origin)), base_url=services.origin) as api,
         browser.new_context(
             viewport={"width": 375, "height": 780},
             has_touch=True,
@@ -365,26 +360,20 @@ def test_t09_receipt_commits_after_first_snapshot(lab, services, browser, monkey
         page = context.new_page()
 
         def delay(route):
-            r = route.request
-            headers = {
-                k: v
-                for k, v in r.all_headers().items()
-                if k in ("origin", "cookie", "x-csrf-token", "content-type")
-            }
-            pending.append((r.url.removeprefix(services.origin), headers, r.post_data_buffer))
+            assert route.request.method == "POST"
+            pending.append(route.request)
             order.append("accept")
             route.abort("failed")
 
         def receipt(route):
             assert order[-1] == "snapshot"
-            path, headers, body = pending.pop()
-            assert api.post(path, content=body, headers=headers).status_code == 202
+            assert page.request.fetch(pending.pop(), max_retries=0).status == 202
             order.append("lookup")
             route.continue_()
 
-        page.route(services.origin + API + "/gpu-plans/" + d["gpu_plan_id"] + "/accept", delay)
-        page.route(services.origin + API + "/operations/*", receipt)
-        enter(page, services, lab.mobile_secret, pid)
+        page.route(simulated_api.origin + API + "/gpu-plans/" + d["gpu_plan_id"] + "/accept", delay)
+        page.route(simulated_api.origin + API + "/operations/*", receipt)
+        enter(page, simulated_api, lab.mobile_secret, pid)
         page.on(
             "request",
             lambda r: order.append("snapshot") if "/snapshot?" in r.url else None,
@@ -458,14 +447,13 @@ def test_t22_registration_elsewhere_never_swaps_an_open_policy(lab, services, br
             assert not db.execute("SELECT 1 FROM gpu_plans").fetchone()
 
 
-def test_t14_t22_from_start_requires_selection_and_review(lab, services, browser, monkeypatch):
+def test_t14_t22_from_start_requires_selection_and_review(lab, simulated_api, browser, monkeypatch):
     from tests.test_gpu_plans import enable
 
     p, _, _ = example(lab, monkeypatch)
     pid = p["project_id"]
     enable(lab)
     with (
-        TestClient(build(Boundary(lab.store, services.origin)), base_url=services.origin) as api,
         browser.new_context(
             viewport={"width": 320, "height": 740},
             is_mobile=True,
@@ -475,8 +463,8 @@ def test_t14_t22_from_start_requires_selection_and_review(lab, services, browser
     ):
         page = ctx.new_page()
         writes = []
-        intercept_gpu(page, services.origin, api, pid, writes)
-        enter(page, services, lab.mobile_secret, pid)
+        intercept_gpu(page, simulated_api.origin, pid, writes)
+        enter(page, simulated_api, lab.mobile_secret, pid)
         page.get_by_role("button", name="새 묶음").click()
         page.get_by_label("mb", exact=True).select_option("4")
         page.get_by_label("ga", exact=True).select_option("4")
@@ -602,7 +590,9 @@ def test_t21_t22_damaged_measurement_is_local_to_one_attempt(lab, services, brow
         assert not errors
 
 
-def test_t17_t22_checkpoint_consent_is_separate_from_restart(lab, services, browser, monkeypatch):
+def test_t17_t22_checkpoint_consent_is_separate_from_restart(
+    lab, simulated_api, browser, monkeypatch
+):
     from tests.test_gpu_plans import enable
     from tests.test_gpu_resume import L3
 
@@ -610,7 +600,6 @@ def test_t17_t22_checkpoint_consent_is_separate_from_restart(lab, services, brow
     pid = p["project_id"]
     enable(lab)
     with (
-        TestClient(build(Boundary(lab.store, services.origin)), base_url=services.origin) as api,
         browser.new_context(
             viewport={"width": 320, "height": 740},
             is_mobile=True,
@@ -620,8 +609,8 @@ def test_t17_t22_checkpoint_consent_is_separate_from_restart(lab, services, brow
     ):
         page = ctx.new_page()
         writes = []
-        intercept_gpu(page, services.origin, api, pid, writes)
-        enter(page, services, lab.mobile_secret, pid)
+        intercept_gpu(page, simulated_api.origin, pid, writes)
+        enter(page, simulated_api, lab.mobile_secret, pid)
         page.get_by_role("button", name="새 묶음").click()
         page.get_by_label("mb", exact=True).select_option("4")
         page.get_by_label("ga", exact=True).select_option("4")
@@ -743,7 +732,7 @@ def test_t17_t21_t22_skip_unconfirmed_combined_speed(lab, services, browser, mon
     "case,cap", [("fixed", 1), ("automatic", 3), ("checkpoint", 3), ("save", 3), ("shrink", 3)]
 )
 def test_t17_t18_t22_t23_pc_grant_and_stop_without_worker(
-    lab, services, browser, monkeypatch, case, cap
+    lab, simulated_api, browser, monkeypatch, case, cap
 ):
     """Exercise the manual PC flow with a device double. Never issue a CUDA job."""
     import shutil
@@ -781,36 +770,35 @@ def test_t17_t18_t22_t23_pc_grant_and_stop_without_worker(
     project = lab.pc.view(pid)["project"]
     profile_id = register_profile(lab, project, {"revision_id": rid}, profile)["profile_id"]
     enable(lab)
-    with TestClient(build(Boundary(lab.store, services.origin)), base_url=services.origin) as api:
-        page = pc.pc_session(browser, lab, services)
-        posts = []
-        intercept_gpu(page, services.origin, api, pid, posts)
-        key, card = pc.proposal(page, lab, (pid, rid, profile_id), case, None, cap, UUID)
-        assert posts.count(pc.API + f"/gpu-plans/{key}/accept") == 1
-        page.reload()
-        page.get_by_label("프로젝트 선택").select_option(pid)
-        pc.button(page, "실험").click()
-        card.locator(":scope > summary").click()
-        expect(card).to_contain_text("배정 준비")
-        expect(pc.button(card, "GPU 계획 수락")).to_have_count(0)
-        for width in (1280, 390, 375, 320):
-            page.set_viewport_size({"width": width, "height": 840})
-            visible_center(pc.button(card, "추가 실행 중지"))
-            within_viewport(page)
-        pc.button(card, "추가 실행 중지").click()
-        expect(card.locator(":scope > summary")).to_contain_text("추가 실행 중지")
-        assert posts.count(pc.API + f"/gpu-plans/{key}/accept") == 1
-        plan = lab.pc.get(f"/gpu-plans/{key}")
-        assert plan["state"] == "stopped" and plan["reason"] == "gpu_user_stop"
-        assert plan["issued"] == 0 and not plan["attempts"]
-        with lab.store.tx() as db:
-            assert not db.execute("select 1 from runs").fetchone()
-            assert not db.execute("select 1 from gpu_attempts").fetchone()
-            gpu_plans.check_records(db)
-        page.close()
+    page = pc.pc_session(browser, lab, simulated_api)
+    posts = []
+    intercept_gpu(page, simulated_api.origin, pid, posts)
+    key, card = pc.proposal(page, lab, (pid, rid, profile_id), case, None, cap, UUID)
+    assert posts.count(pc.API + f"/gpu-plans/{key}/accept") == 1
+    page.reload()
+    page.get_by_label("프로젝트 선택").select_option(pid)
+    pc.button(page, "실험").click()
+    card.locator(":scope > summary").click()
+    expect(card).to_contain_text("배정 준비")
+    expect(pc.button(card, "GPU 계획 수락")).to_have_count(0)
+    for width in (1280, 390, 375, 320):
+        page.set_viewport_size({"width": width, "height": 840})
+        visible_center(pc.button(card, "추가 실행 중지"))
+        within_viewport(page)
+    pc.button(card, "추가 실행 중지").click()
+    expect(card.locator(":scope > summary")).to_contain_text("추가 실행 중지")
+    assert posts.count(pc.API + f"/gpu-plans/{key}/accept") == 1
+    plan = lab.pc.get(f"/gpu-plans/{key}")
+    assert plan["state"] == "stopped" and plan["reason"] == "gpu_user_stop"
+    assert plan["issued"] == 0 and not plan["attempts"]
+    with lab.store.tx() as db:
+        assert not db.execute("select 1 from runs").fetchone()
+        assert not db.execute("select 1 from gpu_attempts").fetchone()
+        gpu_plans.check_records(db)
+    page.close()
 
 
-def test_t18_t22_separate_simulated_consent(lab, services, browser, monkeypatch):
+def test_t18_t22_separate_simulated_consent(lab, simulated_api, browser, monkeypatch):
     from tests.test_gpu_plans import enable
     from tests.test_gpu_resume import L3
 
@@ -818,7 +806,6 @@ def test_t18_t22_separate_simulated_consent(lab, services, browser, monkeypatch)
     pid = p["project_id"]
     enable(lab)
     with (
-        TestClient(build(Boundary(lab.store, services.origin)), base_url=services.origin) as api,
         browser.new_context(
             viewport={"width": 320, "height": 800},
             is_mobile=True,
@@ -828,8 +815,8 @@ def test_t18_t22_separate_simulated_consent(lab, services, browser, monkeypatch)
     ):
         page = ctx.new_page()
         writes = []
-        intercept_gpu(page, services.origin, api, pid, writes)
-        enter(page, services, lab.mobile_secret, pid)
+        intercept_gpu(page, simulated_api.origin, pid, writes)
+        enter(page, simulated_api, lab.mobile_secret, pid)
         page.get_by_role("button", name="새 묶음").click()
         page.get_by_label("mb", exact=True).select_option("4")
         page.get_by_label("ga", exact=True).select_option("4")
