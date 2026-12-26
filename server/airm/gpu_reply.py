@@ -8,7 +8,8 @@ from .common import Record, decode, fingerprint, require
 from .protocol import Stdio
 
 INVALID = "gpu_metrics_reply"
-EVENTS = {
+NOTIFICATIONS = {"response.metadata", "codex.response.metadata", "codex.rate_limits"}
+EVENTS = NOTIFICATIONS | {
     "response.created",
     "response.queued",
     "response.in_progress",
@@ -55,9 +56,219 @@ def message(items: list[Record]) -> bytes:
     return content[0]["text"].encode()
 
 
+def text_list(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def check_route(obj: Record, model: str):
+    """Codex can read the model from a response or from case-insensitive headers."""
+    require(
+        obj.get("model") in (None, model)
+        and obj.get("service_tier") in (None, "default", "auto")
+        and obj.get("error") is None,
+        INVALID,
+    )
+    headers = obj.get("headers")
+    if headers is not None:
+        require(isinstance(headers, dict), INVALID)
+        assert isinstance(headers, dict)
+        for key, value in headers.items():
+            require(isinstance(value, str) or text_list(value), INVALID)
+            if key.lower() == "openai-model":
+                require(value == model or value == [model], INVALID)
+            require(
+                key.lower().replace("-", "_") not in ("service_tier", "openai_service_tier"),
+                INVALID,
+            )
+
+
+def check_limits(event: Record, plan_type: str):
+    """A notice can neither grant another request nor change the account or local budget."""
+    limits = event.get("rate_limits")
+    require(
+        isinstance(limits, dict)
+        and limits.keys() <= {"primary", "secondary"}
+        and event.get("plan_type") in (None, plan_type)
+        and all(
+            event.get(k) is None or isinstance(event[k], str)
+            for k in ("metered_limit_name", "limit_name")
+        ),
+        INVALID,
+    )
+    assert isinstance(limits, dict)
+    for window in limits.values():
+        if window is not None:
+            require(
+                isinstance(window, dict)
+                and window.keys() <= {"used_percent", "window_minutes", "reset_at"}
+                and type(window.get("used_percent")) in (int, float)
+                and window["used_percent"] >= 0
+                and all(
+                    window.get(k) is None or (type(window[k]) is int and window[k] >= 0)
+                    for k in ("window_minutes", "reset_at")
+                ),
+                INVALID,
+            )
+    credits = event.get("credits")
+    if credits is not None:
+        require(
+            isinstance(credits, dict)
+            and credits.keys() <= {"has_credits", "unlimited", "balance"}
+            and type(credits.get("has_credits")) is bool
+            and type(credits.get("unlimited")) is bool
+            and (credits.get("balance") is None or isinstance(credits["balance"], str)),
+            INVALID,
+        )
+
+
+def check_buffering(data: Record):
+    require(
+        data.keys() <= {"type", "use_cases", "reasons", "retry_model"}
+        and data.get("type") in (None, "safety_buffering")
+        and data.get("retry_model") is None
+        and text_list(data.get("use_cases"))
+        and text_list(data.get("reasons")),
+        INVALID,
+    )
+
+
+def check_metadata(event: Record, identity: str | None, summary: Record):
+    """Accept only non-output notices between creation and completion. Keep safety notices intact."""
+    common = {"type", "response_id", "sequence_number", "obfuscation"}
+    seq = event.get("sequence_number", 0)
+    require(
+        identity
+        and event.get("response_id", identity) == identity
+        and type(seq) is int
+        and seq >= 0
+        and isinstance(event.get("obfuscation", ""), str),
+        INVALID,
+    )
+    if event["type"] == "codex.rate_limits":
+        require(
+            event.keys()
+            <= common | {"plan_type", "rate_limits", "credits", "metered_limit_name", "limit_name"},
+            INVALID,
+        )
+        check_limits(event, summary["plan_type"])
+        return
+    fields = {"headers", "metadata", "safety_buffering"}
+    require(
+        event.keys() <= common | fields
+        and any(isinstance(event.get(key), dict) for key in fields)
+        and all(event.get(key) is None or isinstance(event[key], dict) for key in fields),
+        INVALID,
+    )
+    if event.get("safety_buffering") is not None:
+        check_buffering(event["safety_buffering"])
+    data = event.get("metadata") or {}
+    if data.get("type") == "safety_buffering":
+        check_buffering(data)
+    elif data.get("type") == "safety_buffering_released":
+        require(len(data) == 1, INVALID)
+    else:
+        moderation = data.get("openai_chatgpt_moderation_metadata", {})
+        require(
+            data.keys()
+            <= {"openai_verification_recommendation", "openai_chatgpt_moderation_metadata"}
+            and text_list(data.get("openai_verification_recommendation", []))
+            and isinstance(moderation, dict)
+            and moderation.keys() <= {"presentation"}
+            and isinstance(moderation.get("presentation", ""), str),
+            INVALID,
+        )
+
+
+class StreamedMessage:
+    """Bind all parts of one assistant message to the final output, before forwarding."""
+
+    def __init__(self):
+        self.key: str | None = None
+        self.index: int | None = None
+        self.seen: set[str] = set()
+        self.deltas: list[str] = []
+        self.ends: list[bytes] = []
+
+    def feed(self, event: Record):
+        kind = event["type"]
+        if kind.startswith("response.output_item."):
+            item = event.get("item")
+            require(
+                isinstance(item, dict) and item.get("type") in ("reasoning", "message"), INVALID
+            )
+            assert isinstance(item, dict)
+            if item["type"] == "reasoning":
+                return
+            key = item.get("id")
+            require(item.get("role") == "assistant", INVALID)
+            if kind == "response.output_item.added":
+                require(not self.seen and item.get("content") in (None, []), INVALID)
+            else:
+                self.ends.append(message([item]))
+        else:
+            key = event.get("item_id")
+            pos = event.get("content_index", 0)
+            require(
+                type(pos) is int and pos == 0 and "response.content_part.done" not in self.seen,
+                INVALID,
+            )
+            if kind.startswith("response.content_part."):
+                part = event.get("part")
+                require(isinstance(part, dict) and part.get("type") == "output_text", INVALID)
+                assert isinstance(part, dict)
+                if kind == "response.content_part.added":
+                    require(
+                        not self.deltas and not self.ends and part.get("text", "") == "", INVALID
+                    )
+                else:
+                    require(isinstance(part.get("text"), str), INVALID)
+                    self.ends.append(part["text"].encode())
+            elif kind == "response.output_text.delta":
+                require(not self.ends and isinstance(event.get("delta"), str), INVALID)
+                self.deltas.append(event["delta"])
+            else:
+                require(isinstance(event.get("text"), str), INVALID)
+                self.ends.append(event["text"].encode())
+        require(
+            isinstance(key, str)
+            and key
+            and self.key in (None, key)
+            and "response.output_item.done" not in self.seen
+            and (kind not in self.seen or kind == "response.output_text.delta"),
+            INVALID,
+        )
+        self.key = key
+        self.seen.add(kind)
+        if "output_index" in event:
+            pos = event["output_index"]
+            require(type(pos) is int and pos >= 0 and self.index in (None, pos), INVALID)
+            self.index = pos
+
+    def finish(self, items: list[Record]) -> bytes:
+        text = message(items)
+        index = next(i for i, item in enumerate(items) if item["type"] == "message")
+        require(
+            (self.key is None or items[index].get("id") == self.key)
+            and self.index in (None, index)
+            and (
+                "response.output_item.added" not in self.seen
+                or "response.output_item.done" in self.seen
+            )
+            and (
+                "response.content_part.added" not in self.seen
+                or "response.content_part.done" in self.seen
+            )
+            and (not self.deltas or "".join(self.deltas).encode() == text)
+            and all(end == text for end in self.ends),
+            INVALID,
+        )
+        return text
+
+
 def stream(summary: Record, raw: bytes) -> Record:
     """Accept only a single complete, same-model, tool-free response. Never store the stream."""
     identity = None
+    reply = StreamedMessage()
     result = None
     name = None
     for line in raw.decode("utf-8").split("\n"):
@@ -77,13 +288,17 @@ def stream(summary: Record, raw: bytes) -> Record:
         require(
             isinstance(event, dict)
             and result is None
-            and event.get("type") in EVENTS
+            and isinstance(event.get("type"), str)
+            and event["type"] in EVENTS
             and name in (None, event["type"]),
             INVALID,
         )
         name = None
         kind = event["type"]
-        if kind in (
+        check_route(event, summary["model"])
+        if kind in NOTIFICATIONS:
+            check_metadata(event, identity, summary)
+        elif kind in (
             "response.created",
             "response.in_progress",
             "response.completed",
@@ -91,18 +306,10 @@ def stream(summary: Record, raw: bytes) -> Record:
         ):
             obj = event.get("response")
             require(
-                isinstance(obj, dict)
-                and obj.get("model") in (None, summary["model"])
-                and isinstance(obj.get("id"), str)
-                and obj.get("id")
-                # The installed client omits the default request tier. The
-                # response can report "auto". Never request it or accept an
-                # explicit upgrade, even in an intermediate event.
-                and obj.get("service_tier") in (None, "default", "auto")
-                and not obj.get("error"),
-                INVALID,
+                isinstance(obj, dict) and isinstance(obj.get("id"), str) and obj.get("id"), INVALID
             )
             assert isinstance(obj, dict)
+            check_route(obj, summary["model"])
             if identity is None:
                 require(kind != "response.completed", INVALID)
                 identity = obj["id"]
@@ -119,13 +326,11 @@ def stream(summary: Record, raw: bytes) -> Record:
                     obj.get("model") == summary["model"] and obj.get("status") == "completed",
                     INVALID,
                 )
-                result = metrics.validate(summary, message(obj["output"]))
-        elif kind.startswith("response.output_item."):
-            require(
-                isinstance(event.get("item"), dict)
-                and event["item"].get("type") in ("reasoning", "message"),
-                INVALID,
-            )
+                result = metrics.validate(summary, reply.finish(obj["output"]))
+        elif kind.startswith(
+            ("response.output_item.", "response.output_text.", "response.content_part.")
+        ):
+            reply.feed(event)
         require(identity, INVALID)
     require(name is None and result, INVALID)
     assert result

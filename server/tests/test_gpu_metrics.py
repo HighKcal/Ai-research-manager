@@ -217,6 +217,242 @@ def test_t19_tier_metadata_cannot_opt_into_other_processing(tier):
             gpu_reply.stream(data, raw.replace(marker, frame + marker))
 
 
+@pytest.mark.parametrize(
+    "frame",
+    [
+        {
+            "type": "response.metadata",
+            "metadata": {"openai_chatgpt_moderation_metadata": {"presentation": "inline"}},
+        },
+        {
+            "type": "response.metadata",
+            "response_id": "r",
+            "sequence_number": 1,
+            "headers": {"OpenAI-Model": ["gpt-test"]},
+        },
+        {"type": "codex.response.metadata", "headers": {"openai-model": "gpt-test"}},
+        {"type": "codex.response.metadata", "metadata": {"type": "safety_buffering_released"}},
+        {
+            "type": "response.metadata",
+            "safety_buffering": {"use_cases": ["test"], "reasons": ["test"], "retry_model": None},
+        },
+        {
+            "type": "response.metadata",
+            "metadata": {"type": "safety_buffering", "use_cases": [], "reasons": []},
+        },
+        {"type": "response.metadata", "metadata": {"openai_verification_recommendation": ["test"]}},
+        {
+            "type": "codex.rate_limits",
+            "credits": {"has_credits": False, "unlimited": False, "balance": None},
+            "rate_limits": {
+                "primary": None,
+                "secondary": {"used_percent": 25, "window_minutes": 30, "reset_at": 20},
+            },
+        },
+        {
+            "type": "codex.rate_limits",
+            "rate_limits": {"primary": {"used_percent": 15.5}},
+            "plan_type": "plus",
+        },
+    ],
+)
+def test_t19_codex_stream_metadata_is_never_the_advice(frame):
+    from tests.test_gpu_peer import stream
+
+    data = summary()
+    raw = stream(data["model"], "tier_auto")
+    marker = b"event: response.completed"
+    note = b"data: " + encode(frame).encode() + b"\n\n"
+    assert gpu_reply.stream(data, raw.replace(marker, note + marker)) == gpu_reply.stream(data, raw)
+    for invalid in (note + raw, raw + note, raw.split(marker)[0] + note):
+        with pytest.raises(Problem, match=gpu_reply.INVALID):
+            gpu_reply.stream(data, invalid)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"type": "response.unrecognized"},
+        {"type": "response.function_call_arguments.delta", "delta": "{}"},
+        {"type": "response.custom_tool_call_input.done"},
+        {"response_id": "other"},
+        {"sequence_number": True},
+        {"metadata": "{}"},
+        {"headers": {"OpenAI-Model": "other"}},
+        {"headers": {"openai-model": ["gpt-test", "other"]}},
+        {"headers": {"openai-model": "gpt-test", "OpenAI-Model": "other"}},
+        {"metadata": {"service_tier": "priority"}},
+        {"metadata": {"model": "another"}},
+        {"metadata": {"type": "function_call"}},
+        {"metadata": {"item": {"type": "function_call"}}},
+        {"response": {"model": "other"}},
+        {"error": {"type": "failed"}},
+        {"item": {"type": "message"}},
+        {"delta": "extra"},
+        {"output": []},
+        {"type": "codex.rate_limits", "rate_limits": {}, "text": "extra"},
+        {"type": "codex.rate_limits", "rate_limits": []},
+        {"type": "codex.rate_limits", "service_tier": "fast"},
+    ],
+)
+def test_t19_processing_metadata_cannot_supply_an_item_or_change_the_route(change):
+    from tests.test_gpu_peer import stream
+
+    data = summary()
+    raw = stream(data["model"], "tier_auto")
+    marker = b"event: response.completed"
+    frame = (
+        {"type": "response.metadata", "metadata": {}}
+        if change.get("type") != "codex.rate_limits"
+        else {}
+    ) | change
+    note = b"data: " + encode(frame).encode() + b"\n\n"
+    with pytest.raises(Problem, match=gpu_reply.INVALID):
+        gpu_reply.stream(data, raw.replace(marker, note + marker))
+
+
+@pytest.mark.parametrize(
+    "notice",
+    [
+        {"type": "response.metadata", "metadata": {"response_id": "other"}},
+        {"type": "response.metadata", "safety_buffering": {"service_tier": "priority"}},
+        {"type": "response.metadata", "safety_buffering": {"retry_model": "other"}},
+        {"type": "codex.response.metadata", "headers": {"openai-model": "other"}},
+        {
+            "type": "response.metadata",
+            "metadata": {"openai_chatgpt_moderation_metadata": {"item": {"type": "message"}}},
+        },
+        {"type": "codex.rate_limits", "rate_limits": {"item": {"type": "function_call"}}},
+        {"type": "codex.rate_limits", "rate_limits": {"primary": {"used_percent": True}}},
+        {
+            "type": "codex.rate_limits",
+            "rate_limits": {"primary": {"used_percent": 12.5, "item": {}}},
+        },
+        {"type": "codex.rate_limits", "rate_limits": {}, "credits": {"service_tier": "priority"}},
+        {"type": "codex.rate_limits", "rate_limits": {}, "plan_type": "free"},
+        {
+            "type": "response.metadata",
+            "metadata": {"openai_verification_recommendation": [{"item": {}}]},
+        },
+        {
+            "type": "codex.response.metadata",
+            "metadata": {
+                "type": "safety_buffering",
+                "use_cases": ["a"],
+                "reasons": ["b"],
+                "retry_model": "other",
+            },
+        },
+        {
+            "type": "response.metadata",
+            "metadata": {"type": "safety_buffering", "use_cases": ["a"], "reasons": [{}]},
+        },
+        {"type": "response.metadata", "headers": {"custom": {"type": "function_call"}}},
+        {"type": "response.metadata", "obfuscation": {"text": "extra"}, "metadata": {}},
+        {"type": "response.metadata", "headers": {"service_tier": "priority"}},
+    ],
+)
+def test_t19_reject_nested_metadata_changes(notice):
+    from tests.test_gpu_peer import stream
+
+    data = summary()
+    raw = stream(data["model"], "tier_auto")
+    marker = b"event: response.completed"
+    note = b"data: " + encode(notice).encode() + b"\n\n"
+    with pytest.raises(Problem, match=gpu_reply.INVALID):
+        gpu_reply.stream(data, raw.replace(marker, note + marker))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "other_id",
+        "text",
+        "extra",
+        "duplicate",
+        "missing_done",
+        "after",
+        "foreign_delta",
+        "text_done",
+        "part_done",
+        "other_delta",
+        "part_type",
+        "repeat_end",
+        "output_index",
+        "second_content",
+        "extra_start",
+        "late_delta",
+    ],
+)
+def test_t19_one_streamed_assistant_message_must_match_completion(change):
+    from tests.test_gpu_peer import stream
+
+    data = summary()
+    raw = stream(data["model"], "ok")
+    marker = b"event: response.completed"
+    result = decode(raw.split(marker + b"\ndata: ")[1])
+    item = result["response"]["output"][0]
+    added = {
+        "type": "response.output_item.added",
+        "item": item | {"status": "in_progress", "content": []},
+    }
+    done = {"type": "response.output_item.done", "item": item}
+
+    def check(events):
+        note = b"".join(b"data: " + encode(event).encode() + b"\n\n" for event in events)
+        return gpu_reply.stream(data, raw.replace(marker, note + marker))
+
+    assert check([added, done]) == gpu_reply.stream(data, raw)
+    body = item["content"][0]
+    started = {
+        "type": "response.content_part.added",
+        "item_id": "m",
+        "part": {"type": "output_text", "text": ""},
+    }
+    delta = {"type": "response.output_text.delta", "item_id": "m", "delta": body["text"]}
+    final = {"type": "response.output_text.done", "item_id": "m", "text": body["text"]}
+    part = {"type": "response.content_part.done", "item_id": "m", "part": body}
+    assert check([added, started, delta, final, part, done]) == gpu_reply.stream(data, raw)
+    events = [added, done]
+    match change:
+        case "other_id":
+            added["item"]["id"] = "elsewhere"
+        case "text":
+            item["content"][0]["text"] = "different"
+        case "extra":
+            events.insert(0, done | {"item": item | {"id": "another"}})
+        case "duplicate":
+            events.append(done)
+        case "missing_done":
+            events.pop()
+        case "after":
+            events.reverse()
+        case "text_done":
+            events.insert(1, final | {"text": "different"})
+        case "part_done":
+            events.insert(1, part | {"part": body | {"text": "different"}})
+        case "part_type":
+            events.insert(1, part | {"part": body | {"type": "refusal"}})
+        case "other_delta":
+            events.insert(1, delta | {"delta": "different"})
+        case "late_delta":
+            events[1:1] = [final, delta]
+        case "repeat_end":
+            events[1:1] = [part, part]
+        case "output_index":
+            events.insert(1, delta | {"output_index": 1})
+        case "second_content":
+            events.insert(1, delta | {"content_index": 1})
+        case "extra_start":
+            added["item"]["content"] = [body | {"text": "different"}]
+        case "foreign_delta":
+            events.insert(
+                1, {"type": "response.output_text.delta", "item_id": "other", "delta": "x"}
+            )
+    with pytest.raises(Problem, match=gpu_reply.INVALID):
+        check(events)
+
+
 def test_t19_only_numerically_supported_closed_comparisons():
     data = summary()
     answer = {"candidate": "A", "evidence": ["A", "B"], "reason": "lower_peak"}
