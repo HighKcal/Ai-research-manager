@@ -158,6 +158,30 @@ def manifest(files):
     return "".join(f"{sha(files[name])}  {name}\n" for name in sorted(files)).encode()
 
 
+def patch_file(name, original, updated):
+    return "".join(
+        difflib.unified_diff(
+            original.decode().splitlines(True),
+            updated.decode().splitlines(True),
+            "a/" + name,
+            "b/" + name,
+        )
+    )
+
+
+def align_archive_fixture(combined):
+    """Keep the GPU preservation assertion when V1 supplies a real digest instead of 'hash'."""
+    name = "server/tests/test_archive.py"
+    original = combined[name]
+    old = b'        assert r["plan_hash"] == "hash"\n'
+    if old not in original or b"fingerprint(plan)" not in original:
+        return None
+    if sha(original) != "a1e1f9da591f7e2fabf70c12ac93720ada90155991eba6b882fd5a9bcc431acf":
+        raise ValueError("review the updated archive migration fixture")
+    combined[name] = original.replace(old, b'        assert r["plan_hash"] == fingerprint(plan)\n')
+    return patch_file(name, original, combined[name])
+
+
 def complete_test_streams(combined):
     """Make the in-memory GPU test double open the same streams as supervisor.enter."""
     name = "server/tests/test_gpu_queue.py"
@@ -169,14 +193,7 @@ def complete_test_streams(combined):
         raise ValueError("unexpected payload entry")
     added = b'        for stream in ("stdout", "stderr"):\n            (folder / stream).touch(exist_ok=False)\n'
     combined[name] = original.replace(before, added + before)
-    return "".join(
-        difflib.unified_diff(
-            original.decode().splitlines(True),
-            combined[name].decode().splitlines(True),
-            "a/" + name,
-            "b/" + name,
-        )
-    )
+    return patch_file(name, original, combined[name])
 
 
 def prepare(evidence, parent, develop, gpu, *, gpu_test_streams=False):
@@ -198,10 +215,14 @@ def prepare(evidence, parent, develop, gpu, *, gpu_test_streams=False):
         replay(work, combined, reviewed, dev_tree)
         replay(work, combined, tree(GPU), gpu_tree)
     raw = manifest(combined)
+    archive_patch = align_archive_fixture(combined)
     patch = complete_test_streams(combined) if gpu_test_streams else None
     destination = Path(tempfile.mkdtemp(prefix="airm-check-", dir=parent))
-    if patch:
+    if patch or archive_patch:
         (destination / "unadjusted.sha256").write_bytes(raw)
+    if archive_patch:
+        (destination / "archive-plan.patch").write_text(archive_patch)
+    if patch:
         (destination / "gpu-test-streams.patch").write_text(patch)
     write_tree(destination / "source", combined)
     for name, files in (("develop", dev_tree), ("gpu", gpu_tree), ("source", combined)):
@@ -209,8 +230,12 @@ def prepare(evidence, parent, develop, gpu, *, gpu_test_streams=False):
     report = (
         f"develop {dev_head}\ngpu {gpu_head}\nreview {fixed}\nsource {sha(manifest(combined))}\n"
     )
+    if patch or archive_patch:
+        report += f"unadjusted {sha(raw)}\n"
+    if archive_patch:
+        report += f"archive_patch {sha(archive_patch.encode())}\n"
     if patch:
-        report += f"unadjusted {sha(raw)}\nfixture_patch {sha(patch.encode())}\n"
+        report += f"fixture_patch {sha(patch.encode())}\n"
     (destination / "heads.txt").write_text(report)
     print(report + str(destination))
 

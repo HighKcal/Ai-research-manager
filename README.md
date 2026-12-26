@@ -131,7 +131,7 @@ export AIRM_COPY="$HOME/.local/share/airm-demo/backup-01"
 
 `read_only`, 스키마와 참조 파일 수, 누락·변경된 판본 수 `unavailable_editions`를 확인한다. 백업은 조회 전용이다. 검증값과 구독 비밀을 비우고 세션과 CUDA 시작 허용을 폐기한다. 백업을 `AIRM_HOME`으로 기동하거나 미결 큐를 재생하지 않는다. 구 스키마를 이관할 때는 별도의 새 위치로 `uv run --locked python -m airm migrate --backup-to "$HOME/.local/share/airm-demo/before-migration"`를 `server`에서 실행한다. 백업 확인 후 원 DB에 트랜잭션으로 적용한다. 실패하면 재기동 전에 원본과 사본의 스키마·참조를 확인한다.
 
-실행 중 저장된 계획과 시작·종료 기록을 원장과 대조하고, 시작한 실행은 빈 로그라도 `stdout`과 `stderr`가 모두 있어야 한다. `archive_plan`, `archive_stream_missing`, `archive_content_changed`, `evidence_missing`, `evidence_conflict`가 나오면 이관을 중지한다. 파일을 새로 만들거나 덮어쓰지 말고 원장과 해당 실행의 기존 보관본을 대조한다. 검증 실패로 남은 불완전한 사본은 그대로 두고 다시 시도할 때 새 대상 경로를 사용한다.
+배정 전이나 취소된 조건까지 모든 실행의 계획 해시·등록 범위·장치·코드 버전과 사본 목록 해시를 대조한다. 시작한 실행은 시작·종료 기록을 원장과 대조하고, 빈 로그라도 `stdout`과 `stderr`가 모두 있어야 한다. `archive_revision`, `archive_plan`, `archive_stream_missing`, `archive_content_changed`, `evidence_missing`, `evidence_conflict`가 나오면 이관을 중지한다. 파일을 새로 만들거나 덮어쓰지 말고 원장과 해당 실행의 기존 보관본을 대조한다. 검증 실패로 남은 불완전한 사본은 그대로 두고 다시 시도할 때 새 대상 경로를 사용한다.
 
 ## 6. 프로젝트와 실행 양식
 

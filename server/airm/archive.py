@@ -97,7 +97,6 @@ def run_evidence(root: Path, run: Record, files: dict[str, str | None], loc: str
     if run["consumed_at"] is not None:
         require(plan in files and run["actual"], "archive_plan", 409)
     if plan in files:
-        require(fingerprint(run["plan"]) == run["plan_hash"], "archive_plan", 409)
         files[plan] = fingerprint(
             {"run_id": run["run_id"], "plan": run["plan"], "hash": run["plan_hash"]}
         )
@@ -106,7 +105,13 @@ def run_evidence(root: Path, run: Record, files: dict[str, str | None], loc: str
 def records(db: DB, root: Path) -> tuple[dict[str, str | None], list[str]]:
     files: dict[str, str | None] = {}
     missing: list[str] = []
-    for rev in all_rows(db, "SELECT * FROM revisions"):
+    for rev in db.execute("SELECT * FROM revisions"):
+        require(
+            isinstance(rev["manifest"], dict)
+            and fingerprint(rev["manifest"]) == rev["content_hash"],
+            "archive_revision",
+            409,
+        )
         loc = "snapshots/" + rev["revision_id"] + "/"
         for name, sha in rev["manifest"]["files"].items():
             files[loc + relative(name)] = sha
@@ -115,7 +120,25 @@ def records(db: DB, root: Path) -> tuple[dict[str, str | None], list[str]]:
             for name, sha in (c["sealed_files"] or {}).items():
                 files["work/" + c["conversation_id"] + "/" + relative(name)] = sha
     if version(db) >= 3:
-        for run in all_rows(db, "SELECT * FROM runs WHERE token IS NOT NULL"):
+        # Queued and cancelled runs already have a fixed plan but no execution folder.
+        # Compare only the saved records. Archiving never needs the live research tree.
+        for run in db.execute(
+            "SELECT r.*,v.content_hash,p.scope_hash FROM runs r "
+            "JOIN revisions v USING(project_id,revision_id) JOIN projects p USING(project_id)"
+        ):
+            plan = run["plan"]
+            require(
+                isinstance(plan, dict)
+                and fingerprint(plan) == run["plan_hash"]
+                and all(
+                    plan.get(k) == run[k]
+                    for k in ("revision_id", "device", "content_hash", "scope_hash")
+                ),
+                "archive_plan",
+                409,
+            )
+            if run["token"] is None:
+                continue
             loc = "runs/" + relative(run["run_id"]) + "/"
             folder = root / loc
             if folder.exists():

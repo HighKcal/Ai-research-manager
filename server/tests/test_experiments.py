@@ -5,8 +5,8 @@ from threading import Barrier
 
 import pytest
 
-from airm import devices, units
-from airm.common import Problem, encode, uid
+from airm import archive, devices, units
+from airm.common import Problem, encode, fingerprint, uid
 from airm.jobs import block, reserve, run_row, slot, update
 from airm.results import collect, compare
 from airm.scheduler import Scheduler, boot_check, finalize, mark_unknown
@@ -91,6 +91,40 @@ def claim(db, row):
 def reserve_one(lab, key):
     with lab.store.tx(True) as db:
         return reserve(db, run_row(db, key))
+
+
+@pytest.mark.parametrize("damage", ["manifest", "seed", "revision", "device", "scope", "content"])
+def test_backup_checks_records_before_allocation(lab, queue, damage):
+    url, create = queue
+    (key,) = lab.pc.post(url, **create(1))["run_ids"]
+    assert archive.offline(lab.store, lab.path / "intact")["read_only"]
+    with lab.store.tx(True) as db:
+        row = run_row(db, key)
+        assert row["state"] == "queued" and row["token"] is None
+        if damage == "manifest":
+            db.execute(
+                "UPDATE revisions SET manifest_json=json_set(manifest_json,'$.branch','other') "
+                "WHERE revision_id=?",
+                (row["revision_id"],),
+            )
+        elif damage == "seed":
+            db.execute("UPDATE runs SET plan_json=json_set(plan_json,'$.seed',91)")
+        else:
+            # A valid hash for a different registration must not certify this run.
+            column = {
+                "revision": "revision_id",
+                "scope": "scope_hash",
+                "content": "content_hash",
+                "device": "device",
+            }[damage]
+            plan = row["plan"] | {column: "gpu" if damage == "device" else uid()}
+            db.execute("UPDATE runs SET plan_json=?,plan_hash=?", (encode(plan), fingerprint(plan)))
+    error = "archive_revision" if damage == "manifest" else "archive_plan"
+    with pytest.raises(Problem, match=error):
+        archive.offline(lab.store, lab.path / "after")
+    assert archive.verify(lab.path / "intact")["read_only"]
+    with lab.store.tx() as db:
+        assert run_row(db, key)["state"] == "queued" and not slot(db)["run_id"]
 
 
 def test_batch_input_all_or_nothing_and_replay(lab, queue):

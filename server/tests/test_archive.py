@@ -5,7 +5,7 @@ import pytest
 
 from airm import archive
 from airm.access import create_device
-from airm.common import Problem, digest, encode, now, uid
+from airm.common import Problem, digest, encode, fingerprint, now, uid
 from airm.db import MIGRATIONS, Store, one, version
 from airm.files import materialize
 from tests.test_conversations import Demo
@@ -89,6 +89,13 @@ def test_old_schema_and_transactional_migration_failure(tmp_path, monkeypatch, p
     project, root, rev, batch, run = [uid() for _ in range(5)]
     stamp = now()
     data = b"example\n"
+    manifest = {"files": {"code/file.py": digest(data)}}
+    plan = {
+        "revision_id": rev,
+        "device": "cpu",
+        "content_hash": fingerprint(manifest),
+        "scope_hash": "scope",
+    }
     materialize(store.root / "snapshots" / rev, {"code/file.py": data})
     with store.tx(True, migrate=True) as db:
         device = create_device(db, "admin", "fixture")[0]
@@ -102,15 +109,15 @@ def test_old_schema_and_transactional_migration_failure(tmp_path, monkeypatch, p
         )
         db.execute(
             "INSERT INTO revisions VALUES(?,?,?,?,?,1)",
-            (rev, project, encode({"files": {"code/file.py": digest(data)}}), "hash", stamp),
+            (rev, project, encode(manifest), fingerprint(manifest), stamp),
         )
         db.execute(
             "INSERT INTO batches VALUES(?,?,'previous',?,?,1)", (batch, project, device, stamp)
         )
         db.execute(
             "INSERT INTO runs(run_id,project_id,batch_id,position,device_id,name,device,revision_id,plan_json,plan_hash,created_at)"
-            " VALUES(?,?,?,1,?,'saved','cpu',?,'{}','hash',?)",
-            (run, project, batch, device, rev, stamp),
+            " VALUES(?,?,?,1,?,'saved','cpu',?,?,?,?)",
+            (run, project, batch, device, rev, encode(plan), fingerprint(plan), stamp),
         )
     with pytest.raises(Problem, match="provide_backup_destination"):
         archive.offline(store, None, migrate=True)
@@ -130,6 +137,8 @@ def test_old_schema_and_transactional_migration_failure(tmp_path, monkeypatch, p
         )
     assert archive.verify(copy)["schema"] == previous
     with archive.readonly(copy) as db:
+        saved_plan = one(db, "SELECT plan_json, plan_hash FROM runs")
+        assert saved_plan == {"plan": plan, "plan_hash": fingerprint(plan)}
         assert (
             one(db, "SELECT * FROM runs")["revision_id"] == rev
             and one(db, "SELECT paused FROM control")["paused"]
@@ -146,6 +155,8 @@ def test_old_schema_and_transactional_migration_failure(tmp_path, monkeypatch, p
             rev,
             project,
         )
+        assert r["plan"] == saved_plan["plan"] and r["plan_hash"] == saved_plan["plan_hash"]
+        assert r["manifest"] == manifest and r["content_hash"] == fingerprint(manifest)
         assert version(db) == len(MIGRATIONS)
         assert db.execute("SELECT standalone FROM sessions").fetchall() == []
         assert db.execute("SELECT * FROM training_permits").fetchall() == []
