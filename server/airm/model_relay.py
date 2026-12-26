@@ -323,6 +323,7 @@ class Projection:
     request: Callable[[bytes], bytes]
     check_stream: Callable[[bytes], None]
     before_contact: Callable[[bool], None]
+    received: Callable[[bool, int], None]
 
 
 @dataclass
@@ -414,6 +415,8 @@ def handler(grant: Record, reserve: Reserve, connect: Open, routing: Routing | N
                         )
                         relay.stream = getattr(client, "sock", None)
                         reply = client.getresponse()
+                        if routing.projection:
+                            routing.projection.received(False, reply.status)
                         require(
                             reply.status == 200
                             and reply.getheader("Content-Type", "").split(";")[0]
@@ -521,6 +524,8 @@ def handler(grant: Record, reserve: Reserve, connect: Open, routing: Routing | N
                     relay.stream = getattr(client, "sock", None)
                     require(not relay.stopping.is_set(), "relay_closed", 403)
                     reply = client.getresponse()
+                    if projection:
+                        projection.received(True, reply.status)
                     # Do not forward private headers, authentication errors or redirect bodies.
                     if reply.status != 200:
                         relay.failure = (

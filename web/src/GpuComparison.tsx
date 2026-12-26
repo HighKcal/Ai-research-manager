@@ -23,6 +23,7 @@ type Consultation = {
   consent_hash?: string;
   requests_left: number;
   contacts: number;
+  refusal?: { stage: "account" | "model"; status: number } | null;
   expires_at: number;
   source_run_id: string;
   wire: string;
@@ -60,6 +61,19 @@ const message = {
   lower_peak: "시험에서 관측한 최대 메모리가 더 낮았습니다.",
   tie: "반올림한 처리량과 최대 메모리가 같았습니다.",
 };
+
+function comparisonStatus(record: Consultation) {
+  if (record.state === "requested")
+    return "조언 확인 중 · 다시 보내지 않습니다";
+  if (record.state === "verified" && record.result)
+    return "수치 근거 검증 완료";
+  const refusal = record.refusal;
+  if (!refusal) return adviceStatus(record.state);
+  const stage =
+    refusal.stage === "account" ? "계정 확인 요청" : "계정 확인 후 모델 요청";
+  const reason = refusal.status === 429 ? "한도 도달" : "거절";
+  return `${stage} ${reason} (HTTP ${refusal.status}) · 다시 보내지 않습니다`;
+}
 
 type Props = { w: Workspace; plan: GPUPlan };
 
@@ -328,15 +342,17 @@ function Inspector({ w, plan, close }: Props & { close: () => void }) {
               {record && record.state !== "ready" && (
                 <>
                   <p role="status">
-                    {record.state === "requested"
-                      ? "조언 확인 중 · 다시 보내지 않습니다"
-                      : result
-                        ? "수치 근거 검증 완료"
-                        : adviceStatus(record.state)}
+                    <span className={record.refusal ? "error" : undefined}>
+                      {comparisonStatus(record)}
+                    </span>
                   </p>
                   <p>
-                    전송 시도 기록 {record.contacts}/2회 · 도달과 응답 확인은
-                    별도입니다.
+                    전송 시도 기록 {record.contacts}/2회 ·{" "}
+                    {record.refusal?.stage === "account"
+                      ? "모델 요청은 보내지 않았습니다."
+                      : record.refusal
+                        ? "조언을 받지 못해 로컬 결과를 유지합니다."
+                        : "도달과 응답 확인은 별도입니다."}
                   </p>
                   {result && (
                     <>

@@ -4,6 +4,7 @@ import sqlite3
 import subprocess
 import tempfile
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 from . import codex_account, codex_isolation, gpu_advice, gpu_profiles, gpu_reply, live
@@ -140,7 +141,12 @@ def reserve(active: live.Active, ticket: Record, stopped: threading.Event, sha: 
         metrics.stages(db, row)
 
 
-def exchange(active: live.Active, row: Record, stopped: threading.Event) -> Record:
+def exchange(
+    active: live.Active,
+    row: Record,
+    stopped: threading.Event,
+    received: Callable[[bool, int], None],
+) -> Record:
     """Run a fresh isolated peer with a disposable empty workspace and no actionable channel."""
     grant = active.permit
     store = active.store
@@ -186,7 +192,7 @@ def exchange(active: live.Active, row: Record, stopped: threading.Event) -> Reco
     routing = Routing(
         lambda auth: codex_account.credential(store, grant, authorization=auth),
         lambda: reserve(active, ticket, stopped, None),
-        projection=Projection(project, validate, before_contact),
+        projection=Projection(project, validate, before_contact, received),
     )
     with tempfile.TemporaryDirectory(dir=store.root / "secrets") as name:
         folder = Path(name)
@@ -250,6 +256,16 @@ def once(active: live.Active, stopped: threading.Event):
         ticket = consult.bound(pending)
     state = "stale"
     claimed = False
+    refusal: str | None = None
+
+    def received(post: bool, status: int):
+        # Observe the upstream before sending anything to the local peer. Its
+        # disconnect may replace the relay error but cannot erase this response.
+        nonlocal refusal
+        kind = f"gpu_http_{'model' if post else 'account'}_{status}"
+        if refusal is None and kind in metrics.REFUSALS:
+            refusal = kind
+
     try:
         with store.tx() as db:
             row = check(db, active, ticket, stopped)
@@ -270,7 +286,7 @@ def once(active: live.Active, stopped: threading.Event):
             row = consult.get(db, row["conversation_id"])
         claimed = True
         state = "unknown"
-        raw = exchange(active, row, stopped)
+        raw = exchange(active, row, stopped, received)
         state = "stale"
         gpu_profiles.verify(store, p, rev)
         with store.tx(True) as db:
@@ -281,8 +297,10 @@ def once(active: live.Active, stopped: threading.Event):
             consult.finish(db, row, "verified", answer)
         return
     except ERRORS as error:
-        # Never retain or report transport diagnostics, account fields or untrusted output.
-        if isinstance(error, Problem):
+        # Retain only the fixed route/status, never a diagnostic, account field or body.
+        if refusal:
+            state = "limited" if metrics.REFUSALS[refusal][1] == 429 else "unknown"
+        elif isinstance(error, Problem):
             if error.status == 429:
                 state = "limited"
             elif error.code in (gpu_reply.INVALID, metrics.INVALID, gpu_advice.ERR):
@@ -297,6 +315,13 @@ def once(active: live.Active, stopped: threading.Event):
             and (claimed or row["attempted_at"] is None)
         ):
             consult.finish(db, row, state)
+            if refusal:
+                saved = consult.get(db, row["conversation_id"])
+                if saved["state"] == state and saved["ended_at"] <= now():
+                    event(
+                        db, refusal, saved["conversation_id"], saved["version"], saved["project_id"]
+                    )
+                    metrics.contacts(db, saved)
 
 
 def process(active: live.Active, stopped: threading.Event):

@@ -7,7 +7,7 @@ from typing import cast
 
 import pytest
 
-from airm import codex_account, codex_isolation, gpu_consult, gpu_exchange, model_relay
+from airm import codex_account, codex_isolation, gpu_consult, gpu_exchange, gpu_metrics, model_relay
 from airm.common import Problem, decode, encode
 from tests.test_gpu_exchange import Comparison
 
@@ -94,9 +94,13 @@ class Fake:
                     assert c.permit.status(db)["requests_left"] == 0
                     gpu_consult.check_record(db, r)
                 contacts.append((method, body))
-                self.status = (
-                    429 if case == ("model_limit" if self.post else "account_limit") else 200
-                )
+                stage = "model" if self.post else "account"
+                self.status = {
+                    **{f"{stage}_{code}": code for code in (400, 401, 403, 404, 422, 426, 429)},
+                    stage + "_limit": 429,
+                    stage + "_refused": 400 if self.post else 403,
+                    stage + "_upstream": 503,
+                }.get(case, 200)
 
             def getresponse(self):
                 return self
@@ -105,6 +109,7 @@ class Fake:
                 return "text/event-stream" if self.post else "application/json"
 
             def read(self, size):
+                assert self.status == 200, "never read the upstream error body"
                 if self.post:
                     return stream(c.permit.model, case)
                 if case == "revoked":
@@ -136,6 +141,10 @@ class Fake:
         ("ok", "verified", 2),
         ("bootstrap", "verified", 2),
         ("unexpected_path", "unknown", 1),
+        ("account_upstream", "unknown", 1),
+        ("account_refused", "unknown", 1),
+        ("model_refused", "unknown", 2),
+        ("model_upstream", "unknown", 2),
         ("account_limit", "limited", 1),
         ("model_limit", "limited", 2),
         ("plan", "unknown", 1),
@@ -174,6 +183,20 @@ def test_t19_static_summary_over_real_local_relay(lab, monkeypatch, case, expect
         k not in encode(result)
         for k in ("private", "fixture-only", "test-turn", "test-thread", "test-item")
     )
+    refusal = {
+        "account_refused": {"stage": "account", "status": 403},
+        "model_refused": {"stage": "model", "status": 400},
+        "account_limit": {"stage": "account", "status": 429},
+        "model_limit": {"stage": "model", "status": 429},
+    }.get(case)
+    assert result.get("refusal") == refusal
+    if refusal:
+        assert c.preview()["advice"]["refusal"] == refusal
+        for client in (c.pc, lab.phone):
+            feed = client.get("/changes?after=0&limit=500")
+            assert not feed["more"] and "gpu_http_" not in encode(feed)
+            assert client.get(f"/changes?after={feed['next']}")["changes"] == []
+        lab.phone.get(c.path + "?mode=gpu_metrics&project_id=" + c.pid, 403)
     if case in ("ok", "bootstrap"):
         assert result["result"]["candidate"] == "B" and len(result["result"]["peer_hash"]) == 64
         assert c.preview()["advice"]["result_hash"] == result["result_hash"]
@@ -234,15 +257,71 @@ def test_t19_reject_contact_and_end_clock_rollback(lab, monkeypatch):
             db.execute("RELEASE pristine")
 
 
-@pytest.mark.parametrize("stage", ["review", "pending", "verified", "lost"])
+@pytest.mark.parametrize(
+    ("stage", "status"),
+    [
+        *(("model", code) for code in (400, 401, 403, 404, 422, 426, 429)),
+        *(("account", code) for code in (401, 403, 429)),
+    ],
+)
+def test_t19_http_refusal_survives_local_broken_pipe(lab, monkeypatch, stage, status):
+    c = Comparison(lab, monkeypatch).open()
+    fake = Fake(c, monkeypatch, f"{stage}_{status}")
+    handler = model_relay.handler
+    lost = []
+
+    def broken(*args):
+        class Disconnected(handler(*args)):
+            def send_error(self, code, *args, **kwargs):
+                lost.append(code)
+                raise BrokenPipeError
+
+        return Disconnected
+
+    monkeypatch.setattr(model_relay, "handler", broken)
+    c.submit()
+    result = fake.run(c)
+    assert lost and len(fake.contacts) == (2 if stage == "model" else 1)
+    assert result.get("refusal") == {"stage": stage, "status": status}
+    assert result["state"] == ("limited" if status == 429 else "unknown")
+    c.check(1)
+
+
+def test_t19_http_refusal_must_match_final_contact_and_receipt(lab, monkeypatch):
+    c = Comparison(lab, monkeypatch).open()
+    fake = Fake(c, monkeypatch, "model_refused")
+    c.submit()
+    assert fake.run(c)["refusal"] == {"stage": "model", "status": 400}
+    with c.store.tx(True) as db:
+        for change in (
+            "UPDATE changes SET occurred_at=0",
+            "UPDATE changes SET version=1",
+            "UPDATE changes SET kind='gpu_http_account_403.changed'",
+            "UPDATE changes SET kind='gpu_http_model_429.changed'",
+            "UPDATE changes SET kind='gpu_http_model_999.changed'",
+            (
+                "INSERT INTO changes(kind,project_id,entity_id,version,occurred_at) "
+                "SELECT kind,project_id,entity_id,version,occurred_at FROM changes"
+            ),
+        ):
+            db.execute("SAVEPOINT before_damage")
+            db.execute(change + " WHERE kind GLOB 'gpu_http_*'")
+            with pytest.raises(Problem):
+                gpu_consult.check_records(db)
+            db.execute("ROLLBACK TO before_damage")
+            db.execute("RELEASE before_damage")
+    c.check(1)
+
+
+@pytest.mark.parametrize("stage", ["review", "pending", "verified", "lost", "refused"])
 def test_t19_t21_gpu_comparison_cannot_send_from_a_backup(lab, monkeypatch, stage):
     from airm import archive
 
     c = Comparison(lab, monkeypatch).open()
-    fake = Fake(c, monkeypatch, "loss_after" if stage == "lost" else "ok")
+    fake = Fake(c, monkeypatch, {"lost": "loss_after", "refused": "model_refused"}.get(stage, "ok"))
     if stage != "review":
         c.submit()
-    if stage in ("verified", "lost"):
+    if stage in ("verified", "lost", "refused"):
         fake.run(c)
     dest = lab.path / "preserved"
     assert archive.offline(c.store, dest)["read_only"]
@@ -256,11 +335,14 @@ def test_t19_t21_gpu_comparison_cannot_send_from_a_backup(lab, monkeypatch, stag
                 "pending": "unknown",
                 "verified": "verified",
                 "lost": "unknown",
+                "refused": "unknown",
             }[stage]
         )
+        if stage == "refused":
+            assert gpu_metrics.contacts(db, record) == (2, {"stage": "model", "status": 400})
         assert c.permit.status(db)["requests_left"] == (2 if stage == "review" else 0)
     assert not (dest / "secrets" / "codex.json").exists()
-    assert len(fake.contacts) == (2 if stage in ("verified", "lost") else 0)
+    assert len(fake.contacts) == (2 if stage in ("verified", "lost", "refused") else 0)
 
 
 @pytest.mark.parametrize("already_recorded", [False, True])
