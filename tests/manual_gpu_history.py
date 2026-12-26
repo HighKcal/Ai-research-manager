@@ -61,18 +61,45 @@ def inventory(root: Path, *, backup: bool = False):
     return fingerprint([rows, fields]), fingerprint(files), len(files), len(rows["artifacts"])
 
 
-def view(client, key):
+def expect_timing(attempt, summary):
+    """Predict the new fields from the previous copy's sealed run, never the target."""
+    measurement = attempt["measurement"]
+    assert {"tokens", "timed_ms", "timed_units"}.isdisjoint(measurement)
+    assert measurement["source"] == summary["source"] == "simulated"
+    assert measurement["quality"] == summary["quality"] == "complete"
+    report = summary["details"]["report"]
+    verdict = attempt["verdict"]
+    assert verdict in ("passed", "completed", "checkpoint_exit")
+    status = "checkpoint_exit" if verdict == "checkpoint_exit" else "verified"
+    assert measurement["report_status"] == report["status"] == status
+    assert report["timed_ms"] > 0 and 0 < report["timed_units"] <= report["tokens"]
+    # A resumed report includes earlier tokens, but this attempt only ran the suffix.
+    tokens = report["tokens"]
+    if attempt["purpose"] == "resume":
+        assert report["timed_units"] < tokens == measurement["combined"]["tokens"]
+        tokens = report["timed_units"]
+    measurement.update(
+        timed_ms=report["timed_ms"], timed_units=report["timed_units"], tokens=tokens
+    )
+
+
+def view(client, key, *, add_timing=False):
     from airm.common import fingerprint, now
 
     stamp = now()
     plan = client.get("/gpu-plans/" + key)
     assert stamp <= plan.pop("server_time") <= now()
     assert plan["gpu_plan_id"] == key and plan["state"] == "completed"
+    if add_timing:
+        assert {"includes_simulation", "effective"}.isdisjoint(plan["cost"])
+        plan["cost"].update(includes_simulation=True, effective=None)
     runs = {}
     for attempt in plan["attempts"]:
         run_id = attempt["run_id"]
         run = client.get("/runs/" + run_id)
         assert run_id not in runs and run["run_id"] == run_id
+        if add_timing:
+            expect_timing(attempt, run["gpu_summary"])
         runs[run_id] = [run[k] for k in ("state", "exit_code", "metrics", "gpu_summary")]
     return fingerprint([plan, runs])
 
@@ -84,6 +111,8 @@ def test_previous_plan(lab, monkeypatch, case, count):
     from airm.common import PLATFORM
 
     target = Path(os.environ["AIRM_TEST_GPU_COPY"])
+    timing = os.environ.get("AIRM_TEST_EXPECT_TIMING", "0")
+    assert timing in ("0", "1")
     assert target.is_absolute() and target.resolve(strict=True) == target and target != PLATFORM
     for source in (PLATFORM, target):
         assert source.name == "source" and (source.parent / "heads.txt").is_file()
@@ -99,6 +128,10 @@ def test_previous_plan(lab, monkeypatch, case, count):
     assert len(plan["attempts"]) == count
     old = view(lab.pc, key)
     assert old == view(lab.phone, key)
+    expected = old
+    if timing == "1":
+        expected = view(lab.pc, key, add_timing=True)
+        assert expected != old and expected == view(lab.phone, key, add_timing=True)
     source = lab.store.root
     assert not any(p.is_symlink() for p in source.rglob("*"))
     original = inventory(source)
@@ -108,7 +141,7 @@ def test_previous_plan(lab, monkeypatch, case, count):
     assert inventory(archive, backup=True) == original
     shutil.copytree(source, lab.path / "copy")
     # Only credentials of this disposable fixture cross the anonymous pipe.
-    packet = [str(lab.path), key, lab.admin_secret, lab.mobile_secret, old, original, receipt]
+    packet = [str(lab.path), key, lab.admin_secret, lab.mobile_secret, expected, original, receipt]
     subprocess.run(
         [target / "server/.venv/bin/python", "-B", Path(__file__).resolve()],
         cwd=target / "server",
@@ -126,12 +159,12 @@ def compare():
     from airm.db import Store
     from tests.support import ORIGIN, Client
 
-    path, key, pc, phone, old, original, receipt = json.load(sys.stdin)
+    path, key, pc, phone, expected, original, receipt = json.load(sys.stdin)
     store = Store(Path(path) / "copy")
     assert inventory(store.root) == tuple(original)
     assert command(store, "verify-backup", Path(path) / "prior") == receipt
     for secret in (pc, phone):
-        assert view(Client(build(Boundary(store, ORIGIN)), secret), key) == old
+        assert view(Client(build(Boundary(store, ORIGIN)), secret), key) == expected
     archive = Path(path) / "current"
     assert command(store, "backup", archive) == receipt
     assert command(store, "verify-backup", archive) == receipt
