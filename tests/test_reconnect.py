@@ -11,7 +11,7 @@ from airm import notices
 from airm.access import create_device
 from airm.db import one, seq
 from tests.support import Client
-from tests.test_conversations import Demo
+from tests.test_conversations import Demo, scope
 from tests.test_notices import Phone
 
 
@@ -112,6 +112,127 @@ def test_notification_entry_uses_only_three_read_endpoints(lab, services, browse
         page.goto(services.origin + "/#notice")
         expect(page.get_by_role("heading", name="받은함", exact=True)).to_be_visible()
         assert not submitted(calls)
+
+
+@pytest.mark.parametrize("first", ["pc", "mobile", "competing"])
+def test_opposing_browser_decisions_and_processed_notice(lab, services, browser, ticket, first):
+    d, ref = ticket
+    request = d.req()
+    path = f"/requests/{d.rid}/decisions"
+    with (
+        browser.new_context(viewport={"width": 1280, "height": 800}) as desktop,
+        browser.new_context(
+            viewport={"width": 360, "height": 740}, has_touch=True, is_mobile=True
+        ) as mobile,
+    ):
+        pages = pc, phone = desktop.new_page(), mobile.new_page()
+        calls = []
+        for page, secret in zip(pages, [lab.admin_secret, lab.mobile_secret], strict=True):
+            sign(page, services.origin, secret)
+            controlled(page)
+            calls.append(traffic(page))
+            if page is pc:
+                page.goto(f"{services.origin}/#inbox/{d.p}/{d.rid}")
+            else:
+                page.goto(services.origin + "/#notice//" + ref)
+                expect(button(page, "거절")).to_have_count(0)
+                button(page, "받은함에서 검토").tap()
+            expect(button(page, "한 번 허용")).to_be_enabled()
+            expect(button(page, "거절")).to_be_enabled()
+            # Real requests reach the API. Hold the HTTP results at the browser
+            # until both clicks are outstanding, then lose the winning response.
+            page.evaluate(
+                """path => {
+                    const send = window.fetch;
+                    const gate = new Promise(resolve => {window.finish = resolve});
+                    window.fetch = async (url, options) => {
+                        if (url !== path || options?.method !== "POST") return send(url, options);
+                        const response = await send(url, options);
+                        await gate;
+                        if (response.ok) throw new TypeError("response lost");
+                        return response;
+                    };
+                }""",
+                "/api/v1" + path,
+            )
+
+        def click(page):
+            with page.expect_request("**/api/v1" + path) as sent:
+                if page is pc:
+                    button(pc, "한 번 허용").click()
+                else:
+                    button(phone, "거절").tap()
+            return sent.value
+
+        if first == "competing":
+            with lab.store.tx(True):
+                sent = [click(page) for page in pages]
+        else:
+            order = pages if first == "pc" else pages[::-1]
+            winner = click(order[0])
+            assert winner.response().status == 200
+            other = click(order[1])
+            sent = [winner, other] if first == "pc" else [other, winner]
+        statuses = [req.response().status for req in sent]
+        bodies = [req.post_data_json for req in sent]
+        assert sorted(statuses) == [200, 409]
+        won = statuses.index(200)
+        if first != "competing":
+            assert won == int(first == "mobile")
+        for idx, body in enumerate(bodies):
+            assert body == {
+                **scope(request),
+                "op_id": body["op_id"],
+                "decision": ("accept", "decline")[idx],
+            }
+        assert bodies[0]["op_id"] != bodies[1]["op_id"]
+        assert d.marker() == "first\n"
+        assert d.req()["delivery"] == "none"
+        stages = []
+        d.actor.hook = stages.append
+        d.until(lambda: d.c()["state"] == "idle")
+        assert stages.count("attempted") == stages.count("after_write") == 1
+        final = d.req()
+        assert final["decision_by"] == (lab.pc, lab.phone)[won].auth["device_id"]
+        assert final["item_state"] == ("completed", "declined")[won]
+        assert (
+            final["decided_at"]
+            <= final["attempted_at"]
+            <= final["written_at"]
+            <= final["closed_at"]
+        )
+        with lab.store.tx() as db:
+            (receipt,) = db.execute(
+                "SELECT op_id FROM operations WHERE op_id IN (?,?)", [b["op_id"] for b in bodies]
+            ).fetchall()
+            assert receipt["op_id"] == bodies[won]["op_id"]
+            before = seq(db)
+        for idx, page in enumerate(pages):
+            page.evaluate("window.finish()")
+            expect(page.locator(".outcome")).to_contain_text(("결정 · 허용", "결정 · 거절")[won])
+            expect(page.locator(".outcome")).to_contain_text("사본 · 일치")
+            expect(button(page, "거절")).to_have_count(0)
+            assert not page.evaluate("sessionStorage.getItem('airm.pending')")
+            if idx == won:
+                assert ("GET", "/operations/" + receipt["op_id"]) in calls[idx]
+        mobile.set_offline(True)
+        expect(phone.get_by_text("화면이 잠겼습니다")).to_be_visible()
+        services.stop("api")
+        services.start("api")
+        mobile.set_offline(False)
+        pc.reload()
+        for page in pages:
+            expect(page.locator(".outcome")).to_contain_text("전송 · 송신 완료")
+        phone.goto(services.origin + "/#notice//" + ref)
+        expect(phone.locator(".outcome")).to_contain_text(("결정 · 허용", "결정 · 거절")[won])
+        assert [submitted(c) for c in calls] == [[path], [path]]
+        assert (
+            d.req()["version"] == lab.phone.get("/requests/" + d.rid)["version"] == final["version"]
+        )
+        assert d.marker() == "first\n" + ("AIRM checked\n" if won == 0 else "")
+        assert (lab.path / "P" / "line.txt").read_text() == "first\n"
+        with lab.store.tx() as db:
+            assert seq(db) == before
 
 
 def test_processed_notice_after_project_archive_returns_to_read_only_inbox(

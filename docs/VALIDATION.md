@@ -29,6 +29,12 @@
 
 `server/`의 `uv run --locked pytest tests/test_core.py tests/test_experiments.py tests/test_conversations.py -q` 117건, 교체 경로 재등록을 추가한 `tests/test_experiments.py -k withdraw` 2건, `../tests/test_reconnect.py -k 'registration or response_loss or notification'` 7건 통과. 첫 브라우저 검사에서 두 제목을 동시에 찾던 선택자를 정확한 제목으로 고쳤다. 실제 PC Chrome에서 폴더 이동 후 잠금, 유실 키 조회, 복원 확인과 중단·닫기·보관을 대조했다. 복원 조회 중 쓰기 0건, 모의 승인 송신 0건, 원본·교체 폴더 불변, 재등록은 별도 프로젝트다. 웹 29건, 타입 검사, 빌드, Prettier, Pyright와 Ruff 통과.
 
+### A·D 두 브라우저의 승인 경합과 응답 유실
+
+`server/`에서 `uv run --locked pytest ../tests/test_reconnect.py -k opposing -q`로 독립 DB 3건을 두 번 확인했다. 1280px PC Chrome은 허용, 360px 터치 모의 Chrome은 모의 알림에서 받은함으로 이동한 뒤 거절했다. PC 선착·모바일 선착은 두 화면이 결과를 받기 전 도착 순서를 바꾸고, 동시 사례는 SQLite 쓰기 잠금 중 두 HTTP 요청을 모두 보냈다. 두 요청의 대상·버전·세대는 같고 제출 키는 다르다. 첫 검사의 문자열 평가가 CSP에서 거부돼 실제 브라우저 요청 객체로 응답을 확인했다.
+
+각각 200·409, 기록된 키 1개다. 성공한 화면에는 HTTP 응답 유실을 주입했다. 모의 stdio에서 시도와 쓰기가 각 1번이고 해제와 항목 종료가 확인됐다. 허용 때만 사본에 한 줄이 추가됐고 원본은 그대로였다. 오프라인 전환과 API 재기동, 처리한 알림 재열기 뒤 두 화면의 결정·송신·사본 상태, API 버전과 원장 순번이 수렴했다. 각 화면에서 최초 결정 외 추가 제출은 없었다.
+
 ## S7 최종 회귀와 재현
 
 2026-12-25 KST, `develop`의 구현 기준 `74e066a`. Ubuntu 26.04.1 LTS x86_64, systemd 259, Bubblewrap 0.11.1, Python 3.14.4·SQLite 3.46.1, uv 0.14.0, FastAPI 0.168.4, Node 26.15.1·npm 11.21.3, React 19.3.1·Vite 8.4.6, Chrome 159.0.8154.112와 Playwright 1.66.1에서 확인했다. [요구별 대조](#요구별-대조)는 현재 판정이며 아래 과거 재현 사례의 수치와 합산하지 않는다.
