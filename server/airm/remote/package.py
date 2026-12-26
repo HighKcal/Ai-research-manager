@@ -48,6 +48,7 @@ def sources():
             "server/pyproject.toml",
             "server/uv.lock",
             "configs/gpu_check.py",
+            "configs/training/project.example.json",
             "configs/training/pyproject.toml",
             "configs/training/train.py",
             "configs/training/uv.lock",

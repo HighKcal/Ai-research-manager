@@ -82,6 +82,37 @@ def test_no_embedded_example_key_can_enter_the_archive(tmp_path, newline):
     assert not (tmp_path / "example.pyz").exists()
 
 
+def test_packaged_training_config_without_installed_runtime(isolate, lab, releases):
+    """Validate the same form as V1 before reporting a missing optional environment."""
+    from airm import training
+    from airm.common import decode, encode
+
+    pc.install(isolate, releases[0][0])
+    project = lab.path / "training"
+    project.mkdir()
+    for name in ("train.py", "synthetic.json"):
+        (project / name).write_bytes((training.ROOT / name).read_bytes())
+    spec = decode((training.ROOT / "project.example.json").read_bytes())
+    spec["root"] = str(project)
+    form = lab.path / "example.json"
+    try:
+        for rate, reason in [("0.02", "training_form"), ("0.01", "training_not_installed")]:
+            spec["parameters"]["lr"][0] = rate
+            form.write_text(encode(spec))
+            check = subprocess.run(
+                [isolate / pc.APP, "airm", "allow", form],
+                check=False,
+                capture_output=True,
+                timeout=20,
+            )
+            assert check.returncode == 2 and check.stderr.rstrip().endswith(reason.encode())
+        with lab.store.tx() as db:
+            assert not db.execute("SELECT 1 FROM roots").fetchone()
+            assert not db.execute("SELECT 1 FROM training_permits").fetchone()
+    finally:
+        pc.uninstall(isolate, pc.state(isolate))
+
+
 def test_repeated_install_rollback_and_preserve_database(isolate, lab, releases):
     (first, a), (second, b) = releases
     root = isolate
