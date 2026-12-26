@@ -545,6 +545,58 @@ def test_cold_notification_offline_and_expired_session(phone, lab, services):
     assert not errors and not (lab.store.root / "delivery-2").exists()
 
 
+def test_cold_reconnect_before_private_route_is_ready(phone, lab):
+    """The one online event can arrive before the private route is usable."""
+    phone.page.close()
+    with lab.store.tx(True) as db:
+        assert (
+            db.execute(
+                "UPDATE sessions SET expires_at=created_at WHERE standalone=1 AND audience=?",
+                (phone.origin,),
+            ).rowcount
+            == 1
+        )
+        before = seq(db)
+    page = phone.context.new_page()
+    page.add_init_script(
+        """Object.defineProperty(navigator,'standalone',{value:true});
+        Object.defineProperty(navigator,'onLine',{value:true});
+        window.addEventListener('online', event => {
+          if (event.isTrusted) event.stopImmediatePropagation();
+        }, true);"""
+    )
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    calls = traffic(page)
+    navigations = []
+
+    def observe(response):
+        if response.request.is_navigation_request():
+            navigations.append((response.request.method, response.status))
+
+    page.on("response", observe)
+    url = phone.origin + "/#notice//" + uid()
+    phone.context.set_offline(True)
+    first = page.goto(url, wait_until="domcontentloaded")
+    assert first and first.status == 503
+    expect(page.get_by_text("연결이 끊겼습니다")).to_be_visible()
+    with page.expect_response(lambda r: r.request.is_navigation_request()) as reload:
+        page.evaluate("() => { window.firstPage=true; window.dispatchEvent(new Event('online')) }")
+    assert reload.value.status == 503
+    page.wait_for_function("window.firstPage !== true")
+    expect(page.get_by_text("연결이 끊겼습니다")).to_be_visible()
+    assert not calls and not page.locator("form").count()
+    # The network is restored, but the browser already announced it above.
+    phone.context.set_offline(False)
+    expect(page.get_by_label("로그인 비밀", exact=True)).to_be_visible()
+    assert navigations == [("GET", 503), ("GET", 503), ("GET", 200)]
+    assert page.url == url and not errors
+    assert set(calls) == {("GET", "/me")}
+    with lab.store.tx() as db:
+        assert seq(db) == before
+        assert not db.execute("SELECT 1 FROM requests").fetchone()
+
+
 def test_subscription_survives_unrelated_project_refresh(phone, lab):
     page = phone.page
     page.evaluate("phoneTest.answer='pending'")

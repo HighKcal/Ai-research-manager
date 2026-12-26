@@ -23,6 +23,8 @@ function worker(existing = false) {
   runInNewContext(readFileSync("scripts/worker.js", "utf8"), {
     self,
     URL,
+    Response,
+    crypto,
     immutable: ["/assets/file-12345678.js"],
     fetch,
   });
@@ -117,3 +119,72 @@ it.each(["focus", "postMessage"] as const)(
     expect(fetch).not.toHaveBeenCalled();
   },
 );
+
+it("limits recovery after an early online event to one extra visible GET", async () => {
+  const { handlers, fetch } = worker();
+  fetch.mockRejectedValueOnce(new Error("route not ready"));
+  const respondWith = vi.fn();
+  handlers.get("fetch")!({
+    request: { method: "GET", mode: "navigate", url: "https://airm.invalid/" },
+    respondWith,
+  });
+  const response: Response = await respondWith.mock.calls[0][0];
+  expect(response.status).toBe(503);
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  const script = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(
+    await response.text(),
+  )![1];
+  const history = {
+    state: null as unknown,
+    replaceState(state: unknown) {
+      this.state = state;
+    },
+  };
+  const reload = vi.fn();
+  function open() {
+    const events = new Map<string, () => void>();
+    const on = (event: string, run: () => void) => events.set(event, run);
+    const schedule = vi.fn<(cb: () => void, delay: number) => void>();
+    const document = {
+      hidden: false,
+      querySelector: () => ({ addEventListener: on }),
+      addEventListener: on,
+    };
+    const navigator = { onLine: true, serviceWorker: { addEventListener: on } };
+    runInNewContext(script, {
+      history,
+      document,
+      navigator,
+      window: { addEventListener: on },
+      location: { reload },
+      setTimeout: schedule,
+    });
+    return { events, schedule, document, navigator };
+  }
+
+  const initial = open();
+  expect(initial.schedule).not.toHaveBeenCalled();
+  initial.events.get("online")!();
+  initial.events.get("online")!();
+  expect(reload).toHaveBeenCalledOnce();
+  const stillDown = open();
+  expect(stillDown.schedule).toHaveBeenCalledOnce();
+  stillDown.schedule.mock.calls[0][0]();
+  expect(reload).toHaveBeenCalledTimes(2);
+  const stopped = open();
+  expect(stopped.schedule).not.toHaveBeenCalled();
+  expect(history.state).toBeNull();
+
+  stopped.events.get("click")!();
+  const hidden = open();
+  hidden.document.hidden = true;
+  hidden.schedule.mock.calls[0][0]();
+  expect(reload).toHaveBeenCalledTimes(3);
+  hidden.document.hidden = false;
+  hidden.events.get("visibilitychange")!();
+  const disconnected = open();
+  disconnected.navigator.onLine = false;
+  disconnected.schedule.mock.calls[0][0]();
+  expect(reload).toHaveBeenCalledTimes(4);
+  expect(fetch).toHaveBeenCalledOnce();
+});

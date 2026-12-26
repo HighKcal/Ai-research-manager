@@ -14,6 +14,9 @@ import pytest
 from private_tls import HOST, nginx_config, temporary_identity
 from test_phone_https import authenticated_phone
 from test_phone_https import test_cold_notification_offline_and_expired_session as test_cold_link
+from test_phone_https import (
+    test_cold_reconnect_before_private_route_is_ready as test_early_online,
+)
 from test_phone_https import test_denial_offline_and_local_unsubscribe as test_denial
 from test_phone_https import test_gone_then_reopt_in_and_lost_device as test_lost_device
 from test_phone_https import (
@@ -30,6 +33,7 @@ from tests.private_service import TEST_ORIGINS
 __all__ = [
     "test_cold_link",
     "test_denial",
+    "test_early_online",
     "test_lost_device",
     "test_origin_change",
     "test_prompt_refresh",

@@ -42,11 +42,18 @@ function offline() {
     <button type="button">다시 조회</button></main>
     <script nonce="${nonce}">
       let loading=false;
-      function retry(){
-        if(!loading && navigator.onLine && !document.hidden){
-          loading=true;
-          location.reload();
-        }
+      function reload(recheck){
+        if(loading || !navigator.onLine || document.hidden) return;
+        loading=true;
+        history.replaceState(recheck ? {airmRecheck:true} : null,"");
+        location.reload();
+      }
+      const retry=()=>reload(true);
+      // The online event can beat recovery of the private route. If that GET
+      // returned this offline page again, allow one more visible GET, never a loop.
+      if(history.state?.airmRecheck===true){
+        history.replaceState(null,"");
+        setTimeout(()=>reload(false),750);
       }
       document.querySelector("button").addEventListener("click",retry);
       window.addEventListener("online",retry);
