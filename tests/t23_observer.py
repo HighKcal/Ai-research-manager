@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -72,13 +73,18 @@ def read_gpu(uuid: str, service: Path | None = None, seen: set[str] | None = Non
     }
 
 
+def preflight_issues(s: Record) -> set[str]:
+    limits = {
+        "vram": s["free_b"] >= MIN_FREE * MIB,
+        "external_compute": s["compute_only"] == 0,
+        "temperature": s["temperature"] < 70,
+        "utilization": s["load"] <= 20,
+    }
+    return {key for key, ok in limits.items() if not ok}
+
+
 def ready(s: Record) -> bool:
-    return (
-        s["free_b"] >= MIN_FREE * MIB
-        and s["compute_only"] == 0
-        and s["temperature"] < 70
-        and s["load"] <= 20
-    )
+    return not preflight_issues(s)
 
 
 def safe(s: Record) -> bool:
@@ -99,10 +105,15 @@ def preflight(directory: Path, uuid: str) -> Record:
     info = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
     ram = int(info["MemAvailable"].split()[0]) * 1024
     disk = shutil.disk_usage(directory).free
-    require(
-        ram >= 8192 * MIB and disk >= 1024 * MIB and all(ready(r) for r in reads),
-        "preflight_load",
-    )
+    blocked = {key for sample in reads for key in preflight_issues(sample)}
+    if ram < 8192 * MIB:
+        blocked.add("ram")
+    if disk < 1024 * MIB:
+        blocked.add("disk")
+    if blocked:
+        # Fail before writing reusable pins. Only public reason codes leave the observer.
+        print(encode({"preflight_load": sorted(blocked)}), file=sys.stderr)
+    require(not blocked, "preflight_load")
     return {"ram_b": ram, "disk_b": disk, "samples": reads}
 
 
