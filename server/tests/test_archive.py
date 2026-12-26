@@ -124,6 +124,7 @@ def test_old_schema_and_transactional_migration_failure(tmp_path, monkeypatch, p
                 (chat, project, rev, epoch, stamp),
             )
             db.execute("INSERT INTO account_checks VALUES(?,?,?)", (epoch, chat, stamp))
+        retained = one(db, "SELECT plan_json,plan_hash FROM runs WHERE run_id=?", run)
     with pytest.raises(Problem, match="provide_backup_destination"):
         archive.offline(store, None, migrate=True)
     failure = tmp_path / f"{previous + 1:03d}_failure.sql"
@@ -163,7 +164,7 @@ def test_old_schema_and_transactional_migration_failure(tmp_path, monkeypatch, p
         assert db.execute("SELECT * FROM training_permits").fetchall() == []
         assert db.execute("SELECT * FROM model_requests").fetchall() == []
         assert r["training"] is None
-        assert r["plan_hash"] == "hash"
+        assert r["plan"] == retained["plan"] and r["plan_hash"] == retained["plan_hash"]
         saved = one(db, "SELECT * FROM operations WHERE op_id=?", op)
         assert saved["digest"] == digest(receipt.encode()) and encode(saved["result"]) == receipt
         if previous >= 10:
