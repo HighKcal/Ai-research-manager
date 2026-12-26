@@ -3,7 +3,7 @@
 import time
 from collections.abc import Callable
 
-from . import desktop, devices, gpu_online, gpu_resume, jobs, research
+from . import desktop, devices, gpu_meter, gpu_online, gpu_resume, jobs, research
 from . import gpu_planner as planner
 from . import gpu_plans as plans
 from . import gpu_profiles as profiles
@@ -140,6 +140,17 @@ def build(
         }
     c = jobs.Condition.model_validate(body)
     plan = jobs.plan_for(ctx.project, ctx.rev, c, env)
+    if profile.cuda_trial:
+        require(
+            grant.get("cuda_trial") == profile.cuda_trial
+            and picked["budget"]["source"] == "measured",
+            "gpu_meter",
+            409,
+        )
+        gpu_meter.grant(
+            profile,
+            {"limits": plan["research"], "level": profile.level, "budget": picked["budget"]},
+        )
     tag = {
         "schema": 1,
         "gpu_plan_id": parent["gpu_plan_id"],
@@ -150,6 +161,7 @@ def build(
         "candidate_hash": picked["candidate_id"],
         "prediction_hash": fingerprint(picked),
         "level": profile.level,
+        **({"cuda_trial": profile.cuda_trial} if profile.cuda_trial else {}),
         **gpu_resume.contract(parent, picked),
         **gpu_online.contract(parent, picked),
     }
@@ -393,19 +405,49 @@ def outcomes(db: DB, key: str) -> list[Record]:
     return rows
 
 
+def match_probes(db: DB, row: Record, observation: Record):
+    """Compare only bounded hashes from this grant before sealing its observation."""
+    if not gpu_meter.active(row["plan"]):
+        return
+    from .gpu_profile import stored
+
+    tag = row["plan"]["gpu"]
+    details = observation["details"]
+    info = details.get("report") or {}
+    if (
+        info.get("status") not in ("verified", "failed", "checkpoint_exit")
+        or tag["purpose"] == "resume"
+    ):
+        return
+    for earlier in db.execute(
+        "SELECT run_id FROM gpu_attempts WHERE gpu_plan_id=? AND ordinal<? AND verdict='passed'",
+        (tag["gpu_plan_id"], tag["ordinal"]),
+    ):
+        old = stored(db, earlier["run_id"])
+        prior = old["details"].get("report") if old else None
+        if not prior or not gpu_meter.same_work(prior, info, tag["purpose"]):
+            info.update(status="unverified", reason="gpu_work_changed")
+            if tag["purpose"] == "probe":
+                details["probe_status"] = "unverified"
+            if details.get("failure"):
+                details["failure"].update(reducible=False)
+            return
+
+
 def assess(a: Record, parent: Record) -> str:
     details = a["details"] or {}
     probe = a["purpose"] == "probe"
     l1 = parent["grant"]["level"] == "L1"
     verified = (
-        a["quality"] == "complete" and (details.get("report") or {}).get("status") == "verified"
+        gpu_meter.qualified(a, parent["grant"])
+        and (details.get("report") or {}).get("status") == "verified"
     )
     if (
         a["purpose"] == "train"
         and parent["policy"]["reuse"] == "checkpoint"
         and a["state"] == "failed"
         and a["reason"] == "exit_75"
-        and a["quality"] == "complete"
+        and gpu_meter.qualified(a, parent["grant"])
         and (details.get("report") or {}).get("status") == "checkpoint_exit"
     ):
         return "checkpoint_exit"
@@ -431,7 +473,7 @@ def process(db: DB, *, stopped_only: bool = False):
     for a in all_rows(
         db,
         "SELECT a.*,r.state,r.collection,r.reason,r.unit,r.released_at,r.cleaned_at,"
-        "r.unit_result_json,r.boot,r.consumed_at,r.started_at,r.ended_at,o.details_json,o.quality FROM gpu_attempts a "
+        "r.unit_result_json,r.boot,r.consumed_at,r.started_at,r.ended_at,o.details_json,o.quality,o.source FROM gpu_attempts a "
         "JOIN runs r USING(run_id,project_id) LEFT JOIN gpu_observations o USING(run_id) "
         "WHERE a.processed_at IS NULL AND r.state IN ('succeeded','failed','cancelled','skipped','interrupted')",
     ):
@@ -736,7 +778,9 @@ def check_attempts(db: DB, parent: Record, profile: Record, history: list[Record
         )
         gpu_resume.check_row(item)
         gpu_online.check_link(parent, prior[: index - 1], picked)
-        if parent["grant"]["level"] == "L3":
+        if parent["grant"].get("cuda_trial"):
+            gpu_resume.check_execution(db, item, run, content_hash=parent["grant"]["content_hash"])
+        elif parent["grant"]["level"] == "L3":
             gpu_resume.check_execution(db, item, run)
         recovery.check_link(
             prior[: index - 1],

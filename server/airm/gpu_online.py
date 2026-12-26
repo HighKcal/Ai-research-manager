@@ -44,7 +44,11 @@ def grant(pol: Policy, profile: Profile, view: Record) -> Record:
 
 
 def checks_probes(plan: Record) -> bool:
-    return plan["policy"]["reuse"] != "none" or bool(plan["policy"].get("online_change"))
+    return (
+        plan["policy"]["reuse"] != "none"
+        or bool(plan["policy"].get("online_change"))
+        or bool(plan["grant"].get("cuda_trial"))
+    )
 
 
 def selection(plan: Record, purpose: str, best: Record, allowed: list[Record]) -> Record:

@@ -4,7 +4,7 @@ import os
 from contextlib import ExitStack
 from pathlib import Path
 
-from . import desktop, gpu_boundary, gpu_online, gpu_profile
+from . import desktop, gpu_boundary, gpu_meter, gpu_online, gpu_profile
 from . import gpu_checkpoint as cp
 from .common import Problem, Record, digest, encode, fingerprint, require
 from .db import DB, Store, all_rows, one
@@ -78,7 +78,7 @@ def artifacts(db: DB, rid: str, report: Record) -> list[Record]:
     return rows
 
 
-def check_execution(db: DB, a: Record, row: Record):
+def check_execution(db: DB, a: Record, row: Record, *, content_hash: str | None = None):
     """The receipt must predate the reservation and bind the actual training process."""
     from .gpu_reports import spec
 
@@ -117,7 +117,7 @@ def check_execution(db: DB, a: Record, row: Record):
         )
         and all(actual.get(k) == plan[k] for k in ("argv", "environment", "cwd"))
         and fingerprint(actual.get("revision"))
-        == plan["gpu"]["checkpoint"]["scope"]["content_hash"]
+        == (content_hash or plan["gpu"]["checkpoint"]["scope"]["content_hash"])
         and actual["env"].get("AIRM_GPU_SPEC") == encode(spec(row))
         and actual["env"].get("AIRM_SEED") == str(plan["seed"]),
         ERR,
@@ -190,7 +190,7 @@ def proof(db: DB, parent: Record, a: Record, obs: Record, after_ns: int) -> Reco
         and state["next_update"] == cp.PAUSE + 1
         and state["bytes"] <= cp.MAX_STATE + cp.MAX_MANIFEST
         and report["actual_config"]["pair"] == picked["pair"]
-        and obs["quality"] == "complete"
+        and gpu_meter.qualified(obs, parent["grant"])
         and obs["source"] == picked["budget"]["source"]
         and d["events_complete"]
         and d["memory_events"] == {"oom": 0, "oom_kill": 0}
@@ -206,6 +206,8 @@ def proof(db: DB, parent: Record, a: Record, obs: Record, after_ns: int) -> Reco
         "out/airm-steps.jsonl": report["steps_hash"],
     }
     require({"out/" + item["name"]: item["sha256"] for item in files} == expected, ERR, 409)
+    if gpu_meter.active(row["plan"]):
+        expected.update(gpu_meter.execution_hashes(row))
     if parent["policy"].get("online_change"):
         target = gpu_online.contract(parent, picked)["online"]
         command = digest(gpu_boundary.request(row))
@@ -451,11 +453,7 @@ def combined(db: DB, previous: Record | None, current: Record, obs: Record | Non
     from .gpu_profile import stored
 
     if not (
-        previous
-        and current["purpose"] == "resume"
-        and current["verdict"] == "completed"
-        and obs
-        and obs["quality"] == "complete"
+        previous and current["purpose"] == "resume" and current["verdict"] == "completed" and obs
     ):
         return None
     try:
@@ -464,7 +462,7 @@ def combined(db: DB, previous: Record | None, current: Record, obs: Record | Non
     except Problem, AttributeError, ArithmeticError, KeyError, TypeError, ValueError, IndexError:
         return None
     first = stored(db, previous["run_id"])
-    if not first or first["quality"] != "complete":
+    if not first or not all(gpu_meter.qualified(record, plan["grant"]) for record in (first, obs)):
         return None
     old = first["details"]["report"]
     new = obs["details"]["report"]

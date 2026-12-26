@@ -114,6 +114,7 @@ class Profile(Input):
     report: Literal["airm-training-v1"] | None = None
     restart: Literal["none", "from_start", "checkpoint"] = "none"
     adapter: Name | None = None
+    cuda_trial: Literal["bounded-v1"] | None = Field(default=None, exclude_if=lambda v: v is None)
     ram_b: int | None = Field(default=None, gt=0, le=2**53 - 1)
     output_b: int | None = Field(default=None, gt=0, le=2**53 - 1)
 
@@ -142,6 +143,7 @@ class Profile(Input):
             "gpu_contract",
         )
         require(self.level == "L3" or self.restart != "checkpoint", "checkpoint_contract")
+        require(not self.cuda_trial or self.level in ("L2", "L3"), "gpu_meter")
         return self
 
 

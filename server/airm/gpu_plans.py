@@ -6,7 +6,7 @@ from typing import Annotated
 from fastapi import APIRouter, Query
 from pydantic import Field
 
-from . import gpu_consult, gpu_online, gpu_resume, jobs, research
+from . import gpu_consult, gpu_meter, gpu_online, gpu_resume, jobs, research
 from . import gpu_planner as planner
 from . import gpu_profiles as profiles
 from . import gpu_reports as reports
@@ -361,6 +361,7 @@ def grant(ctx: profiles.Context, view: Record) -> Record:
         "evaluation": ctx.project["spec"]["evaluation"],
         "max_starts": pol.max_probes + 1 + pol.max_extra_runs,
         "seal_observation": True,
+        **gpu_meter.grant(profile, view),
         **gpu_online.grant(pol, profile, view),
         **({"checkpoint": gpu_resume.allowance()} if pol.reuse == "checkpoint" else {}),
     }
@@ -395,6 +396,7 @@ def validate(db: DB, plan: Record, *, draft: bool = False) -> profiles.Context:
     require(plan["grant"]["algorithm"] == planner.ALGORITHM, "stale_preview", 409)
     assert ctx.profile
     profile = planner.Profile.model_validate(ctx.profile["spec"])
+    require(profile.cuda_trial == plan["grant"].get("cuda_trial"), "gpu_meter", 409)
     if profile.level != "L1" or ctx.policy.mode == "auto":
         require(
             ctx.rev["manifest"]["files"].get("code/adapter.py") == reports.ENTRY_HASH,
@@ -791,13 +793,14 @@ def accounting(db: DB, plan: Record, rows: list[Record]) -> Record:
         upper = row["selection"]["prediction"]["upper_b"]
         actual = (
             max(measure["run_peak_b"] or 0, report["reserved_b"])
-            if measure and measure["quality"] == "complete" and report.get("reserved_b")
+            if measure and gpu_meter.qualified(measure, plan["grant"]) and report.get("reserved_b")
             else None
         )
         row["measurement"] = {
             "duration_ms": d.get("duration_ms"),
             "source": measure["source"] if measure else None,
             "quality": measure["quality"] if measure else None,
+            **({"cuda_quality": d["cuda_window"]["quality"]} if d.get("cuda_window") else {}),
             "peak_b": actual,
             "error_b": actual - upper if actual is not None and upper is not None else None,
             "unit": report.get("unit"),

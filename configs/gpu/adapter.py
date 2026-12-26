@@ -228,9 +228,64 @@ class Journal:
         self.stage = "load"
         self.start = time.monotonic_ns()
         (self.out / "airm-steps.jsonl").touch(exist_ok=False)
+        self.edges = []
+        self.inputs = []
+        self.initial = None
+        self.meter = spec.get("cuda_trial") is not None
+        if self.meter:
+            if (
+                not self.cuda
+                or spec["cuda_trial"] != "bounded-v1"
+                or not Path("/meter").is_dir()
+                or os.getenv("AIRM_MONITOR_REQUIRED") != "1"
+                or not 0 < int(os.environ["AIRM_VRAM_LIMIT_MIB"]) <= 3072
+                or not 0 < int(os.environ["AIRM_MEMORY_LIMIT_MIB"]) <= 6144
+                or not 0 < int(os.environ["AIRM_TIMEOUT_S"]) <= 120
+                or torch.cuda.device_count() != 1
+            ):
+                raise ValueError("unavailable CUDA measurement contract")
+            torch.cuda.init()
+            total = torch.cuda.get_device_properties(0).total_memory
+            self.allocator = min(2048, int(os.environ["AIRM_VRAM_LIMIT_MIB"])) << 20
+            torch.cuda.set_per_process_memory_fraction(self.allocator / total, 0)
+            if abs(torch.cuda.get_per_process_memory_fraction(0) * total - self.allocator) > 1:
+                raise ValueError("CUDA allocator limit")
+            torch.cuda.synchronize()
+            self.observe("ready", time.monotonic_ns())
+
+    def observe(self, phase, end):
+        """Do not advance while an observation is outstanding. No training on timeout."""
+        if not self.meter:
+            return
+        self.check_headroom()
+        edge = [len(self.edges), phase, self.start, end]
+        marker = {"run_id": self.key["run_id"], "plan_hash": self.key["plan_hash"], "edge": edge}
+        gate = self.out / "airm-meter.json"
+        publish(gate, marker)
+        expected = digest(marker).encode()
+        try:
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                try:
+                    if Path("/meter/ack").read_bytes() == expected:
+                        self.edges.append(edge)
+                        return
+                except FileNotFoundError:
+                    pass
+                time.sleep(0.002)
+            raise TimeoutError("missing CUDA boundary observation")
+        finally:
+            gate.unlink()
+
+    def check_headroom(self):
+        if self.meter and (
+            self.torch.cuda.mem_get_info()[0] < 1024 << 20 or (self.out / "stop_requested").exists()
+        ):
+            raise RuntimeError("stopped by CUDA measurement guard")
 
     def begin(self, stage):
         self.stage = stage
+        self.check_headroom()
         if self.cuda:
             self.torch.cuda.synchronize()
             self.torch.cuda.reset_peak_memory_stats()
@@ -239,7 +294,8 @@ class Journal:
     def emit(self, phase, units=0, width=0, samples=None, loss=None):
         if self.cuda:
             self.torch.cuda.synchronize()
-        elapsed = (time.monotonic_ns() - self.start) / 1_000_000
+        end = time.monotonic_ns()
+        elapsed = (end - self.start) / 1_000_000
         allocated = reserved = None
         if self.cuda:
             allocated = self.torch.cuda.max_memory_allocated()
@@ -274,6 +330,7 @@ class Journal:
             self.ack = None
         with (self.out / "airm-steps.jsonl").open("a") as f:
             f.write(encode(row) + "\n")
+        self.observe(phase, end)
 
     def segments(self, update):
         split = self.changed_after
@@ -363,6 +420,8 @@ class Journal:
             peak_r = cuda.max_memory_reserved()
             self.allocated = max(peak_a, self.allocated or 0)
             self.reserved = max(peak_r, self.reserved or 0)
+        end = time.monotonic_ns()
+        self.observe("failure", end)
         self.finish(
             self.saved,
             {
@@ -385,7 +444,7 @@ class Journal:
                 "allocated_peak_b": peak_a,
                 "reserved_peak_b": peak_r,
                 "seq": self.seq + 1,
-                "elapsed_ms": (time.monotonic_ns() - self.start) / 1_000_000,
+                "elapsed_ms": (end - self.start) / 1_000_000,
             },
         )
 
@@ -411,6 +470,13 @@ class Journal:
         }
         if self.changed_after is not None and self.update > self.changed_after:
             report["segments"] = self.segments(self.update)
+        if self.meter:
+            report.update(
+                edges=self.edges,
+                initial_hash=self.initial,
+                input_hashes=self.inputs,
+                allocator_b=self.allocator,
+            )
         publish(self.out / "airm-report.json", report)
 
 
@@ -571,6 +637,8 @@ def train(journal, torch, np):
         w = torch.randn(4, device=device, requires_grad=True)
         ema = w.detach().clone()
         velocity = None
+    if j.meter:
+        j.initial = digest(w.detach().tolist())
     j.emit("load")
     total = 3 if j.plan["purpose"] == "probe" else 10
     for step in range(j.update, total):
@@ -584,6 +652,10 @@ def train(journal, torch, np):
         mask = torch.arange(width)[None, :] < torch.tensor(lengths)[:, None]
         x = torch.randn(16, width, 4) * float(numpy.uniform(0.95, 1.05))
         x += (rng.random() - 0.5) * 0.01
+        if j.meter:
+            j.inputs.append(
+                hashlib.sha256(x.numpy().tobytes() + bytes(lengths) + bytes(samples)).hexdigest()
+            )
         w.grad = None
         losses = []
         for start in range(0, 16, j.micro):
@@ -624,6 +696,8 @@ def train(journal, torch, np):
     with torch.no_grad():
         valid = torch.arange(1024, device=device, dtype=torch.float32).reshape(16, 16, 4).sin()
         score = float(((valid @ w) - (valid @ target)).square().mean())
+        if not math.isfinite(score):
+            raise ArithmeticError
     j.emit("validation", 256, 16)
     j.begin("save")
     model = {"weights": w.detach().tolist(), "ema": ema.tolist(), "update": j.update}

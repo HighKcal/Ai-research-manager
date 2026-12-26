@@ -4,7 +4,7 @@ import os
 import time
 from pathlib import Path
 
-from . import desktop, gpu_resume
+from . import desktop, gpu_meter, gpu_resume
 from . import gpu_failures as failures
 from .common import Problem, Record, encode, fingerprint, now, require
 from .db import DB, Store, one
@@ -67,7 +67,7 @@ def receipt(db: DB, parent: Record, a: Record, mono: int) -> Record:
         and service["SubState"] == "exited"
         and row["plan_hash"] == fingerprint(row["plan"])
         and row["plan"]["gpu"]["prediction_hash"] == fingerprint(picked) == a["prediction_hash"]
-        and obs["quality"] == "complete"
+        and gpu_meter.qualified(obs, parent["grant"])
         and obs["source"] == picked["budget"]["source"]
         and details["driver"] == picked["driver"]
         and details["uuid"] == picked["uuid"]
@@ -100,6 +100,8 @@ def receipt(db: DB, parent: Record, a: Record, mono: int) -> Record:
                 "gpu_recovery_proof",
                 409,
             )
+    if gpu_meter.active(row["plan"]):
+        hashes.update(gpu_meter.execution_hashes(row))
     pressure = details["pressure"]
     free = 0
     if pressure["active"] or pressure["episodes"]:
@@ -174,7 +176,7 @@ def probe_proof(db: DB, parent: Record, a: Record, obs: Record) -> Record:
         a["purpose"] == "probe"
         and a["state"] == "succeeded"
         and a["verdict"] == "passed"
-        and obs["quality"] == "complete"
+        and gpu_meter.qualified(obs, parent["grant"])
         and details.get("probe_status") == "passed"
         and report.get("status") == "verified"
         and report["actual_config"]["pair"] == a["selection"]["pair"]
@@ -183,21 +185,24 @@ def probe_proof(db: DB, parent: Record, a: Record, obs: Record) -> Record:
         409,
     )
     execution = {}
-    if parent["policy"].get("online_change"):
+    physical = parent["grant"].get("cuda_trial") == gpu_meter.TRIAL
+    if physical or parent["policy"].get("online_change"):
         row = one(
             db,
             "SELECT * FROM runs WHERE project_id=? AND run_id=?",
             parent["project_id"],
             a["run_id"],
         )
-        gpu_resume.check_execution(db, a, row)
+        gpu_resume.check_execution(db, a, row, content_hash=parent["grant"]["content_hash"])
         plan = row["plan"]
         require(
             row["consumed_at"]
             and row["cleaned_at"]
             and row["device_id"] == parent["accepted_by"]
             and row["revision_id"] == parent["revision_id"]
-            and row["actual"]["device"]["source"] == obs["source"] == "simulated"
+            and row["actual"]["device"].get("source", "measured")
+            == obs["source"]
+            == ("measured" if physical else "simulated")
             and row["plan_hash"] == fingerprint(plan)
             and plan["gpu"]["candidate_hash"] == a["candidate_hash"]
             and plan["gpu"]["prediction_hash"] == a["prediction_hash"]
@@ -205,12 +210,7 @@ def probe_proof(db: DB, parent: Record, a: Record, obs: Record) -> Record:
             "gpu_probe_changed",
             409,
         )
-        execution = {
-            "actual.json": fingerprint(row["actual"]),
-            "plan.json": fingerprint(
-                {"run_id": row["run_id"], "plan": plan, "hash": row["plan_hash"]}
-            ),
-        }
+        execution = gpu_meter.execution_hashes(row)
     return {
         "run_id": a["run_id"],
         "hashes": {
@@ -229,7 +229,13 @@ def sealed_inputs(attempts: list[Record]) -> bool:
     return (
         bool(recovered(attempts))
         or gpu_resume.pending(attempts)
-        or bool(attempts and attempts[0].get("selection", {}).get("boundary_check"))
+        or bool(
+            attempts
+            and (
+                attempts[0].get("selection", {}).get("boundary_check")
+                or attempts[0].get("selection", {}).get("meter_check")
+            )
+        )
     )
 
 

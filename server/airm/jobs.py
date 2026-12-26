@@ -309,7 +309,10 @@ def check_training_purpose(db: DB, p: Record, revision: Record, plan: Record):
     # The pinned adapter has its own fixed flag in either form, even
     # without a profile. Other scripts keep their ordinary arguments.
     entry = "code/" + p["spec"]["entry"]
-    if revision["manifest"]["files"].get(entry) == gpu_reports.ENTRY_HASH:
+    if revision["manifest"]["files"].get(entry) in {
+        gpu_reports.ENTRY_HASH,
+        gpu_reports.LEGACY_HASH,
+    }:
         check_probe_flag(plan["argv"][3:], "--phase", "probe")
     if p["spec"].get("research"):
         for profile in all_rows(

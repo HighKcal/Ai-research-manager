@@ -13,12 +13,13 @@ import struct
 from collections import Counter
 from pathlib import Path
 
-from . import gpu_boundary, gpu_checkpoint, gpu_failures
+from . import gpu_boundary, gpu_checkpoint, gpu_failures, gpu_meter
 from .common import Problem, Record, decode, digest, encode, fingerprint, require
 from .files import beneath, read_fd, root_handle
 
 ADAPTER = "masked-linear-v1"
-ENTRY_HASH = "1909bb59eccd60604cdf7fc88b5fec0cce8683f602e3098dedd1cfeeae611251"
+LEGACY_HASH = "1909bb59eccd60604cdf7fc88b5fec0cce8683f602e3098dedd1cfeeae611251"
+ENTRY_HASH = "fca241e0147ef2ff3857236f68b311ee5e4608ca43bc986309cd841cc6e70563"
 REPORT = "airm-training-v1"
 MAX_REPORT = 256 * 1024
 MAX_ROW = 16 * 1024
@@ -54,6 +55,7 @@ def spec(row: Record) -> Record:
         "plan_hash": row["plan_hash"],
         "pair": [values["mb"], values["ga"]],
         "report": REPORT,
+        **({"cuda_trial": gpu_meter.TRIAL} if gpu_meter.active(plan) else {}),
         **gpu_checkpoint.spec(tag, row["run_id"]),
         **gpu_boundary.spec(row),
     }
@@ -377,7 +379,41 @@ def check(row: Record, out: Path, files: Record) -> Record:
         )
     outcome = receipt.finish(paused, elapsed_ns) if receipt else None
     segments = receipt.segments(update) if receipt else {}
+    measurement = {}
+    if gpu_meter.active(row["plan"]):
+        edges = report["edges"]
+        names = ["ready", *phases] + (["failure"] if failed else [])
+        require(cuda and isinstance(edges, list) and len(edges) == len(names), "gpu_meter")
+        earliest = row["started_ns"]
+        for n, (edge, name) in enumerate(zip(edges, names, strict=True)):
+            require(
+                gpu_meter.checked(edge, n, earliest, row["ended_ns"]) and edge[1] == name,
+                "gpu_meter",
+            )
+            if n:
+                source_step = fault if name == "failure" else decode(rows[n - 1])
+                assert source_step is not None
+                require(edge[3] - edge[2] == round(source_step["elapsed_ms"] * 1e6), "gpu_meter")
+            earliest = edge[3]
+        initial, inputs = report["initial_hash"], report["input_hashes"]
+        completed = update - offset
+        extra = int(bool(fault and fault["phase"] in gpu_failures.STAGES | {"optimizer"}))
+        require(
+            (gpu_checkpoint.identifier(initial, 64) if "load" in phases else initial is None)
+            and isinstance(inputs, list)
+            and len(inputs) == completed + extra
+            and all(gpu_checkpoint.identifier(k, 64) for k in inputs)
+            and len(set(inputs)) == len(inputs),
+            "gpu_meter",
+        )
+        measurement = {
+            "edges": edges,
+            "initial_hash": initial,
+            "input_hashes": inputs,
+            "allocator_b": min(2048, row["plan"]["research"]["vram_limit_mib"]) << 20,
+        }
     expected = identity | {
+        **measurement,
         **segments,
         "model_hash": fingerprint(model) if saved else None,
         "purpose": purpose,
@@ -397,6 +433,7 @@ def check(row: Record, out: Path, files: Record) -> Record:
     }
     require(encode(report) == encode(expected), "gpu_report")
     result = {
+        **measurement,
         "purpose": purpose,
         "updates": update,
         "tokens": total,
@@ -475,8 +512,14 @@ def collect(row: Record, folder: Path, data: Record) -> Record:
 def attach(row: Record, observation: Record, report: Record):
     tag = row["plan"]["gpu"]
     details = observation["details"]
-    if observation["quality"] != "complete" and report["status"] in ("verified", "checkpoint_exit"):
-        report.update(status="unverified", reason="gpu_samples")
+    if not gpu_meter.reconcile(row, observation, report) and report["status"] in (
+        "verified",
+        "checkpoint_exit",
+    ):
+        report.update(
+            status="unverified",
+            reason="gpu_meter" if gpu_meter.active(row["plan"]) else "gpu_samples",
+        )
     if "online" in tag:
         gpu_boundary.qualify(row, observation, report)
     details["report"] = report

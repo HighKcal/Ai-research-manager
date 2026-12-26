@@ -69,9 +69,13 @@ def scoped_prediction(c: Record, attempt: Record) -> Record:
     }
 
 
-def probe_timeout(policy: Record, attempts: list[Record], limit: int | None) -> int:
+def probe_timeout(
+    policy: Record, attempts: list[Record], limit: int | None, *, physical: bool = False
+) -> int:
     # Leave scheduling room when the total period is itself the binding cap.
-    seconds = max(0, remaining_ms(policy, attempts) // 1000 - 1)
+    # The measured example also rehashes the CUDA environment and takes five
+    # fresh readings. The check at actual consumption still enforces the deadline.
+    seconds = max(0, remaining_ms(policy, attempts) // 1000 - (20 if physical else 1))
     return min(limit or policy["probe_timeout_s"], policy["probe_timeout_s"], seconds)
 
 
@@ -80,6 +84,8 @@ def select(plan: Record, view: Record, attempts: list[Record], gpu: Record) -> R
     candidates = sorted(view["candidates"], key=lambda c: c["pair"][0])
     require(candidates and len(attempts) < grant["max_starts"], "gpu_exhausted", 409)
     b = view["budget"]
+    if grant.get("cuda_trial"):
+        require(b["source"] == "measured", "gpu_meter", 409)
     if policy.get("online_change"):
         require(b["source"] == "simulated", "gpu_boundary", 409)
     if gpu_resume.pending(attempts):
@@ -167,7 +173,7 @@ def select(plan: Record, view: Record, attempts: list[Record], gpu: Record) -> R
             fresh.append(c)
     best = None
     timeout = grant["limits"]["timeout_s"]
-    remaining = probe_timeout(policy, attempts, timeout)
+    remaining = probe_timeout(policy, attempts, timeout, physical=bool(grant.get("cuda_trial")))
     if (
         policy["mode"] == "auto"
         and len(tried) < policy["max_probes"]
@@ -212,6 +218,7 @@ def select(plan: Record, view: Record, attempts: list[Record], gpu: Record) -> R
     speed = best["prediction"]["throughput"]
     return {
         "purpose": purpose,
+        **({"meter_check": True} if grant.get("cuda_trial") else {}),
         **gpu_online.selection(plan, purpose, best, allowed),
         **recovery.link(attempts, gpu),
         "candidate_id": best["candidate_id"],

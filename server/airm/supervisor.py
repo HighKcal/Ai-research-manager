@@ -10,7 +10,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from . import desktop, devices, gpu_online, occupancy, research, training, units
+from . import desktop, devices, gpu_meter, gpu_online, occupancy, research, training, units
 from .actor import ticks
 from .catalog import project
 from .common import Problem, Record, boot_id, decode, encode, fingerprint, now, require
@@ -269,8 +269,21 @@ def pid_for(group: str, ns_pid: int, started: int, sandbox: int) -> int:
     raise Problem(503, "child_identity")
 
 
-def sample_to(root: Path, row: Record, trial: devices.Observer | None = None):
-    reading = devices.sample(row["run_id"], row["cgroup"], row["plan"], trial)
+def sample_to(
+    root: Path,
+    row: Record,
+    trial: devices.Observer | None = None,
+    *,
+    meter: gpu_meter.Monitor | None = None,
+):
+    args = (row["run_id"], row["cgroup"], row["plan"], trial)
+    if meter:
+        meter.poll()
+        before = meter.member()
+        reading = devices.sample(*args, payload=str(row["pid"]))
+        meter.mark(reading, before)
+    else:
+        reading = devices.sample(*args)
     if (
         not row["plan"].get("research")
         and reading["gpu"]
@@ -296,8 +309,11 @@ def monitor(
         else row["device"] == "gpu"
     )
     publisher = gpu_online.Publisher(row) if "online" in plan.get("gpu", {}) else None
+    meter = gpu_meter.Monitor(folder, row) if gpu_meter.active(plan) else None
     while True:
-        reading = sample_to(folder, row, trial)
+        reading = (
+            sample_to(folder, row, trial, meter=meter) if meter else sample_to(folder, row, trial)
+        )
         if guarded:
             # PID 1 validates the control channel. No host PID is ever signalled.
             limit = (
@@ -305,6 +321,8 @@ def monitor(
                 if plan.get("research")
                 else training.limit(reading, desktop_trial=trial is not None)
             )
+            if meter and not limit and not gpu_meter.safe(reading):
+                limit = "monitor_lost"
             try:
                 parent.sendall(
                     {
@@ -320,7 +338,11 @@ def monitor(
                 return
         if publisher:
             publisher.offer(folder, reading)
-        if select.select([parent], [], [], 0.4 if guarded or row["device"] == "gpu" else 2)[0]:
+        if meter:
+            meter.confirm(reading)
+        if select.select(
+            [parent], [], [], 0.025 if meter else 0.4 if guarded or row["device"] == "gpu" else 2
+        )[0]:
             return
 
 
@@ -367,6 +389,10 @@ def enter(
             if "online" in row["plan"].get("gpu", {}):
                 require("/control" not in mounts, "gpu_boundary", 409)
                 mounts["/control"] = gpu_online.handle(folder, stack)
+            if gpu_meter.active(row["plan"]):
+                require("/meter" not in mounts, "gpu_meter", 409)
+                mounts["/meter"] = stack.enter_context(root_handle(folder / "meter"))
+                require(not os.listdir(mounts["/meter"]), "gpu_meter", 409)
             if "resume" in actual:
                 from . import gpu_resume
 
@@ -540,6 +566,7 @@ def supervise(store: Store, key: str, token: str):
             with ExitStack() as checks:
                 gpu_resume.handles(folder, inputs, checks)
             restore = {"files": inputs, "stamp": gpu_resume.copy_stamp(folder, inputs)}
+        preflight = gpu_meter.preflight(store.root, plan) if gpu_meter.active(plan) else None
         trial = desktop.for_run(store, row)
         admission = None
         if row["device"] == "gpu" and plan.get("research"):
@@ -570,6 +597,15 @@ def supervise(store: Store, key: str, token: str):
             "invocation": row["invocation"],
             "cgroup": row["cgroup"],
         }
+        if preflight:
+            require(
+                device.get("source", "measured") == "measured"
+                and device.get("driver") == preflight["readings"][-1]["driver"],
+                "gpu_meter",
+                409,
+            )
+            actual["cuda_preflight"] = preflight
+            (folder / "meter").mkdir(mode=0o700)
         if restore is not None:
             actual["resume"] = restore
         if plan.get("gpu"):

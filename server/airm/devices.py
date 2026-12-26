@@ -143,10 +143,16 @@ type Observer = desktop.Trial | occupancy.Admission
 def desktop_reading(plan: Record, trial: Observer) -> Record:
     observed = (
         probe(plan)
-        if isinstance(trial, occupancy.Admission) and trial.available
+        if isinstance(trial, occupancy.Admission)
+        and trial.available
+        and not plan.get("gpu", {}).get("cuda_trial")
         else probe(plan, graphics=True)
     )
     require(observed["state"] not in ("absent", "probe_error"), observed["state"], 409)
+    if plan.get("gpu", {}).get("cuda_trial"):
+        from .gpu_meter import check_ready
+
+        check_ready(observed, plan)
     if isinstance(trial, desktop.Trial):
         training.verify_hardware(observed)
     summary = trial.review(observed)
@@ -191,7 +197,14 @@ def memory_events(cgroup: str) -> Record | None:
         return None
 
 
-def sample(run_id: str, cgroup: str, plan: Record, trial: Observer | None = None) -> Record:
+def sample(
+    run_id: str,
+    cgroup: str,
+    plan: Record,
+    trial: Observer | None = None,
+    *,
+    payload: str | None = None,
+) -> Record:
     top = Path("/sys/fs/cgroup") / cgroup.lstrip("/")
     result: Record = {
         "run_id": run_id,
@@ -220,7 +233,8 @@ def sample(run_id: str, cgroup: str, plan: Record, trial: Observer | None = None
         gpu = (
             probe(plan, graphics=True)
             if (
-                isinstance(trial, desktop.Trial)
+                payload is not None
+                or isinstance(trial, desktop.Trial)
                 or isinstance(trial, occupancy.Admission)
                 and not trial.available
                 and plan["research"]["sharing"] == "exclusive"
@@ -235,11 +249,21 @@ def sample(run_id: str, cgroup: str, plan: Record, trial: Observer | None = None
                 if gpu.get(field) is None:
                     result["errors"].append(field + "_missing")
         processes = gpu.pop("compute", {})
+        if payload and gpu.get("driver"):
+            gpu.setdefault("source", "measured")
         try:
             ids = set((top / "cgroup.procs").read_text().splitlines())
             gpu["run_vram_bytes"] = {k: v for k, v in processes.items() if k in ids}
             if trial:
                 external = {k: v for k, v in processes.items() if k not in ids}
+                if payload and payload in external:
+                    pending = external.pop(payload)
+                    if type(pending) is not int or not 0 < pending <= gpu["total_bytes"]:
+                        result["errors"].append("pid_scope")
+                    else:
+                        gpu["unresolved_b"] = pending
+                if payload and external.keys() - set(gpu.get("graphics", [])):
+                    result["errors"].append("external_compute")
                 try:
                     gpu.update(trial.review(gpu | {"compute": external}, running=True))
                 except Problem as exc:

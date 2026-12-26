@@ -98,13 +98,15 @@ def ramp(peaks: list[int]) -> bool:
 def classify(
     row: Record, service: Record, observation: Record, guard: str | None, folder: Path, trace: bool
 ) -> Record:
+    from . import gpu_meter
+
     info = observation["details"]
     events = info.get("memory_events") or {}
     report = info.get("report") or {}
     fault = report.get("failure") or {}
     cuda = bool(
         trace
-        and observation["quality"] == "complete"
+        and gpu_meter.qualified(observation, row.get("plan", {}).get("gpu", {}))
         and observation["run_peak_b"]
         and observation["source"] in ("measured", "simulated")
     )

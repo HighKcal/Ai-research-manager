@@ -322,6 +322,7 @@ def finalize(store: Store, row: Record, evidence: Record):
             if summary.get("checkpoint"):
                 artifact_ids = {name[4:]: uid() for name in gpu_resume.hashes(summary)}
                 summary["checkpoint"]["artifact_ids"] = artifact_ids
+            gpu_queue.match_probes(db, facts, observation)
             gpu_profile.save(db, facts, observation)
         for name, entry in data["files"].items():
             db.execute(
@@ -613,6 +614,7 @@ class Scheduler:
             if issue:
                 if r["plan"].get("gpu") and issue.code in (
                     "gpu_probe_time",
+                    "gpu_meter",
                     "gpu_expired",
                     "profile_changed",
                     "gpu_limit",

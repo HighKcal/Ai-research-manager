@@ -4,7 +4,10 @@ import hashlib
 import os
 from collections import Counter
 from pathlib import Path
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
+
+if TYPE_CHECKING:
+    from .gpu_meter import Trace
 
 from .common import Problem, Record, decode, encode, fingerprint, now, require
 from .db import DB
@@ -179,6 +182,7 @@ def summarize(
     initial_events: Record | None = None,
     headroom_b: int = 768 * MIB,
     device_bytes: int | None = None,
+    meter: Trace | None = None,
 ) -> Record:
     """Single pass, bounded buffers and counters. Times are monotonic nanoseconds."""
     if type(start) is not int or type(end) is not int or not 0 < start <= end < 2**63:
@@ -259,6 +263,8 @@ def summarize(
                 before += int(stamp < start)
                 after += int(stamp > end)
                 continue
+            if meter:
+                meter.feed(item, amount)
             count += 1
             issues = item["errors"]
             for issue in issues:
@@ -336,6 +342,7 @@ def summarize(
         "free_min_b": low,
         "details": {
             **window,
+            **({"cuda_window": meter.summary()} if meter else {}),
             "duration_ms": (end - start) / 1e6,
             "peak_offset_ms": offset / 1e6 if peak is not None else None,
             "before": before,
@@ -385,6 +392,8 @@ def recent_pressure(samples: list[Record], headroom_mib: int) -> Record:
 
 
 def observe(folder: Path, row: Record, expected=None, *, headroom_mib: int = 768) -> Record:
+    from . import gpu_meter
+
     actual = row.get("actual") or {}
     device = recorded_device(row)
     source = origin(row)
@@ -415,6 +424,7 @@ def observe(folder: Path, row: Record, expected=None, *, headroom_mib: int = 768
                 initial_events=actual.get("memory_events_before"),
                 headroom_b=headroom_mib * MIB,
                 device_bytes=device.get("total_bytes"),
+                meter=gpu_meter.Trace(row) if gpu_meter.active(row["plan"]) else None,
             )
             current = os.fstat(fd)
             with root_handle(folder) as check, beneath(check, "resources.jsonl") as again:

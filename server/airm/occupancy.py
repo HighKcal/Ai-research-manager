@@ -159,10 +159,16 @@ def guard(plan: Record, reading: Record) -> str | None:
         or not isinstance(values, dict)
         or any(type(v) is not int or not 0 <= v <= gpu["total_bytes"] for v in values.values())
         or gpu.get("admission") not in ("available", "exclusive")
-        or (gpu["state"] == "busy") != bool(values or gpu.get("external_count"))
+        or (gpu["state"] == "busy")
+        != bool(
+            values
+            or gpu.get("external_count")
+            or plan.get("gpu", {}).get("cuda_trial")
+            and gpu.get("unresolved_b")
+        )
     ):
         return "monitor_lost"
-    if limit is not None and sum(values.values()) > limit << 20:
+    if limit is not None and sum(values.values()) + gpu.get("unresolved_b", 0) > limit << 20:
         return "vram_limit"
     return None
 
