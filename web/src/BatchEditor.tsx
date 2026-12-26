@@ -71,6 +71,33 @@ export function ResearchScope({ spec }: { spec: Specification }) {
   );
 }
 
+function LiteralField({
+  label,
+  value,
+  readOnly,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  readOnly?: boolean;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <textarea
+      className="literal-value mono"
+      aria-label={label}
+      rows={Math.min(6, value.split(/\r\n?|\n/).length)}
+      autoCapitalize="none"
+      autoCorrect="off"
+      autoComplete="off"
+      spellCheck={false}
+      readOnly={readOnly}
+      value={value}
+      onChange={(event) => onChange(event.target.value)}
+    />
+  );
+}
+
 function ResearchFields({
   spec,
   row,
@@ -117,12 +144,12 @@ function ResearchFields({
         {Object.keys(f.defaults).map((k) => (
           <label key={k}>
             {k}
-            <input
-              aria-label={k}
-              value={row.parameters[k]}
-              onChange={(e) =>
+            <LiteralField
+              label={k}
+              value={String(row.parameters[k])}
+              onChange={(value) =>
                 change({
-                  parameters: { ...row.parameters, [k]: e.target.value },
+                  parameters: { ...row.parameters, [k]: value },
                 })
               }
             />
@@ -135,22 +162,19 @@ function ResearchFields({
       >
         <summary>명령 인자 · {o.arguments.length}개</summary>
         <p>
-          한 칸이 인자 하나입니다. 공백은 그대로 전달됩니다. 시드는 AIRM_SEED로
-          전달되며 {"{seed}"}를 인자에도 쓸 수 있습니다.
+          한 칸이 인자 하나입니다. 공백과 줄바꿈도 인자에 포함됩니다. 시드는
+          AIRM_SEED로 전달되며 {"{seed}"}를 인자에도 쓸 수 있습니다.
         </p>
         <div className="stack">
           {o.arguments.map((arg, j) => (
             <div className="literal-arg" key={j}>
-              <input
-                aria-label={"인자 " + (j + 1)}
-                className="mono"
+              <LiteralField
+                label={"인자 " + (j + 1)}
                 readOnly={!f.editable_arguments}
                 value={arg}
-                onChange={(e) =>
+                onChange={(value) =>
                   update({
-                    arguments: o.arguments.map((v, n) =>
-                      n === j ? e.target.value : v,
-                    ),
+                    arguments: o.arguments.map((v, n) => (n === j ? value : v)),
                   })
                 }
               />

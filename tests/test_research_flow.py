@@ -163,3 +163,60 @@ def test_mobile_batch_pc_comparison_and_restart(lab, services, browser):
         expect(page.get_by_text("직접 선택한 조건 · 실험 A", exact=False).first).to_be_visible()
         expect(page.get_by_text("시간 제한 없음", exact=False).first).to_be_visible()
         assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+
+
+def test_browser_preserves_multiline_research_args(lab, services, browser):
+    from playwright.sync_api import expect
+    from test_queue import sign
+    from test_reconnect import button
+
+    script = """import json, sys
+from pathlib import Path
+Path('/out/argv.json').write_text(json.dumps(sys.argv[1:]))
+"""
+    literal = " 첫 줄\n둘째 줄  "
+    p, _ = program(
+        lab,
+        script,
+        {
+            "defaults": {"constructor": literal},
+            "arguments": ["{constructor}", "first\nsecond", "{seed}"],
+            "seed": "-7111",
+        },
+    )
+    with browser.new_context(
+        viewport={"width": 375, "height": 740}, is_mobile=True, has_touch=True
+    ) as mobile:
+        page = mobile.new_page()
+        page.set_default_timeout(7000)
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        sign(page, services.origin, lab.mobile_secret)
+        page.get_by_label("프로젝트 선택").select_option(p["project_id"])
+        button(page, "실험").click()
+        button(page, "새 묶음").click()
+        page.get_by_label("묶음 이름").fill("다중행 인자")
+        parameter = page.get_by_label("constructor", exact=True)
+        expect(parameter).to_be_visible()
+        assert parameter.input_value() == literal
+        parameter.fill(literal + "\n마지막 줄")
+        page.get_by_text("명령 인자 ·", exact=False).click()
+        option = page.get_by_label("인자 2", exact=True)
+        assert option.input_value() == "first\nsecond"
+        option.fill("one\ntwo\n")
+        expected = [literal + "\n마지막 줄", "one\ntwo\n", "-7111"]
+        button(page, "순서와 명령 확인").click()
+        expect(page.locator(".entry pre")).to_have_count(1)
+        assert decode(page.locator(".entry pre").inner_text())[3:] == expected
+        assert not errors and page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/batches")
+        ) as submitted:
+            button(page, "1건 등록").click()
+        assert submitted.value.status == 201
+        (key,) = submitted.value.json()["run_ids"]
+    services.start("worker")
+    wait_for(lab, key, {"succeeded"})
+    clean_exit(lab, [key])
+    assert lab.pc.get("/runs/" + key)["actual"]["argv"][3:] == expected
+    assert decode((lab.store.root / "runs" / key / "out/argv.json").read_bytes()) == expected

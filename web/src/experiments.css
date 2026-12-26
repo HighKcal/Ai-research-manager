@@ -572,6 +572,11 @@
   }
 }
 
+textarea.literal-value {
+  min-height: var(--tap);
+  white-space: pre-wrap;
+}
+
 .literal-arg {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;

@@ -46,8 +46,12 @@ export function commandPreview(p: Project, c: Condition) {
   if (c.research) {
     const values = new Map<string, string>([["seed", String(c.seed)]]);
     for (const [key, value] of Object.entries(c.parameters)) {
-      const index = p.spec.parameters[key]?.indexOf(value);
-      values.set(key, index == null ? String(value) : p.arguments[key][index]);
+      if (Object.hasOwn(p.spec.parameters, key)) {
+        const index = p.spec.parameters[key].indexOf(value);
+        values.set(key, p.arguments[key][index]);
+      } else {
+        values.set(key, String(value));
+      }
     }
     return JSON.stringify([
       p.spec.research_environment!.python,

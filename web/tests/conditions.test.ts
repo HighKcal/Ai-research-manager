@@ -170,3 +170,31 @@ it("does not infer cadence from missing, unordered or malformed timestamps", () 
     ).toBe("최근 표본 3개 · 간격 미확인");
   }
 });
+
+it("renders every free text argument from the registered form", () => {
+  const fields = Object.fromEntries([
+    ["constructor", "network.constructor"],
+    ["toString", "  two\nlines  "],
+    ["__proto__", "μ"],
+  ]);
+  const project = {
+    ...p,
+    spec: {
+      ...p.spec,
+      parameters: {},
+      research: {
+        seed: 0,
+        defaults: fields,
+        arguments: ["{constructor}", "{toString}", "key={__proto__}"],
+      },
+      research_environment: { python: "/runtime/python" },
+    },
+  } as unknown as Project;
+  const row = initialCondition(project, "v", 1);
+  expect(missingArguments(row)).toEqual([]);
+  expect(JSON.parse(commandPreview(project, row)).slice(3)).toEqual([
+    "network.constructor",
+    "  two\nlines  ",
+    "key=μ",
+  ]);
+});

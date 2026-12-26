@@ -246,7 +246,7 @@ def browser_submit(
             page.get_by_text("명령 인자 ·", exact=False).first.click()
             for arg in ("--label", "직접 선택한 조건 · 실험 A"):
                 page.get_by_role("button", name="인자 추가", exact=True).first.click()
-                page.locator(".literal-arg input").last.fill(arg)
+                page.locator(".literal-arg").get_by_role("textbox").last.fill(arg)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     expect(page.get_by_label("시드", exact=True)).to_have_count(len(indices))
     page.get_by_role("button", name="순서와 명령 확인").click()

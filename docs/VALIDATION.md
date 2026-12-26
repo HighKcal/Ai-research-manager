@@ -107,6 +107,12 @@ uv run --locked pytest -p no:cacheprovider ../tests/manual_gpu_migration.py -qs 
 
 `b3575bd` + `42fe129`에서 새 시험을 추가해 통과했다. 스키마 10의 원래 시험 폴더에는 쓰지 않는다. 다른 폴더에 복사한 뒤 백업 경로 없음, 종료 기록 없음에서 이관을 거부하고 스키마 10을 유지했다. 종료 기록을 되돌리고 CLI 이관·백업 검증·동일 이관 재호출을 확인했다. 15개 업무 테이블과 34개 파일의 목록 해시 앞 12자 `48046162ddc0`, `04da1b165179`가 시험 원본·조회 전용 백업·스키마 15 사본에서 일치했다. 난수 ID가 있어 다음 시험의 값은 달라진다. 무결성 정상, 외래 키 오류 0, 백업 실사용 차단, 새 GPU 계획·시도 0건을 확인했다. 이관본 API에서도 −0.05, 같은 인용과 코드 버전, 같은 실행의 0.35를 확인했다.
 
+### R5·R6 자유 입력과 실행 인자
+
+`constructor` 등 등록 가능한 이름을 고정 선택지로 잘못 해석해 미리보기에서 `TypeError`가 났다. 단일행 입력은 등록한 줄바꿈도 붙여서 표시했다. `web/src/conditions.ts`에서 목록에 직접 등록된 키만 조회하고 `BatchEditor.tsx`에서 자유 값과 명령 인자의 여러 줄을 그대로 편집하게 했다. 제안된 명령의 인자 배열에서 한 칸이 한 원소다.
+
+처음에 웹 단위 검사와 Chrome 입력값 대조가 각각 실패했다. 수정 후 웹 30건과 빌드·타입·서식 검사, `server/`의 `uv run --locked pytest ../tests/test_research_flow.py ../tests/test_workbench.py -k 'multiline or mobile_batch or pc_research_workbench' -q` 3건 통과. 375px의 모바일 역할에서 한글·앞뒤 공백·마지막 줄바꿈·음수 시드를 입력했다. 미리보기, 저장된 실제 명령, CPU 자식이 기록한 인자 배열이 같았다.
+
 ## S7 최종 회귀와 재현
 
 2026-12-25 KST, `develop`의 구현 기준 `74e066a`. Ubuntu 26.04.1 LTS x86_64, systemd 259, Bubblewrap 0.11.1, Python 3.14.4·SQLite 3.46.1, uv 0.14.0, FastAPI 0.168.4, Node 26.15.1·npm 11.21.3, React 19.3.1·Vite 8.4.6, Chrome 159.0.8154.112와 Playwright 1.66.1에서 확인했다. [요구별 대조](#요구별-대조)는 현재 판정이며 아래 과거 재현 사례의 수치와 합산하지 않는다.
