@@ -230,7 +230,7 @@ def test_distinct_research_options_and_comparison(lab, services, browser):
     from test_queue import sign
     from test_reconnect import button
 
-    values = ["", " ", "a  b", "a b", "a\nb", "a\tb", 1.0, "1", "a\u00a0b"]
+    values = ["", " ", "a  b", "a b", "a\nb", "a\tb", 1.0, "1", "a\u00a0b", "train", "probe"]
     p, _ = program(lab, ARGV_SCRIPT, {"arguments": ["{mode}"]}, parameters={"mode": values})
     with browser.new_context(viewport={"width": 375, "height": 740}, has_touch=True) as context:
         page = context.new_page()
@@ -244,6 +244,13 @@ def test_distinct_research_options_and_comparison(lab, services, browser):
         labels = options.locator("option").evaluate_all("opts => opts.map(o => o.label)")
         assert len(set(labels)) == len(values) and [decode(x) for x in labels] == values
         assert labels[6] == "1.0"
+        # The native value is the exact registered argv, even if its label is quoted.
+        native = options.locator("option").evaluate_all("opts => opts.map(o => o.value)")
+        assert native == [str(x) for x in values]
+        for index in reversed(range(len(values))):
+            options.select_option(value=native[index])
+            assert options.evaluate("e => e.selectedIndex") == index
+            assert options.input_value() == native[index]
         options.first.select_option(label=labels[3])
         button(page, "복제").click()
         options.last.select_option(label=labels[4])

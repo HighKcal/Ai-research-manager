@@ -9,6 +9,7 @@ import type {
 } from "./types";
 import { Title, short, time } from "./ui";
 import {
+  argumentText,
   initialCondition,
   commandPreview,
   limits,
@@ -514,24 +515,23 @@ export function BatchEditor({ w, done }: { w: Workspace; done: () => void }) {
                 <select
                   disabled={pair}
                   aria-label={k}
-                  value={JSON.stringify(r.parameters[k])}
-                  onChange={(e) =>
+                  value={argumentText(p, k, r.parameters[k])}
+                  onChange={(e) => {
+                    const selected = v[e.currentTarget.selectedIndex];
+                    if (selected === undefined) return;
                     update(i, {
                       ...(spec.training &&
                       r.name === "학습률 " + r.parameters.lr
-                        ? { name: "학습률 " + JSON.parse(e.target.value) }
+                        ? { name: "학습률 " + selected }
                         : {}),
-                      parameters: {
-                        ...r.parameters,
-                        [k]: JSON.parse(e.target.value),
-                      },
-                    })
-                  }
+                      parameters: { ...r.parameters, [k]: selected },
+                    });
+                  }}
                 >
                   {v.map((option, index) => (
                     <option
-                      key={JSON.stringify(option)}
-                      value={JSON.stringify(option)}
+                      key={p.arguments[k][index]}
+                      value={p.arguments[k][index]}
                     >
                       {typeof option === "number"
                         ? p.arguments[k][index]

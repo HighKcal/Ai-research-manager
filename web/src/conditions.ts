@@ -54,13 +54,18 @@ export function initialCondition(
   };
 }
 
+// The catalog guarantees distinct argv strings, including for mixed types.
+// Preserve Python's spelling of numbers (e.g. 1.0 beside the string "1").
+export function argumentText(p: Project, key: string, value: number | string) {
+  return p.arguments[key][p.spec.parameters[key].indexOf(value)];
+}
+
 export function commandPreview(p: Project, c: Condition) {
   if (c.research) {
     const values = new Map<string, string>([["seed", String(c.seed)]]);
     for (const [key, value] of Object.entries(c.parameters)) {
       if (Object.hasOwn(p.spec.parameters, key)) {
-        const index = p.spec.parameters[key].indexOf(value);
-        values.set(key, p.arguments[key][index]);
+        values.set(key, argumentText(p, key, value));
       } else {
         values.set(key, String(value));
       }
@@ -85,8 +90,7 @@ export function commandPreview(p: Project, c: Condition) {
     c.seed,
   ];
   for (const key of Object.keys(c.parameters).sort()) {
-    const index = p.spec.parameters[key].indexOf(c.parameters[key]);
-    args.push("--" + key, p.arguments[key][index]);
+    args.push("--" + key, argumentText(p, key, c.parameters[key]));
   }
   return args.join(" ");
 }

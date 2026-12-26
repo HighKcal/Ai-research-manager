@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import {
+  argumentText,
   commandPreview,
   gpuStart,
   gpuWarning,
@@ -42,6 +43,19 @@ const p = {
   arguments: { scale: ["1", "2"], depth: ["3", "4"] },
   spec: { entry: "task.py", parameters: { scale: [1, 2], depth: [3, 4] } },
 } as unknown as Project;
+
+it("uses the registered argv independent of the native option label", () => {
+  const values = ["train", "probe", 1, "1", "two\nlines", " "];
+  const argv = ["train", "probe", "1.0", "1", "two\nlines", " "];
+  const project = {
+    ...p,
+    spec: { ...p.spec, parameters: { mode: values } },
+    arguments: { mode: argv },
+  };
+  expect(values.map((value) => argumentText(project, "mode", value))).toEqual(
+    argv,
+  );
+});
 
 it("allows a research seed and literal argv without imposing a demo limit", () => {
   const f = {
