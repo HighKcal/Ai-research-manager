@@ -88,10 +88,10 @@ python3 -B tests/prepare_gpu_copy.py "$AIRM_GPU_EVIDENCE" "$CHECK_PARENT" --deve
 `e21b343`의 백업 검사와 GPU `42fe129`의 `server/tests/test_gpu_queue.py` 조합은 모의 실행기가 표준 출력·오류를 만들지 않는다. 실제 감독은 시작권 소비 전에 두 파일을 연다. 이 차이로 최초 이관·보관 검사에서 `archive_stream_missing` 14건이 실패했다. 모의 실행 직전에 두 빈 파일을 새로 만드는 패치를 통합 사본에만 적용했다. 아래 옵션이 없으면 조정 전 결과를 그대로 재현한다.
 
 ```sh
-python3 -B tests/prepare_gpu_copy.py "$AIRM_GPU_EVIDENCE" "$CHECK_PARENT" --gpu-test-streams
+python3 -B tests/prepare_gpu_copy.py "$AIRM_GPU_EVIDENCE" "$CHECK_PARENT" --develop 213613f --gpu 42fe129 --gpu-test-streams
 ```
 
-`unadjusted.sha256`은 옵션 없이 만든 사본의 `source.sha256`과 같다. 출력한 `gpu-test-streams.patch`는 모의 실행기 한 파일에 두 줄만 추가한다. 해시는 `637145e080f3b3eb5f045c89e7822233015814f8e3ef8075e7c6221bb9d18b0f`다. `patch --dry-run --fuzz=0 -p1`과 재적용 거부를 확인했다. 기존 기대값과 제품 코드는 양쪽이 같다. 조정 후 `server/`에서 `uv run --locked pytest tests/test_gpu_{queue,resume,online,consult,plans,planner}.py tests/test_archive.py -k 'archive or t21' -q` 82건 통과. 실제 통합 시 이 패치를 시험 코드에 반영해야 한다. GPU 원본이 변경되면 해당 모의 실행기의 파일 해시와 로그 생성을 다시 검토한다.
+`unadjusted.sha256`은 옵션 없이 만든 사본의 `source.sha256`과 같다. 출력한 `gpu-test-streams.patch`는 모의 실행기 한 파일에 두 줄만 추가한다. 해시는 `637145e080f3b3eb5f045c89e7822233015814f8e3ef8075e7c6221bb9d18b0f`다. `patch --dry-run --fuzz=0 -p1`과 재적용 거부를 확인했다. 기존 기대값과 제품 코드는 양쪽이 같다. 조정 후 `server/`에서 `uv run --locked pytest tests/test_gpu_{queue,resume,online,consult,plans,planner}.py tests/test_archive.py -k 'archive or t21' -q` 82건 통과. 후속 GPU `759a95e`는 일반 모의와 대기열 모의에 누락된 파일 생성을 추가했다. 최신 사본은 **추가 옵션 없이** 준비한다. 위 명령은 이전 조합을 재현할 때만 쓴다.
 
 ### V1 사용 기록을 GPU 사본으로 이관
 
