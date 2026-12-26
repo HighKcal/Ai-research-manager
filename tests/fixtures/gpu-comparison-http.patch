@@ -1,0 +1,75 @@
+--- a/tests/test_gpu_comparison.py
++++ b/tests/test_gpu_comparison.py
+@@ -4 +3,0 @@
+-from fastapi.testclient import TestClient
+@@ -7 +6 @@
+-from test_gpu_recommend import enter, intercept_gpu
++from test_gpu_recommend import enter
+@@ -10 +8,0 @@
+-from airm.api import Boundary, build
+@@ -25 +23,3 @@
+-def test_t19_t22_pc_consent_rejection_and_lost_response(lab, services, browser, monkeypatch, width):
++def test_t19_t22_pc_consent_rejection_and_lost_response(
++    lab, simulated_api, browser, monkeypatch, width
++):
+@@ -31,10 +31,7 @@
+-    origin = services.origin
+-    with (
+-        TestClient(build(Boundary(lab.store, origin)), base_url=origin) as api,
+-        browser.new_context(
+-            viewport={"width": width, "height": 850},
+-            has_touch=width < 600,
+-            is_mobile=width < 600,
+-            service_workers="block",
+-        ) as ctx,
+-    ):
++    origin = simulated_api.origin
++    with browser.new_context(
++        viewport={"width": width, "height": 850},
++        has_touch=width < 600,
++        is_mobile=width < 600,
++        service_workers="block",
++    ) as ctx:
+@@ -43 +40,3 @@
+-        intercept_gpu(page, origin, api, c.pid, posts, consult=True, lose_task=width == 375)
++        enter(page, simulated_api, lab.admin_secret, c.pid)
++        previews = []
++        dropped = []
+@@ -45,8 +44,5 @@
+-        def preview(route):
+-            r = route.request
+-            assert r.method == "GET"
+-            reply = api.get(
+-                API + c.url,
+-                headers={k: v for k, v in r.all_headers().items() if k in ("origin", "cookie")},
+-            )
+-            route.fulfill(json=reply.json(), status=reply.status_code)
++        def observe(request):
++            if request.url == origin + API + c.url:
++                previews.append(request.method)
++            if request.method == "POST" and request.url.startswith(origin + API + "/"):
++                posts.append(request.url.removeprefix(origin + API))
+@@ -54,2 +50,11 @@
+-        page.route(origin + API + c.url, preview)
+-        enter(page, services, lab.admin_secret, c.pid)
++        page.on("request", observe)
++        if width == 375:
++
++            def lose_receipt(route):
++                assert route.request.method == "POST"
++                assert route.fetch(max_retries=0).status == 202
++                dropped.append(route.request.url)
++                route.abort("failed")
++
++            page.route(origin + API + "/conversations/*/tasks", lose_receipt)
++
+@@ -64,0 +70 @@
++        assert previews == ["GET"]
+@@ -93,0 +100,2 @@
++        assert posts == [c.start, f"/conversations/{c.key}/tasks"]
++        assert len(dropped) == int(width == 375)
+@@ -108,0 +117 @@
++        assert set(previews) == {"GET"}
+@@ -114 +123 @@
+-        enter(page, services, lab.mobile_secret, c.pid)
++        enter(page, simulated_api, lab.mobile_secret, c.pid)

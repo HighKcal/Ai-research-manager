@@ -5,13 +5,10 @@ import random
 import time
 
 import pytest
-from fastapi.testclient import TestClient
 from playwright.sync_api import expect
 from train_flow import browser_batch, check_pair, example
 
 from airm import devices, supervisor, training, units
-from airm.access import Boundary
-from airm.api import build
 from airm.common import Problem, Record, decode, encode, now, uid
 from airm.jobs import run_row, slot, update
 from airm.results import collect, compare
@@ -214,33 +211,22 @@ def fake_units(monkeypatch, payload):
     return observed
 
 
-def test_simulated_cuda_pair_browser_and_recovery(lab, services, browser, monkeypatch):
+def test_simulated_cuda_pair_browser_and_recovery(lab, simulated_api, browser, monkeypatch):
     observed = fake_units(monkeypatch, simulated_payload)
     monkeypatch.setattr(training, "runtime", lambda _: ENV)
     monkeypatch.setattr(devices, "probe", lambda _: {**IDLE, "source": "simulated"})
     pid, revision = example(lab, UUID)
-    with (
-        browser.new_context() as context,
-        TestClient(build(Boundary(lab.store, services.origin)), base_url=services.origin) as api,
-    ):
+    with browser.new_context() as context:
         page = context.new_page()
-        path = "/api/v1/projects/" + pid + "/batches"
+        path = simulated_api.origin + "/api/v1/projects/" + pid + "/batches"
+        replies = []
 
-        def submit(route):
-            # Run just the batch POST inside this process to substitute the local runtime probe.
-            request = route.request
-            assert request.method == "POST"
-            headers = {
-                k: v
-                for k, v in request.all_headers().items()
-                if k in ("origin", "cookie", "x-csrf-token", "content-type")
-            }
-            response = api.post(path, content=request.post_data_buffer, headers=headers)
-            assert response.status_code == 201
-            route.fulfill(json=response.json(), status=201)
+        def observe(response):
+            if response.url == path:
+                replies.append((response.request.method, response.status))
 
-        page.route(services.origin + path, submit)
-        batch, keys = browser_batch(lab, services, page, pid, "cuda")
+        page.on("response", observe)
+        batch, keys = browser_batch(lab, simulated_api, page, pid, "cuda")
         training.grant_pair(lab.store, batch)
         with monkeypatch.context() as busy:
             busy.setattr(
@@ -276,6 +262,7 @@ def test_simulated_cuda_pair_browser_and_recovery(lab, services, browser, monkey
         Scheduler(lab.store).tick()
         assert not observed
         check_pair(lab, page, keys, revision, "cuda", simulated=True)
+        assert replies == [("POST", 201)]
     with lab.store.tx() as db:
         a, b = [run_row(db, k) for k in keys]
     mixed = {**b, "metrics": {**b["metrics"], "source": "measured"}}

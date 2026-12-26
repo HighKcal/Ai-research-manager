@@ -5,6 +5,7 @@ import socket
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -130,6 +131,45 @@ def services(lab):
             ).fetchone()
         if unfinished:
             reconcile_test_services(lab.store, 30)
+
+
+@pytest.fixture
+def simulated_api(lab, monkeypatch):
+    """Serve the app with this test's runtime doubles and the browser's own HTTP session."""
+    import uvicorn
+
+    from airm.api import Boundary, build
+
+    # Keep the doubles installed until shutdown. In WebKit a Playwright route
+    # cannot reproduce the browser's Cookie header for a separate TestClient.
+    with (
+        lab.store.lock("maintenance", shared=True),
+        lab.store.lock("api"),
+        socket.socket() as listener,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        listener.bind(("127.0.0.1", 0))
+        boundary = Boundary(lab.store, f"http://127.0.0.1:{listener.getsockname()[1]}")
+        server = uvicorn.Server(
+            uvicorn.Config(
+                build(boundary),
+                proxy_headers=False,
+                access_log=False,
+                server_header=False,
+                log_config=None,
+                timeout_graceful_shutdown=5,
+            )
+        )
+        task = pool.submit(server.run, sockets=[listener])
+        try:
+            deadline = time.monotonic() + 10
+            while not server.started:
+                assert not task.done() and time.monotonic() < deadline
+                time.sleep(0.04)
+            yield boundary
+        finally:
+            server.should_exit = True
+            task.result(timeout=10)
 
 
 @pytest.fixture(scope="session")
